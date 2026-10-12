@@ -5,9 +5,11 @@ name: Fly market hours
 
 on:
   schedule:
-    - cron: "0 12 * * 1-5"   # start: 8:00 EDT / 7:00 EST
-    - cron: "0 13 * * 1-5"   # start again in case the first run was late or failed
-    - cron: "30 21 * * 1-5"  # stop: 5:30 pm EDT / 4:30 pm EST
+    # Off the top of the hour: GitHub delays (or drops) scheduled runs most at :00.
+    - cron: "7 12 * * 1-5"   # start: 8:07 EDT / 7:07 EST
+    - cron: "37 12 * * 1-5"  # start again in case an earlier run was late or dropped
+    - cron: "7 13 * * 1-5"   # last start attempt, before the 13:30 UTC EDT open
+    - cron: "43 21 * * 1-5"  # stop: 5:43 pm EDT / 4:43 pm EST
   workflow_dispatch:
     inputs:
       action:
@@ -41,7 +43,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             ACTION="${{ inputs.action }}"
-          elif [ "${{ github.event.schedule }}" = "30 21 * * 1-5" ]; then
+          elif [ "${{ github.event.schedule }}" = "43 21 * * 1-5" ]; then
             ACTION=stop
           else
             ACTION=start

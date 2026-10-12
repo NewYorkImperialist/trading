@@ -104,7 +104,7 @@ Automated coverage includes future-feature leakage, target execution chronology,
 
 Set broker secrets with `fly secrets set` (or `fly secrets import`), then `fly deploy --ha=false`. Keep exactly one machine. A new machine waits and does nothing until `/app/var/READY` exists. To move an existing experiment, stop the local service after market close, then run `./scripts/fly-migrate.sh`; it uploads the SQLite files, history, control token and models, marks the volume ready and restarts. Never run the local paper service again after migrating. Fly takes daily volume snapshots (5-day retention).
 
-To save cost, `.github/workflows/fly-market-hours.yml` starts the machine at 12:00 and 13:00 UTC and stops it at 21:30 UTC on weekdays. It needs a `FLY_API_TOKEN` repository secret (`fly tokens create deploy -a paper-lab-jl`). In public repositories GitHub disables scheduled workflows after 60 days without activity; the workflow re-enables itself on each run to prevent this. If runs ever stop appearing in the Actions tab, re-enable it there. While stopped, the dashboard is unavailable; start it with `fly machine start` if needed.
+To save cost, `.github/workflows/fly-market-hours.yml` starts the machine at 12:07, 12:37 and 13:07 UTC and stops it at 21:43 UTC on weekdays. It needs a `FLY_API_TOKEN` repository secret (`fly tokens create deploy -a paper-lab-jl`). In public repositories GitHub disables scheduled workflows after 60 days without activity; the workflow re-enables itself on each run to prevent this. If runs ever stop appearing in the Actions tab, re-enable it there. While stopped, the dashboard is unavailable; start it with `fly machine start` if needed.
 
 ## Optional launchd and Linux migration
 
