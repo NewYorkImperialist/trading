@@ -1,0 +1,13 @@
+.env
+.venv/
+target/
+dashboard/node_modules/
+dashboard/dist/
+.pnpm-store/
+data/*
+!data/.gitkeep
+models/*
+!models/.gitkeep
+__pycache__/
+*.pyc
+.DS_Store

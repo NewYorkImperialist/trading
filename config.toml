@@ -1,0 +1,5 @@
+universe = ["SPY", "QQQ", "IWM", "DIA", "TLT"]
+capital = 10000.0
+max_allocation = 0.20
+stale_seconds = 180
+python = ".venv/bin/python"

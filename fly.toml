@@ -1,0 +1,21 @@
+# Paper Lab on Fly.io: one always-on machine, no public services.
+# Open the dashboard with: fly proxy 8080:8080, then http://127.0.0.1:8080
+app = "paper-lab-jl"
+primary_region = "iad"
+kill_signal = "SIGINT"
+kill_timeout = 30
+# Safety net for brief Python memory spikes on a 256 MB machine
+swap_size_mb = 512
+
+[build]
+
+[env]
+  LAB_BIND = "[::]:8080"
+
+[mounts]
+  source = "paper_lab_var"
+  destination = "/app/var"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

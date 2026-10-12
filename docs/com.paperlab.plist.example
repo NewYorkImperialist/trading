@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.paperlab</string>
+<key>ProgramArguments</key><array><string>/ABSOLUTE/PATH/trading/target/debug/paper-lab</string><string>paper</string></array>
+<key>WorkingDirectory</key><string>/ABSOLUTE/PATH/trading</string>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>60</integer>
+<key>StandardOutPath</key><string>/ABSOLUTE/PATH/trading/data/service.log</string>
+<key>StandardErrorPath</key><string>/ABSOLUTE/PATH/trading/data/service-error.log</string>
+</dict></plist>

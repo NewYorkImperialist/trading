@@ -1,0 +1,12 @@
+.env
+.venv
+target
+data
+models
+dashboard/node_modules
+dashboard/dist
+.pnpm-store
+**/__pycache__
+*.pyc
+.DS_Store
+docs
