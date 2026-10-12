@@ -1,7 +1,7 @@
 // Intraday mode: 15-minute decision slots, long (and optionally short), flat by 15:50 ET.
 // Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
 // Shadow books (random + challengers) are simulated next to the real book with the same policy and costs.
-use super::{event, num, put, py, py_script, reconcile, safe_qty, submit, submit_order, terminal, val, App, Result, DATA};
+use super::{event, num, put, py_script, reconcile, safe_qty, submit, submit_order, terminal, val, App, Result, DATA};
 use chrono::{Timelike, Utc};
 use chrono_tz::America::New_York;
 use rusqlite::params;
@@ -384,7 +384,7 @@ async fn minute_snapshot(a: &App, minute: u32) -> Result<()> {
 
 pub async fn tick(a: &App) -> Result<()> {
     let now = Utc::now();
-    let cal = py(a, json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}))?;
+    let cal = super::market_calendar(a, now)?;
     put(a, "calendar", &cal)?;
     let done = |a: &App| -> Result<()> {
         put(a, "updated", &json!(Utc::now()))?;
@@ -458,7 +458,14 @@ pub async fn tick(a: &App) -> Result<()> {
     put(a, "data", &json!({"source":"Alpaca","feed":"IEX — single exchange, not full market","prices":prices,"retrieved_at":now}))?;
     let request = json!({"protocol":1,"action":"infer","now":now.to_rfc3339(),"bars":bars});
     let script = a.cfg.model_script.clone().unwrap_or_else(|| "python/intraday.py".into());
-    let inference = py_script(a, &script, request.clone())?;
+    // The default intraday model runs natively (python/intraday.py stays the training/reference code);
+    // other strategy scripts (breakout, inplay) still run through the Python protocol.
+    let inference = if script.ends_with("intraday.py") {
+        let model: Value = serde_json::from_str(&std::fs::read_to_string("models/day-active.json").map_err(|_| "Model file models/day-active.json missing")?)?;
+        super::intraday::infer(&model, now, &bars)?
+    } else {
+        py_script(a, &script, request.clone())?
+    };
     put(a, "signals", &inference)?;
     let signals = &inference["signals"];
     let threshold = inference["threshold"].as_f64().ok_or("Model threshold missing")?;

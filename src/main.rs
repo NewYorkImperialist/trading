@@ -19,6 +19,9 @@ use std::{
 use tower_http::services::{ServeDir, ServeFile};
 mod crypto;
 mod day;
+mod calendar;
+mod intraday;
+mod mm;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
 struct PidGuard(String);
@@ -101,6 +104,13 @@ fn event(a: &App, message: &str) {
 fn py(a: &App, input: Value) -> Result<Value> {
     py_script(a, "python/lab.py", input)
 }
+/// Market calendar for `now`: the Rust session table when present, otherwise lab.py (Python + pandas).
+fn market_calendar(a: &App, now: DateTime<Utc>) -> Result<Value> {
+    if let Some(cal) = calendar::get() {
+        return cal.at(now).ok_or_else(|| "Calendar unavailable".into());
+    }
+    py(a, json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}))
+}
 fn py_script(a: &App, script: &str, input: Value) -> Result<Value> {
     let mut p = Command::new(&a.cfg.python)
         .args([script, "protocol"])
@@ -151,10 +161,23 @@ impl App {
             if let Some(b) = &body {
                 r = r.json(b)
             }
-            let response = r
-                .send()
-                .await
-                .map_err(|_| "Network timeout or failure; broker state uncertain")?;
+            let response = match r.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let kind = if e.is_timeout() { "timeout" } else if e.is_connect() { "connect" } else { "network" };
+                    let endpoint = url.split('?').next().unwrap_or("").trim_start_matches("https://");
+                    if method == reqwest::Method::GET && attempt < 2 {
+                        // Reads are idempotent: retry briefly before surfacing an error.
+                        tokio::time::sleep(std::time::Duration::from_millis(750 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    if method == reqwest::Method::GET {
+                        return Err(format!("Network {kind} on GET {endpoint} after 3 attempts").into());
+                    }
+                    // An order POST may or may not have reached the broker: never retried, resolved by lookup.
+                    return Err(format!("Network {kind} on {method} {endpoint}; broker state uncertain").into());
+                }
+            };
             let status = response.status();
             if method == reqwest::Method::GET
                 && (status.as_u16() == 429 || status.is_server_error())
@@ -276,10 +299,13 @@ async fn reconcile(a: &App) -> Result<()> {
         .unwrap_or("")
         .get(..10)
         .unwrap_or("");
-    let mut page_token = String::new();
-    let mut income = 0.;
-    let mut activities: Vec<Value> = vec![];
-    loop {
+    // Resume from the last activity already recorded (fills are upserted by id, income is accumulated),
+    // so each minute downloads only new activities rather than everything since the baseline.
+    let cursor = val(a, "activities_cursor");
+    let mut page_token = cursor["id"].as_str().map(|id| format!("&page_token={id}")).unwrap_or_default();
+    let mut income = num(&cursor["income"]);
+    let mut last_id = cursor["id"].as_str().map(String::from);
+    for _ in 0..200 {
         let acts = a
             .get(&format!(
                 "/v2/account/activities?after={date}&direction=asc&page_size=100{page_token}"
@@ -289,7 +315,9 @@ async fn reconcile(a: &App) -> Result<()> {
         {
             let db = a.db.lock().unwrap();
             for f in list {
-                activities.push(f.clone());
+                if let Some(id) = f["id"].as_str() {
+                    last_id = Some(id.to_string());
+                }
                 if f["activity_type"] != "FILL" {
                     let kind = f["activity_type"].as_str().unwrap_or("");
                     if kind.starts_with("DIV") || kind == "CGD" {
@@ -312,7 +340,9 @@ async fn reconcile(a: &App) -> Result<()> {
         );
     }
     put(a, "broker_income", &json!(income))?;
-    put(a, "account_activities", &json!(activities))?;
+    if let Some(id) = last_id {
+        put(a, "activities_cursor", &json!({"id":id,"income":income}))?;
+    }
     // Refresh balances after receipt/activity reconciliation; a fill may have arrived during earlier reads.
     account = a.get("/v2/account").await?;
     positions = a.get("/v2/positions").await?;
@@ -637,10 +667,7 @@ fn fresh(prices: &Value, symbols: &[String], now: DateTime<Utc>, max_age: i64) -
 }
 async fn tick(a: &App) -> Result<()> {
     let now = Utc::now();
-    let cal = py(
-        a,
-        json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}),
-    )?;
+    let cal = market_calendar(a, now)?;
     put(a, "calendar", &cal)?;
     if a.mode == "demo" {
         put(a, "updated", &json!(now))?;
@@ -1210,6 +1237,12 @@ async fn main() -> Result<()> {
         .with_state(a);
     if let Some(routes) = crypto_routes {
         router = router.nest("/api/crypto", routes);
+    }
+    // Market-making data recorder (public crypto order books), when mm.toml is present and enabled.
+    if mode == "day" || mode == "demo" {
+        if let Some(routes) = mm::start() {
+            router = router.nest("/api/mm", routes);
+        }
     }
     let router = router
         .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))

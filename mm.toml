@@ -1,0 +1,8 @@
+# Market-making research recorder (runs inside the day service). Public Kraken data, no keys.
+# Writes <out>/mm/<product>/<YYYY-MM-DD>/<HH>.jsonl.gz — same format as python/mm_recorder.py.
+products = ["BTC-USD"]
+out = "/app/var"
+keep_days = 21
+max_gb = 1.5
+enabled = true
+source = "kraken"
