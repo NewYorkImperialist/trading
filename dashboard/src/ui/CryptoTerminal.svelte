@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
+  import Hero from "./Hero.svelte";
   import type { Bar } from "../charts";
   import { et, fmtNum as f, signed as sg, tone as cl, store, poll, shortOrderId, type Obj } from "../live";
   import {
@@ -64,11 +65,18 @@
   // The race
   const eqOpts: Obj = { tipLabel: (d: Date) => new Date(d).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " ET",
     colors: COLORS, font: FONT, fontSize: fs(), axisW: 86, base: 1e6, emptyText: "NO HISTORY YET · FIRST POINT AFTER A DECISION SLOT",
-    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md };
+    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; } };
+  let eqHover = $state(-1);
   let race = $derived.by(() => {
     const { dates, series } = cEquitySeries(eqPoints, eqRange);
     eqOpts.base = st?.capital || 1e6; eqOpts.fontSize = fs();
     return { dates, series: BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length) };
+  });
+  let hero = $derived.by(() => {
+    const bk = st?.books?.slow, live = bk?.equity != null ? +bk.equity : null, s = race.series[0]?.values || [], i = eqHover;
+    const hovering = i >= 0 && i < s.length - 1;
+    return { value: hovering ? s[i] : live, start: s[0] ?? live, at: hovering ? `${et(race.dates[i]).date.slice(5)} ${et(race.dates[i]).hm}` : null,
+      cash: !hovering && bk?.cash != null ? +bk.cash : null };
   });
   let board = $derived.by(() => {
     const cap = st?.capital || 1e6;
@@ -155,6 +163,7 @@
     <h2>THE RACE <span class="legend">{#each BOOKS as b}<span><i style="background:var({b.color})"></i>{legendName(b.id)}</span>{/each}</span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span>
       <span class="r">from $1,000,000</span></h2>
+    <Hero name="SLOW BREAKOUT" value={hero.value} start={hero.start} capital={st?.capital || 1e6} range={eqRange} at={hero.at} cash={hero.cash} />
     <div class="body" style="flex:none;overflow:visible;padding-bottom:2px">
       <table>
         <thead><tr><th>#</th><th style="text-align:left">BOOK</th><th>EQUITY</th><th>RETURN</th><th>FEES PAID</th><th>BEFORE FEES</th><th>TRADES</th></tr></thead>

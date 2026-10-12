@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
+  import Hero from "./Hero.svelte";
   import { spark, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory,
@@ -105,6 +106,14 @@
       return { b, val, cap, color: bookColor(b.key) };
     });
   });
+  // Hover past the last point (or off the chart) shows the live value.
+  let hero = $derived.by(() => {
+    if (!st) return null;
+    const live = +st.portfolios?.ml?.equity || null, s = eqSeries.ml || [], i = eqHover;
+    const hovering = i >= 0 && i < s.length - 1;
+    return { value: hovering ? s[i] : live, start: s[0] ?? live, at: hovering ? `${et(eqSeries.dates[i]).date.slice(5)} ${et(eqSeries.dates[i]).hm}` : null,
+      cash: hovering ? null : +st.portfolios?.ml?.cash };
+  });
   let eqDateLabel = $derived(eqHover >= 0 && eqSeries.dates[eqHover] ? `${et(eqSeries.dates[eqHover]).date} ${et(eqSeries.dates[eqHover]).hm}` : "LIVE");
 
   // Watchlist and decision panel
@@ -197,6 +206,7 @@
   <section class="p" style="grid-area: equity">
     <h2>EQUITY <span class="legend"><span><i style="background:var(--up)"></i><span>{isDay(st) ? "BOT" : "ML"}</span></span>{#if !isDay(st)}<span><i style="background:var(--s-rule)"></i>RULE</span>{/if}<span><i style="background:var(--s-bh)"></i><span>{isDay(st) ? "SPY" : "B&H"}</span></span></span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span><span class="r">{eqDateLabel}</span></h2>
+    {#if hero && st}<Hero name={isDay(st) ? "DAY BOT" : "ML BOT"} value={hero.value} start={hero.start} capital={st.capital || 10000} range={eqRange} at={hero.at} cash={hero.cash} />{/if}
     <div class="headline">
       {#if headline}
         {#each headline.rows as r (r.b.key)}
