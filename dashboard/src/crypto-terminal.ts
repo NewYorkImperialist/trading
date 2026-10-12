@@ -23,7 +23,7 @@ document.body.innerHTML = `
     <div class="f"><a href="/aux?mode=crypto" target="paperlab-aux" style="color:var(--label);text-decoration:none">AUX VIEW ↗</a></div>
     <div class="f hi" id="clock">--:--:-- ET</div>
   </div>
-  <div class="tabs"><button class="on"><b>1</b>MONITOR</button></div>
+  <div class="tabs" id="viewTabs"><button data-view="portfolio"><b>1</b>PORTFOLIO</button><button data-view="market"><b>2</b>MARKET</button></div>
   <main class="crypto">
     <section class="p" style="grid-area: chart">
       <h2>

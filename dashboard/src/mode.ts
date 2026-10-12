@@ -28,3 +28,23 @@ export function wireToggle(page: string, current: Mode) {
     b.onclick = () => { if (b.dataset.mode !== current) switchMode(page, b.dataset.mode as Mode); };
   });
 }
+
+// Terminal layout: "portfolio" (default — the equity race first) or "market" (candles first).
+// URL ?view= overrides; the choice is remembered per window.
+export function setupViews() {
+  const key = "tradinglab-view";
+  const url = new URLSearchParams(location.search).get("view");
+  let view = url === "market" || url === "portfolio" ? url : (() => { try { return localStorage.getItem(key) || "portfolio"; } catch { return "portfolio"; } })();
+  const apply = () => {
+    document.body.classList.toggle("view-portfolio", view === "portfolio");
+    document.querySelectorAll<HTMLElement>("#viewTabs button").forEach(b => b.classList.toggle("on", b.dataset.view === view));
+  };
+  document.querySelectorAll<HTMLElement>("#viewTabs button").forEach(b => b.onclick = () => {
+    view = b.dataset.view!; try { localStorage.setItem(key, view); } catch { /* storage unavailable */ } apply();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "1" || e.key === "2") { view = e.key === "1" ? "portfolio" : "market"; try { localStorage.setItem(key, view); } catch { /* */ } apply(); }
+  });
+  apply();
+}

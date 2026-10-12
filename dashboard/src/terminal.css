@@ -119,3 +119,12 @@
 .headline .h span { color: var(--dim); }
 .headline .h b { font-size: 1.45em; font-weight: 600; }
 .headline .gap { margin-left: auto; }
+
+/* PORTFOLIO view (default): the equity race takes the big area, the market chart moves down. */
+@media (min-width: 1281px) {
+  body.view-portfolio main { grid-template-rows: minmax(0, 1.55fr) minmax(0, 1fr); grid-template-areas: "equity equity side" "book chart side"; }
+  body.view-portfolio main.crypto { grid-template-areas: "race race radar" "feed chart radar"; }
+}
+.headline .h b { font-size: 1.45em; }
+body.view-portfolio .headline .h b { font-size: 2.1em; }
+body.view-portfolio .headline { padding: 10px 12px 8px; gap: 8px 30px; }
