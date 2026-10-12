@@ -16,3 +16,7 @@ __pycache__/
 node_modules/
 .wrangler/
 .dev.vars*
+desktop/target/
+desktop/src-tauri/target/
+desktop/node_modules/
+desktop/dist-app/

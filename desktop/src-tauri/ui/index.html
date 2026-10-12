@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading Lab — connecting</title>
+<style>
+  :root { --bg: #000; --text: #d4d4d4; --dim: #6b6b6b; --label: #f0a020; --rule: #262626; --down: #ff4646; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+  body { font: 13px/1.5 "IBM Plex Mono", ui-monospace, Menlo, monospace; display: grid; place-items: center; }
+  .box { border: 1px solid var(--rule); min-width: min(560px, 90vw); }
+  .bar { background: #171717; color: var(--label); padding: 4px 12px; }
+  .body { padding: 14px 16px; }
+  .dim { color: var(--dim); } .err { color: var(--down); word-break: break-word; }
+  .dots::after { content: ""; animation: d 1.5s steps(4) infinite; }
+  @keyframes d { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="bar">TRADING LAB</div>
+    <div class="body">
+      <div>Fly machine asleep or tunnel down — retrying<span class="dots"></span></div>
+      <div class="dim" style="margin-top:8px">Target: <span id="target"></span></div>
+      <div class="dim">Last error: <span class="err" id="err"></span></div>
+      <div class="dim">Checked: <span id="at"></span> · retries every 10 s</div>
+      <div class="dim" style="margin-top:10px">The stock bot's machine sleeps outside market hours (it starts ~8:07 AM ET on weekdays).</div>
+    </div>
+  </div>
+<script>
+  const q = new URLSearchParams(location.search);
+  document.getElementById("target").textContent = q.get("target") || "";
+  document.getElementById("err").textContent = q.get("err") || "unreachable";
+  document.getElementById("at").textContent = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false }) + " ET";
+</script>
+</body>
+</html>
