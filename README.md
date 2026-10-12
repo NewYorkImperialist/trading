@@ -1,4 +1,4 @@
-# Paper Lab
+# Trading Lab
 
 A local autonomous experiment: Rust owns scheduling, orders and SQLite; Python produces daily features and a small ridge model; React shows forward results and historical evaluation. No LLM API, live-trading switch, hosted service, or deployment. Runs comfortably on an M1 with 8 GB RAM. **Paper money only.** Educational experiment; not financial advice.
 

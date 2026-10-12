@@ -1,4 +1,4 @@
-# Paper Lab on Fly.io: one always-on machine, no public services.
+# Trading Lab on Fly.io: one always-on machine, no public services.
 # Open the dashboard with: fly proxy 8080:8080, then http://127.0.0.1:8080
 app = "paper-lab-jl"
 primary_region = "iad"
