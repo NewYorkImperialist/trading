@@ -1,4 +1,5 @@
-# Start the Fly machine before the US market opens and stop it after the close, to save cost.
+# Start the Fly machine every weekday morning as a safety net (it now runs 24/7 for the crypto bot;
+# the evening stop was removed on 2026-10-12). Manual start/stop is still available via workflow_dispatch.
 # Times are UTC and cover both EDT and EST: open is 13:30 UTC (EDT) or 14:30 UTC (EST).
 # Requires repo secret FLY_API_TOKEN (create with: fly tokens create deploy -a paper-lab-jl).
 name: Fly market hours
@@ -9,7 +10,6 @@ on:
     - cron: "7 12 * * 1-5"   # start: 8:07 EDT / 7:07 EST
     - cron: "37 12 * * 1-5"  # start again in case an earlier run was late or dropped
     - cron: "7 13 * * 1-5"   # last start attempt, before the 13:30 UTC EDT open
-    - cron: "43 21 * * 1-5"  # stop: 5:43 pm EDT / 4:43 pm EST
   workflow_dispatch:
     inputs:
       action:
