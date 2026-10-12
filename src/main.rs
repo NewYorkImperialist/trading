@@ -1118,9 +1118,14 @@ async fn main() -> Result<()> {
     let settings = json!({"universe":a.cfg.universe,"capital":a.cfg.capital,"max_allocation":a.cfg.max_allocation});
     let previous = val(&a, "settings");
     if !previous.is_null() && previous != settings {
-        return Err(
-            "Experiment settings changed; use a new clean experiment directory/account".into(),
-        );
+        // The day bot is flat every night, so its universe/sizing may change between sessions;
+        // the daily experiment keeps its settings frozen for a clean comparison.
+        if a.mode != "day" {
+            return Err(
+                "Experiment settings changed; use a new clean experiment directory/account".into(),
+            );
+        }
+        event(&a, "Day-mode settings changed since last start");
     }
     put(&a, "settings", &settings)?;
     if checking {
