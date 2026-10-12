@@ -43,6 +43,12 @@ struct Config {
     // Day mode only: script producing per-symbol scores (default python/intraday.py).
     #[serde(default)]
     model_script: Option<String>,
+    // Day mode only: allow short entries (shortable, easy-to-borrow symbols; covered by the 15:50 flatten).
+    #[serde(default)]
+    allow_short: bool,
+    // Day mode only: alternative strategy scripts simulated as shadow books next to the random baseline.
+    #[serde(default)]
+    challengers: Vec<String>,
 }
 #[derive(Clone)]
 struct App {
@@ -321,14 +327,15 @@ async fn reconcile(a: &App) -> Result<()> {
             .ok_or("Invalid reconciled positions")?
             .iter()
             .find(|p| p["symbol"] == *symbol)
-            .map(|p| num(&p["qty"]))
+            .map(day::signed_qty)
             .unwrap_or(0.);
         if (expected - actual).abs() > 0.000001 {
             return Err("Broker position differs from execution ledger; new orders blocked until consistent (or corporate action reviewed)".into());
         }
     }
     for p in positions.as_array().unwrap() {
-        if p["side"] != "long"
+        let short_ok = a.mode == "day" && a.cfg.allow_short && p["side"] == "short";
+        if (p["side"] != "long" && !short_ok)
             || !a
                 .cfg
                 .universe
@@ -346,9 +353,10 @@ async fn reconcile(a: &App) -> Result<()> {
 async fn submit(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f64) -> Result<()> {
     submit_order(a, id, symbol, side, qty, price, false).await
 }
-/// `risk_reducing` lets an exit through while the operator has paused new orders (used by day-mode flattening).
+/// `risk_reducing` lets an exit (sell a long or buy back a short) through while the operator has paused new
+/// orders; only day-mode flattening sets it.
 async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f64, risk_reducing: bool) -> Result<()> {
-    if !(risk_reducing && side == "sell") && (val(a, "paused") == true || val(a, "stop_orders") == true) {
+    if !risk_reducing && (val(a, "paused") == true || val(a, "stop_orders") == true) {
         return Err("New orders paused by operator".into());
     }
     {
@@ -907,7 +915,11 @@ async fn status(State(a): State<App>) -> Json<Value> {
         ml_metrics(&a, &ac)
     };
     Json(
-        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" { json!({"ml":ml,"benchmark":val(&a,"benchmark")}) } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
+        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" {
+            let mut books = json!({"ml":ml,"benchmark":val(&a,"benchmark")});
+            for name in day::shadow_names(&a) { books[&name] = val(&a, &format!("book:{name}")); }
+            books
+        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -1258,6 +1270,8 @@ mod tests {
                 max_positions: 0,
                 scanner: None,
                 model_script: None,
+                allow_short: false,
+                challengers: vec![],
             },
             mode: "paper".into(),
             token: "test-token".into(),

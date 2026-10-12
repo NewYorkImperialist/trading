@@ -142,11 +142,13 @@ export function decisionHistory(decisions: Obj[], daily: Bar[], symbol: string, 
 export function equitySeries(points: Obj[], range: "1D" | "1W" | "1M" | "ALL") {
   const now = Date.now(), span = { "1D": 1, "1W": 7, "1M": 31, ALL: Infinity }[range] * 864e5;
   const by: Record<string, { t: Date; e: number }[]> = { ml: [], rule: [], benchmark: [] };
-  for (const p of points || []) if (by[p.s] && now - Date.parse(p.t) <= span) by[p.s].push({ t: new Date(p.t), e: p.e });
+  for (const p of points || []) if (now - Date.parse(p.t) <= span) (by[p.s] ||= []).push({ t: new Date(p.t), e: p.e });
   const n = Math.min(...Object.values(by).map(a => a.length).filter(l => l > 0), Infinity);
-  if (!isFinite(n)) return { dates: [], ml: [], rule: [], benchmark: [] };
+  if (!isFinite(n)) return { dates: [], ml: [], rule: [], benchmark: [] } as { dates: Date[]; ml: number[]; rule: number[]; benchmark: number[]; [k: string]: any };
   const cut = (a: any[]) => a.slice(a.length - n);
-  return { dates: cut(by.ml).map(p => p.t), ml: cut(by.ml).map(p => p.e), rule: cut(by.rule).map(p => p.e), benchmark: cut(by.benchmark).map(p => p.e) };
+  const out: Record<string, any> = { dates: cut(by.ml).map(p => p.t) };
+  for (const [k, v] of Object.entries(by)) out[k] = cut(v).map(p => p.e);
+  return out as { dates: Date[]; ml: number[]; rule: number[]; benchmark: number[]; [k: string]: any };
 }
 
 // Day-mode slot decisions for one symbol, scored against the next 30 minutes of 5-minute bars.
@@ -179,6 +181,9 @@ export const isDay = (st: Obj | null) => st?.mode === "day";
 // Books present for this mode: day mode runs the bot against an SPY benchmark; daily mode adds the trend rule.
 export const books = (st: Obj) => (isDay(st)
   ? [{ key: "ml", id: "DAY BOT", name: "Day bot", p: st.portfolios?.ml || {} },
+     { key: "random", id: "RANDOM PICKS", name: "Random picks", p: st.portfolios?.random || {} },
+     ...Object.keys(st.portfolios || {}).filter(k => !["ml", "random", "benchmark"].includes(k))
+       .map(k => ({ key: k, id: k.toUpperCase(), name: k, p: st.portfolios[k] || {} })),
      { key: "benchmark", id: "SPY HOLD", name: "SPY hold", p: st.portfolios?.benchmark || {} }]
   : [{ key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
      { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },

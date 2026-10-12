@@ -71,7 +71,7 @@ function drawEquity() {
   eqSeries = equitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs();
   eqOpts.base = st?.capital || 10000;
-  const others = [{ values: eqSeries.rule, color: v("--s-rule") }, { values: eqSeries.benchmark, color: v("--s-bh") }].filter(x => x.values.length);
+  const others = [{ values: eqSeries.rule, color: v("--s-rule") }, { values: eqSeries.random || [], color: v("--vwap") }, { values: eqSeries.benchmark, color: v("--s-bh") }].filter(x => x.values?.length);
   eqChart.set([{ values: eqSeries.ml, color: COLORS.up }, ...others], eqSeries.dates);
   if (eqSeries.dates.length < 2) renderBooks(-1);
 }
@@ -84,7 +84,7 @@ function renderBooks(i: number) {
     books(st).map(b => {
       const series = (eqSeries as any)[b.key] as number[];
       const val = hist && series?.[i] != null ? series[i] : +b.p.equity || cap;
-      const color = ({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh") } as Obj)[b.key];
+      const color = ({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh"), random: v("--vwap") } as Obj)[b.key] || v("--label");
       return `<tr><td><span class="sw" style="background:${color}"></span>${b.id}</td><td class="hi">${f(val)}</td>
         <td class="${cl(val - cap)}">${sg((val / cap - 1) * 100)}%</td><td class="down">${sg((+b.p.drawdown || 0) * 100)}%</td>
         <td>${f(+b.p.cash || 0)}</td><td>${f(+b.p.turnover || 0)}x</td></tr>`;

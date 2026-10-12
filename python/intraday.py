@@ -140,7 +140,7 @@ def calendar_sessions(start, end):
     return out
 
 
-def fetch(days):
+def fetch(days, out=None):
     headers = {"APCA-API-KEY-ID": os.environ["APCA_API_KEY_ID"], "APCA-API-SECRET-KEY": os.environ["APCA_API_SECRET_KEY"]}
     end = dt.datetime.now(dt.timezone.utc)
     start = end - dt.timedelta(days=days)
@@ -183,8 +183,11 @@ def fetch(days):
     for s in empty:
         del bars[s]
     obj = {"feed": "iex", "timeframe": "5Min", "adjustment": "split", "retrieved_at": end.isoformat(), "dropped": empty, "bars": bars}
-    DATA.write_text(json.dumps(obj))
-    print(json.dumps({"saved": str(DATA), "symbols": len(bars), "dropped": empty, "bars": sum(map(len, bars.values())), "requests": requests}))
+    dest = pathlib.Path(out) if out else DATA
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(dest)
+    print(json.dumps({"saved": str(dest), "symbols": len(bars), "dropped": empty, "bars": sum(map(len, bars.values())), "requests": requests}))
 
 
 # Training
@@ -373,9 +376,10 @@ if __name__ == "__main__":
     p.add_argument("command", choices=["fetch", "train", "activate", "selfcheck"])
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--model")
+    p.add_argument("--out")
     a = p.parse_args()
     if a.command == "fetch":
-        fetch(a.days)
+        fetch(a.days, a.out)
     elif a.command == "train":
         train()
     elif a.command == "activate":

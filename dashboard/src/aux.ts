@@ -125,8 +125,8 @@ function renderMl(i: number) {
 }
 function renderRace() {
   if (!st) return;
-  const cap = st.capital || 10000, colors: Obj = { ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh") };
-  $("race").innerHTML = books(st).map(b => ({ ...b, e: +b.p.equity || cap, c: colors[b.key] })).sort((a, b) => b.e - a.e).map((b, i) => {
+  const cap = st.capital || 10000, colors: Obj = { ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh"), random: v("--vwap") };
+  $("race").innerHTML = books(st).map(b => ({ ...b, e: +b.p.equity || cap, c: colors[b.key] || v("--accent") })).sort((a, b) => b.e - a.e).map((b, i) => {
     const t = b.e / cap - 1;
     return `<span class="rank">${i + 1}</span><span class="nm"><i style="background:${b.c}"></i>${b.name}</span><span class="hi">${money(b.e, 0)}</span><span class="${cl(t)}" style="font-weight:600">${sg(t * 100)}%</span>`;
   }).join("");
@@ -193,7 +193,7 @@ const tabs: Record<string, () => string> = {
     return `<table><thead><tr><th>Strategy</th><th>Live value</th><th>Live return</th><th>Max drawdown</th><th>Turnover</th><th>Backtest (test)</th><th>Backtest max DD</th></tr></thead><tbody>` +
       books(st!).map(b => {
         const e = +b.p.equity || cap, t = e / cap - 1, bt = isDay(st) ? null : test[b.key];
-        return `<tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:${colors[b.key]};margin-right:8px"></span>${b.name}</td><td>${money(e)}</td>
+        return `<tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:${colors[b.key] || v("--accent")};margin-right:8px"></span>${b.name}</td><td>${money(e)}</td>
           <td class="${cl(t)}">${sg(t * 100)}%</td><td class="down">${sg((+b.p.drawdown || 0) * 100)}%</td><td>${f(+b.p.turnover || 0)}×</td>
           <td class="${bt ? cl(bt.return_pct) : ""}">${bt ? sg(bt.return_pct) + "%" : "—"}</td><td class="down">${bt ? sg(bt.drawdown_pct) + "%" : "—"}</td></tr>`;
       }).join("") + `</tbody></table>`;
