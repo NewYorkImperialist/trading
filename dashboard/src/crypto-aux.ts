@@ -128,13 +128,13 @@ function renderWatch() {
 }
 
 // Race + standings
-const eqOpts: Obj = { colors: COLORS, font: "Barlow", fontSize: fs() * .9, axisW: 64, base: 1e6, emptyText: "No history yet",
-  dateLabel: (d: Date) => eqRange === "1D" ? et(d).hm : et(d).md };
+const eqOpts: Obj = { tipLabel: (d: Date) => new Date(d).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " ET", colors: COLORS, font: "Barlow", fontSize: fs() * .9, axisW: 64, base: 1e6, emptyText: "No history yet",
+  percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md };
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
 function drawEquity() {
   const { dates, series } = cEquitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs() * .9; eqOpts.base = st?.capital || 1e6;
-  eqChart.set(BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color) })).filter((s, i) => i === 0 || s.values.length), dates);
+  eqChart.set(BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length), dates);
 }
 function renderRace() {
   const cap = st?.capital || 1e6;

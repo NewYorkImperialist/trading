@@ -926,7 +926,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
             let mut books = json!({"ml":ml,"benchmark":val(&a,"benchmark")});
             for name in day::shadow_names(&a) { books[&name] = val(&a, &format!("book:{name}")); }
             books
-        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
+        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -992,13 +992,19 @@ async fn market_quotes(State(a): State<App>) -> std::result::Result<Json<Value>,
         .map(Json)
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
-async fn equity_history(State(a): State<App>) -> Json<Value> {
+async fn equity_history(State(a): State<App>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    // Optional ?days=N limits the history so the dashboard only downloads the range it shows.
+    let since = q
+        .get("days")
+        .and_then(|d| d.parse::<i64>().ok())
+        .map(|d| (Utc::now() - chrono::Duration::days(d.clamp(1, 3650))).to_rfc3339())
+        .unwrap_or_default();
     let db = a.db.lock().unwrap();
     let mut st = db
-        .prepare("SELECT time,strategy,body FROM snapshots ORDER BY time ASC")
+        .prepare("SELECT time,strategy,body FROM snapshots WHERE time >= ?1 ORDER BY time ASC")
         .unwrap();
     let points: Vec<Value> = st
-        .query_map([], |r| {
+        .query_map([since], |r| {
             let body: String = r.get(2)?;
             let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
             Ok(json!({"t":r.get::<_, String>(0)?,"s":r.get::<_, String>(1)?,"e":num(&v["equity"])}))

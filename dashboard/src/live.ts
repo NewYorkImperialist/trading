@@ -35,7 +35,8 @@ async function getJSON(url: string) {
   return r.json();
 }
 export const getStatus = () => getJSON("/api/status");
-export const getEquity = () => getJSON("/api/equity");
+export const getEquity = (days?: number) => getJSON("/api/equity" + (days ? `?days=${days}` : ""));
+export const equityDays = (range: string) => ({ "1D": 2, "1W": 8, "1M": 32 } as Record<string, number>)[range];
 
 // Quotes: price, reference close for the change, and today's bar if any.
 export type Quote = { px: number; ref: number; t: Date | null };

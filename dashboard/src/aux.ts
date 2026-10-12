@@ -1,7 +1,7 @@
 // Auxiliary monitor: trading-app view of the same live data.
 import { candles, equity, spark } from "./charts";
 import {
-  RANGES, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
+  RANGES, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, equityDays, getQuotes, getBars,
   loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf,
   type Obj, type Range, type View, type Quote,
 } from "./live";
@@ -21,7 +21,7 @@ const fs = () => parseFloat(getComputedStyle(document.body).fontSize) * .92;
 const muted = (s: string) => s.charAt(0) + s.slice(1).toLowerCase();
 
 let st: Obj | null = null, quotes: Record<string, Quote> = {}, eqPoints: Obj[] = [];
-let universe: string[] = [], sel = "", range: Range = "1D", eqRange: "1D" | "1W" | "1M" | "ALL" = "ALL", tab = "pos";
+let universe: string[] = [], sel = "", range: Range = "1D", eqRange: "1D" | "1W" | "1M" | "ALL" = "1D", tab = "pos";
 let view: View | null = null, viewKey = "";
 const daily: Record<string, Bar[]> = {};
 const intraSpark: Record<string, number[]> = {};
@@ -103,8 +103,8 @@ function renderSignal() {
 }
 
 // Equity card + standings
-const eqOpts: Obj = { colors: COLORS, font: FONT, fontSize: fs() * .9, axisW: 56, base: 10000, emptyText: "No snapshots yet",
-  dateLabel: (d: Date) => eqRange === "1D" ? et(d).hm : et(d).md,
+const eqOpts: Obj = { tipLabel: (d: Date) => `${et(d).date} ${et(d).hm} ET`, colors: COLORS, font: FONT, fontSize: fs() * .9, axisW: 56, base: 10000, emptyText: "No snapshots yet",
+  percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md,
   onHover: (i: number) => renderMl(i) };
 let eqSeries = equitySeries([], "ALL");
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
@@ -113,7 +113,7 @@ function drawEquity() {
   if (!st) return; // the baseline comes from the bot's capital; wait for the first status
   eqSeries = equitySeries(eqPoints, eqRange); eqOpts.fontSize = fs() * .9;
   eqOpts.base = st?.capital || 10000;
-  eqChart.set([{ values: eqSeries.ml, color: COLORS.up }], eqSeries.dates);
+  eqChart.set([{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }], eqSeries.dates);
   if (eqSeries.dates.length < 2) renderMl(-1);
 }
 function renderMl(i: number) {
@@ -216,7 +216,7 @@ toEl.value = toEl.max = fromEl.max = et(new Date()).date;
 fromEl.value = new Date(Date.now() - 62 * 864e5).toISOString().slice(0, 10);
 $("go").onclick = () => { if (fromEl.value && toEl.value && fromEl.value <= toEl.value) { range = { from: fromEl.value, to: toEl.value }; loadChart(); } };
 document.querySelectorAll<HTMLElement>("#eqr button").forEach(b => b.onclick = () => {
-  eqRange = b.dataset.r as any; document.querySelectorAll("#eqr button").forEach(x => x.classList.toggle("on", x === b)); drawEquity();
+  eqRange = b.dataset.r as any; document.querySelectorAll("#eqr button").forEach(x => x.classList.toggle("on", x === b)); refreshEquity();
 });
 
 async function refreshStatus() {
@@ -246,7 +246,7 @@ async function loadDaily() {
   await Promise.all(universe.map(async s => { try { daily[s] = await getBars(s, "1Day", start, end); } catch { /* optional */ } }));
   renderWatch(); if (tab === "dec") renderTab();
 }
-async function refreshEquity() { try { eqPoints = (await getEquity()).points; drawEquity(); } catch { /* keep last */ } }
+async function refreshEquity() { try { eqPoints = (await getEquity(equityDays(eqRange))).points; drawEquity(); } catch { /* keep last */ } }
 
 const clock = () => { $("clock").textContent = et(new Date()).hms; };
 clock(); setInterval(clock, 1000);

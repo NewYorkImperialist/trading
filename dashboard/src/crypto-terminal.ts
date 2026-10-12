@@ -122,14 +122,14 @@ function renderCoinTabs() {
 }
 
 // The race
-const eqOpts: Obj = { colors: COLORS, font: FONT, fontSize: fs(), axisW: 86, base: 1e6, emptyText: "NO HISTORY YET · FIRST POINT AFTER A DECISION SLOT",
-  dateLabel: (d: Date) => eqRange === "1D" ? et(d).hm : et(d).md };
+const eqOpts: Obj = { tipLabel: (d: Date) => new Date(d).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " ET", colors: COLORS, font: FONT, fontSize: fs(), axisW: 86, base: 1e6, emptyText: "NO HISTORY YET · FIRST POINT AFTER A DECISION SLOT",
+  percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md };
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
 $("raceLegend").innerHTML = BOOKS.map(b => `<span><i style="background:var(${b.color})"></i>${b.id.split(" ")[0] === "HOLD" ? b.id.replace("HOLD ", "") : b.id.split(" ")[0]}</span>`).join("");
 function drawEquity() {
   const { dates, series } = cEquitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs(); eqOpts.base = st?.capital || 1e6;
-  eqChart.set(BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color) })).filter((s, i) => i === 0 || s.values.length), dates);
+  eqChart.set(BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length), dates);
 }
 function renderBoard() {
   const cap = st?.capital || 1e6;

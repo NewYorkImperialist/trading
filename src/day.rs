@@ -359,6 +359,29 @@ fn snapshot(a: &App, prices: &Value) -> Result<()> {
     Ok(())
 }
 
+/// One equity point per minute between decision slots, so the dashboard's line follows the day.
+/// Marks the real book (account equity), the SPY benchmark and the shadow books at the latest prices.
+async fn minute_snapshot(a: &App, minute: u32) -> Result<()> {
+    if minute < 9 * 60 + 30 || val(a, "snap_minute") == json!(format!("{}-{minute}", Utc::now().format("%Y-%m-%d"))) {
+        return Ok(());
+    }
+    let mut syms = vec!["SPY".to_string()];
+    for name in shadow_names(a) {
+        if let Some(m) = load_book(a, &name)["positions"].as_object() {
+            syms.extend(m.keys().filter(|k| !syms.contains(k)).cloned().collect::<Vec<_>>());
+        }
+    }
+    let prices = latest_prices(a, &syms).await?;
+    snapshot(a, &prices)?;
+    for name in shadow_names(a) {
+        let mut book = load_book(a, &name);
+        save_book(a, &name, &mut book, &prices)?;
+        a.db.lock().unwrap().execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)",
+            params![Utc::now().to_rfc3339(), name, json!({"strategy":name,"time":Utc::now(),"equity":book["equity"]}).to_string()])?;
+    }
+    put(a, "snap_minute", &json!(format!("{}-{minute}", Utc::now().format("%Y-%m-%d"))))
+}
+
 pub async fn tick(a: &App) -> Result<()> {
     let now = Utc::now();
     let cal = py(a, json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}))?;
@@ -412,9 +435,13 @@ pub async fn tick(a: &App) -> Result<()> {
         }
         return done(a);
     }
-    let Some(slot) = slot(minute) else { return done(a) };
+    let Some(slot) = slot(minute) else {
+        minute_snapshot(a, minute).await?;
+        return done(a);
+    };
     let key = format!("{session}-d{slot}");
     if val(a, "checked_slot") == json!(key) {
+        minute_snapshot(a, minute).await?;
         return done(a);
     }
     if outstanding(a)? {

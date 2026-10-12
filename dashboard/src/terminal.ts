@@ -1,7 +1,7 @@
 // Main monitor: dense terminal view.
 import { candles, equity, spark } from "./charts";
 import {
-  RANGES, et, fmtNum as f, signed as sg, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
+  RANGES, et, fmtNum as f, signed as sg, tone as cl, esc, getStatus, getEquity, equityDays, getQuotes, getBars,
   loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, control, store, books, positionsOf,
   isDay, threshold, featureLabel, nextDecision, universeOf,
   type Obj, type Range, type View, type Quote,
@@ -16,7 +16,7 @@ const $ = (id: string) => document.getElementById(id)!;
 const fs = () => parseFloat(getComputedStyle(document.body).fontSize);
 
 let st: Obj | null = null, quotes: Record<string, Quote> = {}, eqPoints: Obj[] = [];
-let universe: string[] = [], sel = "", range: Range = "1D", eqRange: "1D" | "1W" | "1M" | "ALL" = "ALL";
+let universe: string[] = [], sel = "", range: Range = "1D", eqRange: "1D" | "1W" | "1M" | "ALL" = "1D";
 let view: View | null = null, viewKey = "";
 const daily: Record<string, Bar[]> = {};
 
@@ -62,8 +62,8 @@ function drawChart() {
 }
 
 // Equity
-const eqOpts: Obj = { colors: COLORS, font: FONT, fontSize: fs(), axisW: 74, base: 10000,
-  dateLabel: (d: Date) => eqRange === "1D" ? et(d).hm : et(d).md, emptyText: "NO SNAPSHOTS YET · FIRST AFTER A DECISION SLOT",
+const eqOpts: Obj = { tipLabel: (d: Date) => `${et(d).date} ${et(d).hm} ET`, colors: COLORS, font: FONT, fontSize: fs(), axisW: 74, base: 10000,
+  percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, emptyText: "NO SNAPSHOTS YET · FIRST AFTER A DECISION SLOT",
   onHover: (i: number) => renderBooks(i) };
 let eqSeries = equitySeries([], "ALL");
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
@@ -73,11 +73,28 @@ function drawEquity() {
   eqSeries = equitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs();
   eqOpts.base = st?.capital || 10000;
-  const others = [{ values: eqSeries.rule, color: v("--s-rule") }, { values: eqSeries.random || [], color: v("--vwap") }, { values: eqSeries.benchmark, color: v("--s-bh") }].filter(x => x.values?.length);
-  eqChart.set([{ values: eqSeries.ml, color: COLORS.up }, ...others], eqSeries.dates);
+  const others = [{ values: eqSeries.rule, color: v("--s-rule"), name: "Trend rule" }, { values: eqSeries.random || [], color: v("--vwap"), name: "Random picks" }, { values: eqSeries.benchmark, color: v("--s-bh"), name: isDay(st) ? "SPY hold" : "Buy & hold" }].filter(x => x.values?.length);
+  eqChart.set([{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }, ...others], eqSeries.dates);
   if (eqSeries.dates.length < 2) renderBooks(-1);
 }
+// Big "today" numbers: each book's change since its first point today (ET), plus the gap vs random picks.
+function renderHeadline() {
+  if (!st) return;
+  const today = et(new Date()).date, cap = st.capital || 10000;
+  const startOf = (key: string) => eqPoints.find(p => p.s === key && et(new Date(p.t)).date === today)?.e ?? cap;
+  const rows = books(st).map(b => {
+    const now = +b.p.equity || cap, start = startOf(b.key), chg = now / start - 1;
+    return { b, chg, usd: now - start };
+  });
+  const color = (k: string) => (({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh"), random: v("--vwap") } as Obj)[k] || v("--label"));
+  const ml = rows.find(r => r.b.key === "ml"), rnd = rows.find(r => r.b.key === "random");
+  const gap = ml && rnd ? ml.chg - rnd.chg : null;
+  $("headline").innerHTML = rows.map(r => `<span class="h"><span><span class="sw" style="background:${color(r.b.key)}"></span>${r.b.id} TODAY</span>
+      <b class="${cl(r.chg)}">${sg(r.chg * 100)}%</b><span class="${cl(r.usd)}">${sg(r.usd)}</span></span>`).join("") +
+    (gap == null ? "" : `<span class="h gap"><span>VS RANDOM</span><b class="${cl(gap)}">${sg(gap * 100)}%</b></span>`);
+}
 function renderBooks(i: number) {
+  renderHeadline();
   if (!st) return;
   const hist = i >= 0 && eqSeries.dates[i];
   $("eqDate").textContent = hist ? `${et(eqSeries.dates[i]).date} ${et(eqSeries.dates[i]).hm}` : "LIVE";
@@ -217,7 +234,7 @@ toEl.value = toEl.max = fromEl.max = todayET;
 fromEl.value = new Date(Date.now() - 62 * 864e5).toISOString().slice(0, 10);
 $("go").onclick = () => { if (fromEl.value && toEl.value && fromEl.value <= toEl.value) { range = { from: fromEl.value, to: toEl.value }; loadChart(); } };
 document.querySelectorAll<HTMLElement>("#eqr button").forEach(b => b.onclick = () => {
-  eqRange = b.dataset.r as any; document.querySelectorAll("#eqr button").forEach(x => x.classList.toggle("on", x === b)); drawEquity();
+  eqRange = b.dataset.r as any; document.querySelectorAll("#eqr button").forEach(x => x.classList.toggle("on", x === b)); refreshEquity();
 });
 
 // Refresh loops
@@ -259,7 +276,7 @@ async function loadDaily() {
   await Promise.all(universe.map(async s => { try { daily[s] = await getBars(s, "1Day", start, end); } catch { /* optional */ } }));
   renderWatch(); renderDecision();
 }
-async function refreshEquity() { try { eqPoints = (await getEquity()).points; drawEquity(); } catch { /* keep last */ } }
+async function refreshEquity() { try { eqPoints = (await getEquity(equityDays(eqRange))).points; drawEquity(); } catch { /* keep last */ } }
 
 const clock = () => { $("clock").textContent = et(new Date()).hms + " ET"; };
 clock(); setInterval(clock, 1000);

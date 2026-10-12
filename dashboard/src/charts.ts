@@ -17,9 +17,34 @@ function el(tag, attrs, parent?) {
   if (parent) parent.appendChild(e);
   return e;
 }
+// Floating multi-line label that follows the cursor and flips away from the right/bottom edges.
+function tooltip(parent, C, font, fs) {
+  const g = el("g", { visibility: "hidden", "pointer-events": "none" }, parent);
+  const bg = el("rect", { fill: C.tipBg || "#111", stroke: C.tipLine || "#333", rx: 0 }, g);
+  const tx = el("text", { "font-size": fs, "font-family": font, fill: C.crossText || "#fff" }, g);
+  return {
+    show(x, y, W, H, lines) {
+      tx.innerHTML = "";
+      lines.forEach((l, k) => {
+        const t = el("tspan", { x: 8, dy: k ? fs * 1.35 : fs + 4, fill: l.color || C.crossText || "#fff" }, tx);
+        t.textContent = l.text;
+      });
+      const w = Math.max(...lines.map(l => l.text.length)) * fs * .62 + 16, h = lines.length * fs * 1.35 + 10;
+      const px = x + 14 + w > W ? x - 14 - w : x + 14, py = Math.min(Math.max(4, y + 14), Math.max(4, H - h - 4));
+      bg.setAttribute("width", w); bg.setAttribute("height", h);
+      g.setAttribute("transform", `translate(${px},${py})`); g.setAttribute("visibility", "visible");
+    },
+    hide() { g.setAttribute("visibility", "hidden"); },
+  };
+}
+const pctText = (x: number) => (x > 0 ? "+" : x < 0 ? "−" : "") + Math.abs(x * 100).toFixed(2) + "%";
+const diffText = (x: number, d: number) => (x > 0 ? "+" : x < 0 ? "−" : "") + fmt(Math.abs(x), d);
+
 export function candles(svg, data, o) {
   const C = o.colors, font = o.font || "monospace", fs = o.fontSize || 11;
   let mouse: [number, number] | null = null;
+  // Drag-to-measure: anchor and end as (bar index, price); kept across redraws until the next click.
+  let measure: { i0: number; v0: number; i1: number; v1: number } | null = null, dragging = false;
   function draw() {
     const W = svg.clientWidth, H = svg.clientHeight;
     if (!W || !H) return;
@@ -108,10 +133,39 @@ export function candles(svg, data, o) {
     const pt = el("text", { x: plotW + 8, fill: C.crossText, "font-size": fs, "font-family": font }, ch);
     const tr = el("rect", { y: H - timeH + 2, height: 18, fill: C.crossTag }, ch);
     const tt = el("text", { y: H - 7, fill: C.crossText, "font-size": fs, "font-family": font, "text-anchor": "middle" }, ch);
+    const tip = tooltip(svg, C, font, fs);
+    const mg = el("g", {}, svg);
+    const priceAt = (my: number) => hi - (my - pad) / (priceH - pad) * (hi - lo);
+    const drawMeasure = () => {
+      mg.innerHTML = "";
+      if (!measure) return;
+      const { i0, v0, i1, v1 } = measure, upMove = v1 >= v0, col = upMove ? C.up : C.down;
+      const xa = xc(Math.min(i0, i1)), xb = xc(Math.max(i0, i1)), ya = y(Math.max(v0, v1)), yb = y(Math.min(v0, v1));
+      el("rect", { x: xa, y: ya, width: Math.max(1, xb - xa), height: Math.max(1, yb - ya), fill: col, "fill-opacity": .14, stroke: col, "stroke-opacity": .7 }, mg);
+      el("line", { x1: xc(i0), y1: y(v0), x2: xc(i1), y2: y(v1), stroke: col, "stroke-width": 1.5 }, mg);
+      const label = `${pctText(v1 / v0 - 1)}  ${diffText(v1 - v0, dp)}  ${Math.abs(i1 - i0)} bars`;
+      const lw = label.length * fs * .62 + 12, lx = Math.min(Math.max(0, (xa + xb) / 2 - lw / 2), plotW - lw), ly = Math.max(2, ya - fs - 10);
+      el("rect", { x: lx, y: ly, width: lw, height: fs + 8, fill: col }, mg);
+      el("text", { x: lx + 6, y: ly + fs + 2, fill: C.tagText, "font-size": fs, "font-family": font, "font-weight": 600 }, mg).textContent = label;
+    };
+    drawMeasure();
     const show = (mx, my) => {
       const i = Math.max(0, Math.min(n - 1, Math.floor(mx / sp)));
       const b = data[i]; o.onHover && o.onHover(b, i);
-      if (mx > plotW || my > vy0) { ch.setAttribute("visibility", "hidden"); return; }
+      if (mx > plotW || my > vy0) { ch.setAttribute("visibility", "hidden"); tip.hide(); return; }
+      if (dragging && measure && my <= priceH) { measure.i1 = i; measure.v1 = priceAt(my); drawMeasure(); }
+      const prev = i ? data[i - 1].c : b.o, first = data[0].o, lastC = data[n - 1].c;
+      const lines: { text: string; color?: string }[] = [
+        { text: o.timeLabel(b, i, true) },
+        { text: `C ${fmt(b.c, dp)}  candle ${pctText(b.c / prev - 1)}`, color: b.c >= prev ? C.up : C.down },
+        { text: `since range start ${pctText(b.c / first - 1)} (${diffText(b.c - first, dp)})`, color: b.c >= first ? C.up : C.down },
+      ];
+      if (my <= priceH) {
+        const v = priceAt(my);
+        lines.push({ text: `cursor ${fmt(v, dp)} · vs now ${pctText(lastC / v - 1)}`, color: C.axis });
+      }
+      if (!dragging) lines.push({ text: "drag to measure", color: C.axis });
+      tip.show(mx, my, plotW, vy0, lines);
       ch.setAttribute("visibility", "visible");
       vx.setAttribute("x1", xc(i)); vx.setAttribute("x2", xc(i));
       hz.setAttribute("y1", my); hz.setAttribute("y2", my);
@@ -125,18 +179,31 @@ export function candles(svg, data, o) {
       tt.setAttribute("x", xc(i)); tt.textContent = label;
     };
     svg.onmousemove = e => { const r = svg.getBoundingClientRect(); mouse = [e.clientX - r.left, e.clientY - r.top]; show(mouse[0], mouse[1]); };
-    svg.onmouseleave = () => { mouse = null; ch.setAttribute("visibility", "hidden"); o.onHover && o.onHover(data[n - 1], n - 1); };
+    svg.onmouseleave = () => { mouse = null; dragging = false; ch.setAttribute("visibility", "hidden"); tip.hide(); o.onHover && o.onHover(data[n - 1], n - 1); };
+    svg.onmousedown = e => {
+      const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+      if (mx > plotW || my > priceH) return;
+      const i = Math.max(0, Math.min(n - 1, Math.floor(mx / sp))), v = priceAt(my);
+      measure = { i0: i, v0: v, i1: i, v1: v }; dragging = true; drawMeasure();
+    };
+    svg.onmouseup = () => {
+      dragging = false;
+      // A click without a drag clears the measurement.
+      if (measure && measure.i0 === measure.i1 && Math.abs(measure.v1 - measure.v0) < 1e-12) { measure = null; drawMeasure(); }
+    };
     if (mouse) show(mouse[0], mouse[1]); else o.onHover && o.onHover(data[n - 1], n - 1);
   }
   new ResizeObserver(draw).observe(svg);
   draw();
-  return { redraw: draw, setData: d => { data = d; draw(); } };
+  return { redraw: draw, setData: d => { if (d !== data) measure = null; data = d; draw(); } };
 }
 export function equity(svg, series, dates, o) {
   let S = series, Dt = dates;
-  const C = o.colors, font = o.font || "monospace", fs = o.fontSize || 11, base = o.base ?? 10000;
+  const C = o.colors, font = o.font || "monospace", fs = o.fontSize || 11;
   let uid = Math.random().toString(36).slice(2);
   function draw() {
+    // Read the baseline on every draw: callers set it once the bot's capital is known.
+    const base = o.base ?? 10000;
     const W = svg.clientWidth, H = svg.clientHeight;
     if (!W || !H) return;
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -148,12 +215,16 @@ export function equity(svg, series, dates, o) {
     const x = i => i / (n - 1) * plotW, y = v => pad + (hi - v) / (hi - lo) * (plotH - pad);
     const g = el("g", {}, svg);
     const tagY = y(S[0].values[n - 1]);
-    niceTicks(lo, hi, Math.max(3, Math.floor(plotH / 44))).ticks.forEach(v => {
+    // In percent mode, pick round percentages (e.g. every 0.05%) rather than round dollar amounts.
+    const tickCount = Math.max(4, Math.floor(plotH / 26));
+    const ticks = o.percent ? niceTicks(lo / base - 1, hi / base - 1, tickCount).ticks.map(t => base * (1 + t)) : niceTicks(lo, hi, tickCount).ticks;
+    ticks.forEach(v => {
       el("line", { x1: 0, x2: plotW, y1: y(v), y2: y(v), stroke: C.grid }, g);
-      if (Math.abs(y(v) - tagY) > fs + 4) el("text", { x: plotW + 8, y: y(v) + 4, fill: C.axis, "font-size": fs, "font-family": font }, g).textContent = fmt(v, 0);
+      if (Math.abs(y(v) - tagY) > fs + 4) el("text", { x: plotW + 8, y: y(v) + 4, fill: C.axis, "font-size": fs, "font-family": font }, g).textContent = o.percent ? pctText(v / base - 1) : fmt(v, 0);
     });
+    const span = +Dt[n - 1] - +Dt[0];
     const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 90))));
-    Dt.forEach((d, i) => { if (i % every === 0) el("text", { x: x(i), y: H - 5, fill: C.axis, "font-size": fs, "font-family": font, "text-anchor": i ? "middle" : "start" }, g).textContent = o.dateLabel(d); });
+    Dt.forEach((d, i) => { if (i % every === 0) el("text", { x: x(i), y: H - 5, fill: C.axis, "font-size": fs, "font-family": font, "text-anchor": i ? "middle" : "start" }, g).textContent = o.dateLabel(d, span); });
     el("line", { x1: plotW, x2: plotW, y1: 0, y2: plotH, stroke: C.axisLine || C.grid }, g);
     const by = y(base);
     const defs = el("defs", {}, svg);
@@ -168,16 +239,28 @@ export function equity(svg, series, dates, o) {
       el("path", { d: area, fill: col, "fill-opacity": .14, "clip-path": `url(#${k}${uid})` }, g);
       el("path", { d: line, fill: "none", stroke: col, "stroke-width": 1.6, "clip-path": `url(#${k}${uid})` }, g);
     });
-    el("line", { x1: 0, x2: plotW, y1: by, y2: by, stroke: C.axis, "stroke-dasharray": "2 3" }, g);
+    el("line", { x1: 0, x2: plotW, y1: by, y2: by, stroke: o.percent ? C.crossText || "#fff" : C.axis, "stroke-opacity": o.percent ? .45 : 1, "stroke-dasharray": o.percent ? "" : "2 3" }, g);
     const lv = p.values[n - 1], lc = lv >= base ? C.up : C.down;
     el("rect", { x: plotW + 1, y: y(lv) - 9, width: axisW - 1, height: 18, fill: lc }, g);
-    el("text", { x: plotW + 8, y: y(lv) + 4, fill: C.tagText, "font-size": fs, "font-family": font, "font-weight": 600 }, g).textContent = fmt(lv, 0);
+    el("text", { x: plotW + 8, y: y(lv) + 4, fill: C.tagText, "font-size": fs, "font-family": font, "font-weight": 600 }, g).textContent = o.percent ? pctText(lv / base - 1) : fmt(lv, 0);
     const ch = el("line", { y1: 0, y2: plotH, stroke: C.cross, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
+    const tip = tooltip(svg, C, font, fs);
     svg.onmousemove = e => {
-      const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.round((e.clientX - r.left) / plotW * (n - 1))));
+      const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+      const i = Math.max(0, Math.min(n - 1, Math.round(mx / plotW * (n - 1))));
       ch.setAttribute("x1", x(i)); ch.setAttribute("x2", x(i)); ch.setAttribute("visibility", "visible"); o.onHover && o.onHover(i);
+      if (mx > plotW) { tip.hide(); return; }
+      // Each book: value, change since the start of the visible range, and change since the previous point.
+      const lines: { text: string; color?: string }[] = [{ text: o.tipLabel ? o.tipLabel(Dt[i]) : o.dateLabel(Dt[i]) }];
+      S.forEach((s, k) => {
+        const v = s.values[i], v0 = s.values[0], vp = i ? s.values[i - 1] : v0;
+        if (v == null) return;
+        lines.push({ text: `${(s.name || "series " + (k + 1)).padEnd(13)} ${fmt(v, 0).padStart(11)}  ${pctText(v / v0 - 1).padStart(7)} (${diffText(v - v0, 0)})  step ${pctText(v / vp - 1)}`,
+          color: k === 0 ? (v >= v0 ? C.up : C.down) : s.color });
+      });
+      tip.show(mx, my, plotW, plotH, lines);
     };
-    svg.onmouseleave = () => { ch.setAttribute("visibility", "hidden"); o.onHover && o.onHover(n - 1); };
+    svg.onmouseleave = () => { ch.setAttribute("visibility", "hidden"); tip.hide(); o.onHover && o.onHover(n - 1); };
     o.onHover && o.onHover(n - 1);
   }
   new ResizeObserver(draw).observe(svg);

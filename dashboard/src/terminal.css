@@ -114,3 +114,8 @@
 .mode b { padding: 4px 12px; border-right: 1px solid var(--rule); font-weight: 500; cursor: pointer; }
 .mode b.on { background: var(--hi); color: #000; }
 .mode b:not(.on):hover { color: var(--hi); }
+.headline { display: flex; flex-wrap: wrap; gap: 6px 22px; padding: 6px 10px 4px; border-bottom: 1px solid var(--grid); align-items: baseline; }
+.headline .h { display: flex; gap: 8px; align-items: baseline; }
+.headline .h span { color: var(--dim); }
+.headline .h b { font-size: 1.45em; font-weight: 600; }
+.headline .gap { margin-left: auto; }
