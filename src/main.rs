@@ -22,6 +22,7 @@ mod day;
 mod calendar;
 mod intraday;
 mod mm;
+mod stream;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
 struct PidGuard(String);
@@ -53,6 +54,10 @@ struct Config {
     // Day mode only: alternative strategy scripts simulated as shadow books next to the random baseline.
     #[serde(default)]
     challengers: Vec<String>,
+    // Day mode only: protective stop as a fraction of the entry price (e.g. 0.02). Absent = off. Applied to the
+    // real book and, identically, to every shadow book so the random comparison stays fair.
+    #[serde(default)]
+    stop_loss_pct: Option<f64>,
 }
 #[derive(Clone)]
 struct App {
@@ -65,6 +70,8 @@ struct App {
     cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
     // Broker keys for this instance; None reads APCA_API_KEY_ID/APCA_API_SECRET_KEY (stock bot).
     keys: Option<(String, String)>,
+    // Live IEX prices from the market-data websocket (day mode); empty elsewhere, so REST is used.
+    feed: Arc<stream::Feed>,
 }
 fn num(v: &Value) -> f64 {
     v.as_f64()
@@ -131,6 +138,19 @@ fn py_script(a: &App, script: &str, input: Value) -> Result<Value> {
         return Err("Protocol mismatch".into());
     }
     Ok(v)
+}
+/// Shared HTTP client settings. The tick loop sleeps 60s between rounds, so pooled connections sat idle for about
+/// a minute, which is the usual load-balancer idle cutoff; reusing one the far side had just closed is a likely cause
+/// of the intermittent request timeouts. Idle connections are now dropped after 30s, TCP keepalive keeps live ones
+/// warm, and a dead connect fails in 5s instead of eating the whole 20s budget.
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 fn paper_url(path: &str) -> Result<String> {
     if !path.starts_with("/v2/") || path.contains("://") || path.contains("..") {
@@ -393,8 +413,20 @@ async fn submit(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f6
 /// `risk_reducing` lets an exit (sell a long or buy back a short) through while the operator has paused new
 /// orders; only day-mode flattening sets it.
 async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f64, risk_reducing: bool) -> Result<()> {
+    let bound = if side == "buy" {
+        (price * 1.001 * 100.).floor() / 100.
+    } else {
+        (price * 0.999 * 100.).ceil() / 100.
+    };
+    submit_limit(a, id, symbol, side, qty, if price <= 0. { 0. } else { bound }, risk_reducing).await
+}
+/// IOC order at exactly `bound` (already rounded to cents). Bound 0 on a risk-reducing exit means a market order.
+async fn submit_limit(a: &App, id: &str, symbol: &str, side: &str, qty: i64, bound: f64, risk_reducing: bool) -> Result<()> {
     if !risk_reducing && (val(a, "paused") == true || val(a, "stop_orders") == true) {
         return Err("New orders paused by operator".into());
+    }
+    if bound <= 0. && !risk_reducing {
+        return Err("Missing limit price".into());
     }
     {
         let db = a.db.lock().unwrap();
@@ -406,13 +438,7 @@ async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, pri
             return Ok(());
         }
     }
-    let bound = if side == "buy" {
-        (price * 1.001 * 100.).floor() / 100.
-    } else {
-        (price * 0.999 * 100.).ceil() / 100.
-    };
-    // Price 0 on a risk-reducing exit means a market order (last-minutes flatten).
-    let body = if risk_reducing && price <= 0. {
+    let body = if risk_reducing && bound <= 0. {
         json!({"symbol":symbol,"qty":qty.to_string(),"side":side,"type":"market","time_in_force":"day","client_order_id":id,"extended_hours":false})
     } else {
         json!({"symbol":symbol,"qty":qty.to_string(),"side":side,"type":"limit","limit_price":format!("{bound:.2}"),"time_in_force":"ioc","client_order_id":id,"extended_hours":false})
@@ -949,7 +975,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
         ml_metrics(&a, &ac)
     };
     Json(
-        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" {
+        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"stream":a.feed.status(Utc::now()),"portfolios":if a.mode == "day" {
             let mut books = json!({"ml":ml,"benchmark":val(&a,"benchmark")});
             for name in day::shadow_names(&a) { books[&name] = val(&a, &format!("book:{name}")); }
             books
@@ -1122,6 +1148,7 @@ async fn main() -> Result<()> {
             || cfg.max_positions == 0
             || cfg.max_positions as f64 * cfg.max_allocation > 1.
             || cfg.universe.len() > if cfg.scanner.is_some() { 2000 } else { 40 }
+            || cfg.stop_loss_pct.is_some_and(|x| !(x > 0. && x < 0.5))
             || !symbols_ok
         {
             return Err("Invalid day-trading universe/budget/allocation".into());
@@ -1170,12 +1197,10 @@ async fn main() -> Result<()> {
         cfg,
         mode: mode.clone(),
         token,
-        client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
+        client: http_client()?,
         cache: Arc::new(Mutex::new(HashMap::new())),
         keys: None,
+        feed: Default::default(),
     };
     let settings = json!({"universe":a.cfg.universe,"capital":a.cfg.capital,"max_allocation":a.cfg.max_allocation});
     let previous = val(&a, "settings");
@@ -1212,6 +1237,11 @@ async fn main() -> Result<()> {
     let pid_path = format!("data/{mode}.pid");
     std::fs::write(&pid_path, std::process::id().to_string())?;
     let _pid_guard = PidGuard(pid_path);
+    if mode == "day" {
+        if let (Ok(k), Ok(sec)) = (std::env::var("APCA_API_KEY_ID"), std::env::var("APCA_API_SECRET_KEY")) {
+            stream::spawn(a.feed.clone(), a.cfg.universe.clone(), (k, sec));
+        }
+    }
     let worker = a.clone();
     tokio::spawn(async move {
         loop {
@@ -1328,12 +1358,14 @@ mod tests {
                 model_script: None,
                 allow_short: false,
                 challengers: vec![],
+                stop_loss_pct: None,
             },
             mode: "paper".into(),
             token: "test-token".into(),
             client: reqwest::Client::new(),
             cache: Arc::new(Mutex::new(HashMap::new())),
             keys: None,
+            feed: Default::default(),
         }
     }
     #[test]

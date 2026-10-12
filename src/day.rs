@@ -1,7 +1,7 @@
 // Intraday mode: 15-minute decision slots, long (and optionally short), flat by 15:50 ET.
 // Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
 // Shadow books (random + challengers) are simulated next to the real book with the same policy and costs.
-use super::{event, num, put, py_script, reconcile, safe_qty, submit, submit_order, terminal, val, App, Result, DATA};
+use super::{event, num, put, py_script, reconcile, safe_qty, submit_limit, terminal, val, App, Result, DATA};
 use chrono::{Timelike, Utc};
 use chrono_tz::America::New_York;
 use rusqlite::params;
@@ -14,6 +14,8 @@ pub const SLOT_MINUTES: u32 = 15;
 pub const MIN_HOLD_SLOTS: u32 = 3;
 /// Simulated cost per side for shadow books (matches the research cost assumption).
 pub const SHADOW_COST: f64 = 0.0005;
+/// IOC attempts per order: each unfilled remainder is re-priced from the live quote and sent again.
+pub const ATTEMPTS: u32 = 3;
 
 /// Slot index for an ET minute-of-day, or None outside 09:45–15:30.
 pub fn slot(minute: u32) -> Option<u32> {
@@ -129,9 +131,12 @@ pub fn working_set(a: &App) -> Vec<String> {
     out
 }
 
+/// Latest trade per symbol: from the websocket when it is live, REST for anything it has not seen (or all of it
+/// when the stream is down or stale).
 async fn latest_prices(a: &App, symbols: &[String]) -> Result<Value> {
-    let mut prices = json!({});
-    for chunk in symbols.chunks(100) {
+    let mut prices = a.feed.trades(symbols, Utc::now());
+    let missing: Vec<String> = symbols.iter().filter(|s| prices[s.as_str()].is_null()).cloned().collect();
+    for chunk in missing.chunks(100) {
         let page = a
             .api(reqwest::Method::GET, format!("{DATA}/v2/stocks/trades/latest?symbols={}&feed=iex", chunk.join(",")), None)
             .await?;
@@ -213,6 +218,84 @@ async fn shortable(a: &App, session: &str, sym: &str) -> bool {
     ok
 }
 
+/// Marketable limit for attempt 0, 1, 2: through the live quote by 5/10/20bp, or, without a usable quote, around
+/// the last trade by 10/20/30bp (attempt 0 matches the previous fixed ±0.1% bound). Rounded to cents outward.
+pub fn limit_price(side: &str, last: f64, quote: Option<(f64, f64)>, attempt: u32) -> f64 {
+    let i = attempt.min(2) as usize;
+    let buy = side == "buy";
+    // Ignore a quote that disagrees with the last trade by over 2% (a stale or broken book).
+    let quote = quote.filter(|(b, a)| last <= 0. || ((b + a) / 2. / last - 1.).abs() < 0.02);
+    let raw = match quote {
+        Some((bid, ask)) => { let step = [0.0005, 0.001, 0.002][i]; if buy { ask * (1. + step) } else { bid * (1. - step) } }
+        None => { let step = [0.001, 0.002, 0.003][i]; if buy { last * (1. + step) } else { last * (1. - step) } }
+    };
+    if !(raw > 0.) { return 0.; }
+    if buy { (raw * 100.).ceil() / 100. } else { (raw * 100.).floor() / 100. }
+}
+
+/// After an IOC attempt settles: the quantity still to send, or None to stop (filled, rejected, still working,
+/// a market order, or out of attempts).
+pub fn remainder(qty: i64, filled: i64, status: &str, attempt: u32, market: bool) -> Option<i64> {
+    let left = qty - filled;
+    (left > 0 && matches!(status, "canceled" | "expired") && !market && attempt + 1 < ATTEMPTS).then_some(left)
+}
+
+/// A kept long far below its intended size (an entry that only partly filled) is topped up while it is still a
+/// top pick; otherwise it follows the normal hold and exit rules like any other position.
+pub fn top_up(held_qty: f64, px: f64, target_value: f64, still_pick: bool) -> bool {
+    still_pick && held_qty > 0. && px > 0. && held_qty * px < 0.5 * target_value
+}
+
+/// Protective stop: the position has moved against its side by at least `pct` from the entry price.
+pub fn stop_hit(side: f64, entry: f64, px: f64, pct: f64) -> bool {
+    entry > 0. && px > 0. && side * (px / entry - 1.) <= -pct
+}
+
+/// Wait briefly for an order to reach a final state at the broker and record it. None if it is still working
+/// (or cannot be read); reconcile then resolves it and the next slot waits for it.
+async fn settle(a: &App, id: &str) -> Option<Value> {
+    for ms in [250u64, 500, 1000, 1500, 2000] {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        let Ok(o) = a.get(&format!("/v2/orders:by_client_order_id?client_order_id={id}")).await else { continue };
+        let status = o["status"].as_str().unwrap_or("unknown").to_string();
+        if terminal(&status) {
+            let _ = a.db.lock().unwrap().execute("UPDATE intents SET status=?2,body=?3 WHERE id=?1", params![id, status, o.to_string()]);
+            return Some(o);
+        }
+    }
+    None
+}
+
+/// Send `qty` as IOC limits priced from the live quote, re-pricing any unfilled remainder up to ATTEMPTS times.
+/// Each attempt is a new intent placed only once the previous one is confirmed final, so nothing is ever
+/// double-sent; POSTs themselves are never retried. `market` sends one market order (closing minutes).
+/// Returns the quantity filled; an error only when the first order could not be placed.
+#[allow(clippy::too_many_arguments)]
+async fn execute(a: &App, id: &str, sym: &str, side: &str, qty: i64, last: f64, risk_reducing: bool, market: bool) -> Result<i64> {
+    let (mut filled, mut left) = (0i64, qty);
+    for attempt in 0..ATTEMPTS {
+        let oid = if attempt == 0 { id.to_string() } else { format!("{id}-r{attempt}") };
+        let now = Utc::now();
+        // Re-price from the newest print when the stream has one, else the price the caller fetched.
+        let streamed = num(&a.feed.trades(&[sym.to_string()], now)[sym]["p"]);
+        let px = if streamed > 0. { streamed } else { last };
+        let bound = if market { 0. } else { limit_price(side, px, a.feed.quote(sym, now), attempt) };
+        if !market && bound <= 0. { break; }
+        if let Err(e) = submit_limit(a, &oid, sym, side, left, bound, risk_reducing).await {
+            if attempt == 0 { return Err(e); }
+            event(a, &format!("{side} {sym} remainder {left} not sent: {e}"));
+            break;
+        }
+        let Some(o) = settle(a, &oid).await else { break };
+        filled += num(&o["filled_qty"]).floor() as i64;
+        match remainder(qty, filled, o["status"].as_str().unwrap_or(""), attempt, market) {
+            Some(n) => left = n,
+            None => break,
+        }
+    }
+    Ok(filled)
+}
+
 /// Close everything from 15:50 ET (or 10 minutes before an early close): sell longs, buy back shorts.
 /// Each tick retries with a fresh intent id; IOC limits first, market orders in the last 5 minutes.
 async fn flatten(a: &App, session: &str, minute: u32, close_minute: u32, positions: Vec<(String, f64)>) -> Result<()> {
@@ -230,7 +313,7 @@ async fn flatten(a: &App, session: &str, minute: u32, close_minute: u32, positio
         }
         let side = if qty > 0. { "sell" } else { "buy" };
         let id = format!("day-{session}-flat{minute}-{sym}");
-        if let Err(e) = submit_order(a, &id, &sym, side, qty.abs().floor() as i64, px, true).await {
+        if let Err(e) = execute(a, &id, &sym, side, qty.abs().floor() as i64, px, true, market).await {
             event(a, &format!("Flatten {sym} failed: {e}"));
         }
     }
@@ -275,7 +358,9 @@ fn book_trade(a: &App, book: &mut Value, sym: &str, qty: f64, px: f64, slot: u32
     if next.abs() < 1e-9 {
         book["positions"].as_object_mut().unwrap().remove(sym);
     } else {
-        book["positions"][sym] = json!({"qty":next,"px":px,"entered":book["positions"][sym]["entered"].as_u64().unwrap_or(slot as u64)});
+        let p = &book["positions"][sym];
+        let (entered, entry) = (p["entered"].as_u64().unwrap_or(slot as u64), p["entry"].as_f64().unwrap_or(px));
+        book["positions"][sym] = json!({"qty":next,"px":px,"entered":entered,"entry":entry});
     }
 }
 
@@ -382,6 +467,58 @@ async fn minute_snapshot(a: &App, minute: u32) -> Result<()> {
     put(a, "snap_minute", &json!(format!("{}-{minute}", Utc::now().format("%Y-%m-%d"))))
 }
 
+/// Optional protective stops (config `stop_loss_pct`), checked every minute between the open and the flatten.
+/// The real book exits through the normal order path (allowed while paused, it only reduces risk); every shadow
+/// book applies the same rule at the same prices, so the comparison with random stays like for like.
+/// Returns true when a real stop order was sent: positions are then stale until the next reconcile.
+async fn stops(a: &App, session: &str, minute: u32, pct: f64) -> Result<bool> {
+    let holding = held(a);
+    let mut syms: Vec<String> = holding.iter().map(|(s, _)| s.clone()).collect();
+    for name in shadow_names(a) {
+        if let Some(m) = load_book(a, &name)["positions"].as_object() {
+            syms.extend(m.keys().filter(|k| !syms.contains(k)).cloned().collect::<Vec<_>>());
+        }
+    }
+    if syms.is_empty() {
+        return Ok(false);
+    }
+    let prices = latest_prices(a, &syms).await?;
+    let positions = val(a, "positions");
+    let mut acted = false;
+    if !outstanding(a)? {
+        for (sym, qty) in &holding {
+            let entry = positions.as_array().and_then(|ps| ps.iter().find(|p| p["symbol"] == *sym)).map(|p| num(&p["avg_entry_price"])).unwrap_or(0.);
+            let px = num(&prices[sym]["p"]);
+            if !stop_hit(qty.signum(), entry, px, pct) {
+                continue;
+            }
+            let id = format!("day-{session}-stop{minute}-{sym}");
+            record(a, &id, sym, session, slot(minute).unwrap_or(0), &json!({"entry":entry,"price":px}), "STOP", &format!("Protective stop: {:.1}% against the position", pct * 100.))?;
+            let side = if *qty > 0. { "sell" } else { "buy" };
+            acted = true;
+            if let Err(e) = execute(a, &id, sym, side, qty.abs().floor() as i64, px, true, false).await {
+                event(a, &format!("Stop {sym} failed: {e}"));
+            }
+        }
+    }
+    for name in shadow_names(a) {
+        let mut book = load_book(a, &name);
+        let hits: Vec<(String, f64, f64)> = book["positions"].as_object().map(|m| m.iter().filter_map(|(s, p)| {
+            let (q, px) = (num(&p["qty"]), num(&prices[s]["p"]));
+            let entry = p["entry"].as_f64().unwrap_or(num(&p["px"]));
+            stop_hit(q.signum(), entry, px, pct).then(|| (s.clone(), q, px))
+        }).collect()).unwrap_or_default();
+        if hits.is_empty() {
+            continue;
+        }
+        for (s, q, px) in hits {
+            book_trade(a, &mut book, &s, -q, px, 0);
+        }
+        save_book(a, &name, &mut book, &prices)?;
+    }
+    Ok(acted)
+}
+
 pub async fn tick(a: &App) -> Result<()> {
     let now = Utc::now();
     let cal = super::market_calendar(a, now)?;
@@ -435,6 +572,12 @@ pub async fn tick(a: &App) -> Result<()> {
         }
         return done(a);
     }
+    // After a real stop the slot waits one tick, so it plans from reconciled positions (never selling twice).
+    if let Some(pct) = a.cfg.stop_loss_pct {
+        if stops(a, &session, minute, pct).await? {
+            return done(a);
+        }
+    }
     let Some(slot) = slot(minute) else {
         minute_snapshot(a, minute).await?;
         return done(a);
@@ -455,7 +598,8 @@ pub async fn tick(a: &App) -> Result<()> {
     let bars = bars_for(a, &symbols, "5Min", prev).await?;
     let prices = latest_prices(a, &symbols).await?;
     super::fresh(&prices, &["SPY".to_string()], Utc::now(), a.cfg.stale_seconds)?;
-    put(a, "data", &json!({"source":"Alpaca","feed":"IEX — single exchange, not full market","prices":prices,"retrieved_at":now}))?;
+    let from = if a.feed.is_live(Utc::now()) { "websocket" } else { "REST" };
+    put(a, "data", &json!({"source":"Alpaca","feed":"IEX — single exchange, not full market","prices_from":from,"prices":prices,"retrieved_at":now}))?;
     let request = json!({"protocol":1,"action":"infer","now":now.to_rfc3339(),"bars":bars});
     let script = a.cfg.model_script.clone().unwrap_or_else(|| "python/intraday.py".into());
     // The default intraday model runs natively (python/intraday.py stays the training/reference code);
@@ -491,17 +635,33 @@ pub async fn tick(a: &App) -> Result<()> {
         let id = format!("day-{session}-{slot}-{sym}-x");
         record(a, &id, sym, &session, slot, &signals[sym], action, "Score fell below the hold level after the minimum hold")?;
         if !paused && px > 0. {
-            match submit(a, &id, sym, side, qty.abs().floor() as i64, px).await {
+            match execute(a, &id, sym, side, qty.abs().floor() as i64, px, false, false).await {
                 // Keep the entry slot until the position is gone: a partial fill must not restart the minimum hold.
-                Ok(()) => { cash += qty * px; }
+                Ok(n) => { cash += qty.signum() * n as f64 * px; }
                 Err(e) => event(a, &format!("{action} {sym} failed: {e}")),
             }
         }
     }
+    let picks = targets(signals, threshold, a.cfg.max_positions, a.cfg.allow_short);
     for sym in &keep {
         record(a, &format!("day-{session}-{slot}-{sym}-h"), sym, &session, slot, &signals[sym], "HOLD", "Still a pick, above the hold level, or inside the minimum hold")?;
         if entries["slots"][sym].is_null() {
             entries["slots"][sym] = json!(slot);
+        }
+        // A partly filled entry that is still a long pick is brought up to its full size.
+        let q = holding.iter().find(|(h, _)| h == sym).map(|(_, q)| *q).unwrap_or(0.);
+        let px = num(&prices[sym]["p"]);
+        let pick = picks.iter().any(|(s, d)| s == sym && *d > 0.);
+        if !paused && top_up(q, px, equity * a.cfg.max_allocation, pick) {
+            let n = safe_qty(equity, cash, q, px, a.cfg.max_allocation, true);
+            let id = format!("day-{session}-{slot}-{sym}-u");
+            if n > 0 {
+                record(a, &id, sym, &session, slot, &signals[sym], "TOP UP", "Earlier entry only partly filled; still a top pick")?;
+                match execute(a, &id, sym, "buy", n, px, false, false).await {
+                    Ok(f) => { cash -= f as f64 * px * 1.001; }
+                    Err(e) => event(a, &format!("TOP UP {sym} failed: {e}")),
+                }
+            }
         }
     }
     for (sym, dir) in &enter {
@@ -517,8 +677,9 @@ pub async fn tick(a: &App) -> Result<()> {
         let qty = safe_qty(equity, if short { f64::MAX } else { cash }, 0., px, a.cfg.max_allocation, true);
         record(a, &id, sym, &session, slot, &signals[sym], action, if short { "Top short pick below −threshold" } else { "Top pick above threshold" })?;
         if !paused && qty > 0 {
-            match submit(a, &id, sym, side, qty, px).await {
-                Ok(()) => { if !short { cash -= qty as f64 * px * 1.001; } entries["slots"][sym] = json!(slot); }
+            match execute(a, &id, sym, side, qty, px, false, false).await {
+                Ok(0) => event(a, &format!("{action} {sym} not filled after {ATTEMPTS} tries")),
+                Ok(n) => { if !short { cash -= n as f64 * px * 1.001; } entries["slots"][sym] = json!(slot); }
                 Err(e) => event(a, &format!("{action} {sym} failed: {e}")),
             }
         }
@@ -599,6 +760,44 @@ mod tests {
         assert!(keep.is_empty());
         assert_eq!(exit, vec!["A", "C"]);
         assert_eq!(enter, vec![("B".to_string(), -1.)]);
+    }
+    #[test]
+    fn limit_prices_cross_the_quote_and_widen() {
+        // Live quote: through the ask/bid by 5bp, then 10bp, then 20bp, rounded outward to cents.
+        assert_eq!(limit_price("buy", 100., Some((99.98, 100.02)), 0), 100.08);
+        assert_eq!(limit_price("buy", 100., Some((99.98, 100.02)), 1), 100.13);
+        assert_eq!(limit_price("buy", 100., Some((99.98, 100.02)), 2), 100.23);
+        assert_eq!(limit_price("sell", 100., Some((99.98, 100.02)), 0), 99.93);
+        // No quote: ±0.1% around the last trade (the old fixed bound), then 0.2%, 0.3%.
+        assert_eq!(limit_price("buy", 100., None, 0), 100.1);
+        assert_eq!(limit_price("sell", 100., None, 2), 99.7);
+        // A quote 5% away from the last trade is ignored.
+        assert_eq!(limit_price("buy", 100., Some((104.98, 105.02)), 0), 100.1);
+        assert_eq!(limit_price("buy", 0., None, 0), 0.);
+    }
+    #[test]
+    fn partial_fills_resolve() {
+        // IOC canceled with 40 of 100 filled: send the other 60, until attempts run out.
+        assert_eq!(remainder(100, 40, "canceled", 0, false), Some(60));
+        assert_eq!(remainder(100, 90, "expired", 1, false), Some(10));
+        assert_eq!(remainder(100, 90, "canceled", ATTEMPTS - 1, false), None);
+        // Filled, rejected, or a market order: stop.
+        assert_eq!(remainder(100, 100, "filled", 0, false), None);
+        assert_eq!(remainder(100, 0, "rejected", 0, false), None);
+        assert_eq!(remainder(100, 0, "canceled", 0, true), None);
+        // A kept position under half its target is topped up only while it is still a long pick.
+        assert!(top_up(3., 100., 10000., true));
+        assert!(!top_up(3., 100., 10000., false));
+        assert!(!top_up(60., 100., 10000., true));
+        assert!(!top_up(-3., 100., 10000., true));
+    }
+    #[test]
+    fn stops_trigger_on_the_losing_side() {
+        assert!(stop_hit(1., 100., 98., 0.02));
+        assert!(!stop_hit(1., 100., 98.5, 0.02));
+        assert!(stop_hit(-1., 100., 102., 0.02));
+        assert!(!stop_hit(-1., 100., 98., 0.02));
+        assert!(!stop_hit(1., 0., 50., 0.02));
     }
     #[test]
     fn targets_rank_and_cap() {

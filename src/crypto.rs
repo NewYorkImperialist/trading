@@ -209,9 +209,10 @@ fn make_app(db: Connection, cfg: Config, token: String, keys: (String, String)) 
         cfg,
         mode: "crypto".into(),
         token,
-        client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?,
+        client: super::http_client()?,
         cache: Arc::new(Mutex::new(HashMap::new())),
         keys: Some(keys),
+        feed: Default::default(),
     })
 }
 

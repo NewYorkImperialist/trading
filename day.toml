@@ -6,3 +6,5 @@ max_allocation = 0.10
 max_positions = 5
 stale_seconds = 180
 python = ".venv/bin/python"
+# Optional protective stop as a fraction of entry price, applied to the real book and every shadow book alike.
+# Off unless set, e.g. stop_loss_pct = 0.02
