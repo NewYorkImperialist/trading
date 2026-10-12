@@ -1,0 +1,8 @@
+# Day-trading experiment: dedicated Alpaca paper account with exactly this starting capital.
+universe = ["SPY", "QQQ", "IWM", "DIA", "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE", "XLC",
+            "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "JPM", "NFLX", "COST", "LLY", "UNH", "XOM"]
+capital = 100000.0
+max_allocation = 0.10
+max_positions = 5
+stale_seconds = 180
+python = ".venv/bin/python"

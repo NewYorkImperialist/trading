@@ -143,9 +143,20 @@ export function equitySeries(points: Obj[], range: "1D" | "1W" | "1M" | "ALL") {
   const now = Date.now(), span = { "1D": 1, "1W": 7, "1M": 31, ALL: Infinity }[range] * 864e5;
   const by: Record<string, { t: Date; e: number }[]> = { ml: [], rule: [], benchmark: [] };
   for (const p of points || []) if (by[p.s] && now - Date.parse(p.t) <= span) by[p.s].push({ t: new Date(p.t), e: p.e });
-  const n = Math.min(by.ml.length, by.rule.length, by.benchmark.length);
+  const n = Math.min(...Object.values(by).map(a => a.length).filter(l => l > 0), Infinity);
+  if (!isFinite(n)) return { dates: [], ml: [], rule: [], benchmark: [] };
   const cut = (a: any[]) => a.slice(a.length - n);
   return { dates: cut(by.ml).map(p => p.t), ml: cut(by.ml).map(p => p.e), rule: cut(by.rule).map(p => p.e), benchmark: cut(by.benchmark).map(p => p.e) };
+}
+
+// Day-mode slot decisions for one symbol, scored against the next 30 minutes of 5-minute bars.
+export function slotHistory(decisions: Obj[], intra: Bar[], symbol: string, limit = 10) {
+  return (decisions || []).filter(d => d.strategy === "ml" && d.symbol === symbol && d.output?.score != null).slice(0, limit).map(d => {
+    const t = new Date(d.time);
+    const i = intra.findIndex(b => b.t > t);
+    const r = i >= 0 && intra[i + 6] && et(intra[i].t).date === et(intra[i + 6].t).date ? intra[i + 6].o / intra[i].o - 1 : null;
+    return { session: `${et(t).md} ${d.slot || et(t).hm}`, score: d.output.score as number, buy: d.action === "BUY" || d.action === "HOLD", action: d.action as string, r };
+  });
 }
 
 export async function control(action: string, token: string) {
@@ -156,11 +167,17 @@ export const store = {
   get: (k: string) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
   set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
 };
-export const books = (st: Obj) => [
-  { key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
-  { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },
-  { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {} },
-];
+export const isDay = (st: Obj | null) => st?.mode === "day";
+// Books present for this mode: day mode runs the bot against an SPY benchmark; daily mode adds the trend rule.
+export const books = (st: Obj) => (isDay(st)
+  ? [{ key: "ml", id: "DAY BOT", name: "Day bot", p: st.portfolios?.ml || {} },
+     { key: "benchmark", id: "SPY HOLD", name: "SPY hold", p: st.portfolios?.benchmark || {} }]
+  : [{ key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
+     { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },
+     { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {} }]);
+export const threshold = (st: Obj | null) => +(st?.signals?.threshold ?? st?.model?.threshold ?? THRESHOLD);
+export const featureLabel = (st: Obj | null, k: number, long = false) =>
+  isDay(st) ? String(st?.model?.features?.[k] ?? `F${k}`).replace(/_/g, " ").toUpperCase() : (long ? FEATURE_NAMES : FEATURE_LABELS)[k];
 // Positions as a list for any book (ML uses Alpaca's array, shadow books use a symbol map)
 export function positionsOf(p: Obj): Obj[] {
   if (Array.isArray(p.positions)) return p.positions.map((x: Obj) => ({ symbol: x.symbol, qty: +x.qty, avg: +x.avg_entry_price, px: +x.current_price }));

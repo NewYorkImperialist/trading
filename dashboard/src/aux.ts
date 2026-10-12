@@ -1,8 +1,8 @@
 // Auxiliary monitor: trading-app view of the same live data.
 import { candles, equity, spark } from "./charts";
 import {
-  RANGES, FEATURE_NAMES, THRESHOLD, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
-  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, equitySeries, books, positionsOf,
+  RANGES, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
+  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel,
   type Obj, type Range, type View, type Quote,
 } from "./live";
 import type { Bar } from "./charts";
@@ -11,7 +11,11 @@ const css = getComputedStyle(document.documentElement), v = (k: string) => css.g
 const COLORS = { up: v("--up"), down: v("--down"), grid: "#1a1d23", axis: "#7f8592", axisLine: "#23272f", cross: "#7f8592",
   crossTag: "#2a2f38", crossText: "#f4f5f7", tagText: "#fff", sma: v("--sma"), vwap: v("--vwap") };
 const FONT = "Barlow";
-const NAMES: Record<string, string> = { SPY: "SPDR S&P 500 ETF", QQQ: "Invesco QQQ Trust", IWM: "iShares Russell 2000", DIA: "SPDR Dow Jones", TLT: "iShares 20+ Yr Treasury" };
+const NAMES: Record<string, string> = { SPY: "SPDR S&P 500 ETF", QQQ: "Invesco QQQ Trust", IWM: "iShares Russell 2000", DIA: "SPDR Dow Jones", TLT: "iShares 20+ Yr Treasury",
+  XLK: "Technology Select", XLF: "Financial Select", XLE: "Energy Select", XLV: "Health Care Select", XLY: "Consumer Discretionary", XLP: "Consumer Staples",
+  XLI: "Industrial Select", XLU: "Utilities Select", XLB: "Materials Select", XLRE: "Real Estate Select", XLC: "Communication Services",
+  AAPL: "Apple", MSFT: "Microsoft", NVDA: "NVIDIA", AMZN: "Amazon", META: "Meta Platforms", GOOGL: "Alphabet", TSLA: "Tesla", AMD: "Advanced Micro Devices",
+  AVGO: "Broadcom", JPM: "JPMorgan Chase", NFLX: "Netflix", COST: "Costco", LLY: "Eli Lilly", UNH: "UnitedHealth", XOM: "Exxon Mobil" };
 const $ = (id: string) => document.getElementById(id)!;
 const fs = () => parseFloat(getComputedStyle(document.body).fontSize) * .92;
 const muted = (s: string) => s.charAt(0) + s.slice(1).toLowerCase();
@@ -63,7 +67,7 @@ function renderHead(b?: Bar) {
 
 function renderWatch() {
   if (!st) return;
-  const sig = st.signals?.signals || {};
+  const sig = st.signals?.signals || {}, thr = threshold(st);
   $("watch").innerHTML = universe.map(s => {
     const q = quotes[s], ch = q ? q.px - q.ref : 0, sc = sig[s]?.score;
     const line = intraSpark[s]?.length > 1 ? intraSpark[s] : (daily[s] || []).slice(-20).map(b => b.c);
@@ -71,7 +75,7 @@ function renderWatch() {
       <span class="wl-sym">${esc(s)}</span><span class="wl-px">${q ? f(q.px) : "—"}</span>
       <span class="wl-name">${esc(NAMES[s] || "")}</span><span class="wl-ch ${cl(ch)}">${q ? sg(ch / q.ref * 100) + "%" : ""}</span>
       <div class="wl-spark">${line.length > 1 ? spark(line, 150, 22, COLORS.up, COLORS.down) : "<span></span>"}
-        <span class="sig ${sc > THRESHOLD ? "buy" : "cash"} cond">${sc == null ? "—" : sc > THRESHOLD ? "Buy" : "Cash"}</span></div></div>`;
+        <span class="sig ${sc > thr ? "buy" : "cash"} cond">${sc == null ? "—" : sc > thr ? (isDay(st) ? "Pick" : "Buy") : isDay(st) ? "—" : "Cash"}</span></div></div>`;
   }).join("");
   document.querySelectorAll<HTMLElement>(".wl-row").forEach(r => r.onclick = () => { sel = r.dataset.s!; renderWatch(); renderSignal(); loadChart(); });
 }
@@ -86,14 +90,14 @@ function renderSignal() {
   }
   const lim = .0025, pos = (x: number) => 50 + Math.max(-1, Math.min(1, x / lim)) * 50;
   const b = breakdown(model, s.features), mx = Math.max(...b.parts.map(p => Math.abs(p.c)), 1e-9);
-  const buy = s.score > THRESHOLD;
+  const thr = threshold(st), buy = s.score > thr;
   $("signal").innerHTML = `<div class="ph" style="padding:12px 0 6px"><h3 class="cond">Model signal · ${esc(sel)}</h3><span class="muted" style="font-size:.82em">latest decision</span></div>
-    <div class="bigv ${s.score > 0 ? "up" : "down"}">${sg(s.score * 100, 3)}%</div><div class="muted">predicted next-session return</div>
+    <div class="bigv ${s.score > 0 ? "up" : "down"}">${sg(s.score * 100, 3)}%</div><div class="muted">predicted ${isDay(st) ? "next 30-minute" : "next-session"} return</div>
     <div class="meter"><div class="bar" style="left:${Math.min(50, pos(s.score))}%;width:${Math.abs(pos(s.score) - 50)}%;background:${s.score >= 0 ? "var(--up)" : "var(--down)"}"></div>
-      <div class="zero"></div><div class="mk" style="left:${pos(THRESHOLD)}%" title="Buy threshold"></div></div>
-    <div class="scale"><span>−0.25%</span><span>0</span><span>buy at +0.10%</span><span>+0.25%</span></div>
-    <div class="verdict"><span class="muted">Decision</span><b style="color:${buy ? "var(--accent)" : "var(--muted)"}">${buy ? "BUY · UP TO 20%" : "STAY IN CASH"}</b></div>
-    <div class="contrib">${b.parts.map(p => { const w = Math.abs(p.c) / mx * 50; return `<span class="muted">${FEATURE_NAMES[p.k]}</span>
+      <div class="zero"></div><div class="mk" style="left:${pos(thr)}%" title="Threshold"></div></div>
+    <div class="scale"><span>−0.25%</span><span>0</span><span>${isDay(st) ? "pick" : "buy"} at ${sg(thr * 100, 3)}%</span><span>+0.25%</span></div>
+    <div class="verdict"><span class="muted">Decision</span><b style="color:${buy ? "var(--accent)" : "var(--muted)"}">${buy ? (isDay(st) ? "CANDIDATE · TOP 5 GET 10%" : "BUY · UP TO 20%") : "STAY IN CASH"}</b></div>
+    <div class="contrib">${b.parts.map(p => { const w = Math.abs(p.c) / mx * 50; return `<span class="muted">${featureLabel(st, p.k, true)}</span>
       <span class="cbar"><span style="left:${p.c >= 0 ? 50 : 50 - w}%;width:${w}%;background:${p.c >= 0 ? "var(--up)" : "var(--down)"}"></span><em></em></span>
       <span class="${cl(p.c)}" style="text-align:right">${sg(p.c * 1e4, 1)}bp</span>`; }).join("")}</div>`;
 }
@@ -106,12 +110,14 @@ let eqSeries = equitySeries([], "ALL");
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
 function drawEquity() {
   eqSeries = equitySeries(eqPoints, eqRange); eqOpts.fontSize = fs() * .9;
+  eqOpts.base = st?.capital || 10000;
   eqChart.set([{ values: eqSeries.ml, color: COLORS.up }], eqSeries.dates);
   if (eqSeries.dates.length < 2) renderMl(-1);
 }
 function renderMl(i: number) {
   if (!st) return;
   const cap = st.capital || 10000, live = +st.portfolios?.ml?.equity || cap;
+  document.querySelector(".right .card .cond")!.textContent = isDay(st) ? "Day bot · paper account" : "ML Ridge · paper account";
   const val = i >= 0 && eqSeries.ml[i] != null ? eqSeries.ml[i] : live;
   $("mlv").textContent = money(val);
   $("mlch").innerHTML = `<span class="${cl(val - cap)}">${sg(val - cap)} (${sg((val / cap - 1) * 100)}%)</span>
@@ -119,8 +125,8 @@ function renderMl(i: number) {
 }
 function renderRace() {
   if (!st) return;
-  const cap = st.capital || 10000, colors = [COLORS.up, v("--s-rule"), v("--s-bh")];
-  $("race").innerHTML = books(st).map((b, k) => ({ ...b, e: +b.p.equity || cap, c: colors[k] })).sort((a, b) => b.e - a.e).map((b, i) => {
+  const cap = st.capital || 10000, colors: Obj = { ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh") };
+  $("race").innerHTML = books(st).map(b => ({ ...b, e: +b.p.equity || cap, c: colors[b.key] })).sort((a, b) => b.e - a.e).map((b, i) => {
     const t = b.e / cap - 1;
     return `<span class="rank">${i + 1}</span><span class="nm"><i style="background:${b.c}"></i>${b.name}</span><span class="hi">${money(b.e, 0)}</span><span class="${cl(t)}" style="font-weight:600">${sg(t * 100)}%</span>`;
   }).join("");
@@ -172,20 +178,22 @@ const tabs: Record<string, () => string> = {
       }).join("") + `</tbody></table>`;
   },
   dec: () => {
-    const rows = universe.flatMap(s => decisionHistory(st!.decisions, daily[s] || [], s, 5).map(h => ({ s, ...h }))).sort((a, b) => b.session.localeCompare(a.session));
+    const rows: any[] = isDay(st)
+      ? (st!.decisions || []).filter((d: Obj) => d.output?.score != null).slice(0, 60).map((d: Obj) => ({ s: d.symbol, session: `${et(new Date(d.time)).md} ${d.slot || ""}`, score: d.output.score, buy: d.action === "BUY" || d.action === "HOLD", action: d.action, r: null }))
+      : universe.flatMap(s => decisionHistory(st!.decisions, daily[s] || [], s, 5).map(h => ({ s, ...h }))).sort((a, b) => b.session.localeCompare(a.session));
     if (!rows.length) return `<div class="muted" style="padding:14px 16px">No decisions recorded yet.</div>`;
     return `<table><thead><tr><th>Session</th><th>Symbol</th><th>Prediction</th><th>Threshold</th><th>Decision</th><th>Next day</th><th>Result</th></tr></thead><tbody>` +
-      rows.map(h => `<tr><td class="muted">${esc(h.session)}</td><td class="tsym">${esc(h.s)}</td><td class="${cl(h.score)}">${sg(h.score * 100, 3)}%</td><td class="muted">+0.100%</td>
-        <td style="color:${h.buy ? "var(--accent)" : "var(--muted)"};font-weight:600">${h.buy ? "Buy" : "Cash"}</td>
+      rows.map(h => `<tr><td class="muted">${esc(h.session)}</td><td class="tsym">${esc(h.s)}</td><td class="${cl(h.score)}">${sg(h.score * 100, 3)}%</td><td class="muted">${sg(threshold(st) * 100, 3)}%</td>
+        <td style="color:${h.buy ? "var(--accent)" : h.action === "SELL" ? "var(--down)" : "var(--muted)"};font-weight:600">${h.action ? h.action.charAt(0) + h.action.slice(1).toLowerCase() : h.buy ? "Buy" : "Cash"}</td>
         <td class="${h.r == null ? "muted" : cl(h.r)}">${h.r == null ? "Pending" : sg(h.r * 100) + "%"}</td>
         <td class="${h.r == null || !h.buy ? "muted" : h.r > 0 ? "up" : "down"}">${h.r == null ? "…" : !h.buy ? "—" : h.r > 0 ? "Hit" : "Miss"}</td></tr>`).join("") + `</tbody></table>`;
   },
   perf: () => {
-    const cap = st!.capital || 10000, test = st!.model?.test || {}, colors = [COLORS.up, v("--s-rule"), v("--s-bh")];
+    const cap = st!.capital || 10000, test = st!.model?.test || {}, colors: Obj = { ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh") };
     return `<table><thead><tr><th>Strategy</th><th>Live value</th><th>Live return</th><th>Max drawdown</th><th>Turnover</th><th>Backtest (test)</th><th>Backtest max DD</th></tr></thead><tbody>` +
-      books(st!).map((b, k) => {
-        const e = +b.p.equity || cap, t = e / cap - 1, bt = test[b.key];
-        return `<tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:${colors[k]};margin-right:8px"></span>${b.name}</td><td>${money(e)}</td>
+      books(st!).map(b => {
+        const e = +b.p.equity || cap, t = e / cap - 1, bt = isDay(st) ? null : test[b.key];
+        return `<tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:${colors[b.key]};margin-right:8px"></span>${b.name}</td><td>${money(e)}</td>
           <td class="${cl(t)}">${sg(t * 100)}%</td><td class="down">${sg((+b.p.drawdown || 0) * 100)}%</td><td>${f(+b.p.turnover || 0)}×</td>
           <td class="${bt ? cl(bt.return_pct) : ""}">${bt ? sg(bt.return_pct) + "%" : "—"}</td><td class="down">${bt ? sg(bt.drawdown_pct) + "%" : "—"}</td></tr>`;
       }).join("") + `</tbody></table>`;

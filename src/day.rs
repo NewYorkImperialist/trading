@@ -1,0 +1,240 @@
+// Intraday mode: 15-minute decision slots, long only, flat by 15:50 ET.
+// Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
+use super::{event, num, put, py, py_script, reconcile, safe_qty, submit, submit_order, terminal, val, App, Result, DATA};
+use chrono::{Timelike, Utc};
+use chrono_tz::America::New_York;
+use rusqlite::params;
+use serde_json::{json, Value};
+
+pub const FIRST_SLOT: u32 = 9 * 60 + 45;
+pub const LAST_SLOT: u32 = 15 * 60 + 30;
+pub const FLATTEN: u32 = 15 * 60 + 50;
+pub const SLOT_MINUTES: u32 = 15;
+
+/// Slot index for an ET minute-of-day, or None outside 09:45–15:30.
+pub fn slot(minute: u32) -> Option<u32> {
+    (FIRST_SLOT..=LAST_SLOT).contains(&minute).then(|| (minute - FIRST_SLOT) / SLOT_MINUTES)
+}
+
+/// Symbols to hold: highest scores above the model threshold, at most `max` of them.
+pub fn targets(signals: &Value, threshold: f64, max: usize) -> Vec<String> {
+    let mut ranked: Vec<(String, f64)> = signals
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(s, v)| v["score"].as_f64().filter(|x| x.is_finite() && *x > threshold).map(|x| (s.clone(), x)))
+                .collect()
+        })
+        .unwrap_or_default();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    ranked.into_iter().take(max).map(|(s, _)| s).collect()
+}
+
+fn outstanding(a: &App) -> Result<bool> {
+    let db = a.db.lock().unwrap();
+    let mut st = db.prepare("SELECT status FROM intents")?;
+    let states = st.query_map([], |r| r.get::<_, String>(0))?;
+    let answer = states.filter_map(|r| r.ok()).any(|s| !terminal(&s));
+    Ok(answer)
+}
+
+fn held(a: &App) -> Vec<(String, f64)> {
+    val(a, "positions")
+        .as_array()
+        .map(|ps| ps.iter().map(|p| (p["symbol"].as_str().unwrap_or("").to_string(), num(&p["qty"]))).filter(|(_, q)| *q > 0.).collect())
+        .unwrap_or_default()
+}
+
+async fn latest_prices(a: &App) -> Result<Value> {
+    let symbols = a.cfg.universe.join(",");
+    let prices = a
+        .api(reqwest::Method::GET, format!("{DATA}/v2/stocks/trades/latest?symbols={symbols}&feed=iex"), None)
+        .await?["trades"]
+        .clone();
+    Ok(prices)
+}
+
+async fn bars_since(a: &App, start: &str) -> Result<Value> {
+    let symbols = a.cfg.universe.join(",");
+    let end = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let mut bars = json!({});
+    let mut token = String::new();
+    for _ in 0..20 {
+        let url = format!("{DATA}/v2/stocks/bars?symbols={symbols}&timeframe=5Min&start={start}T00:00:00Z&end={end}&feed=iex&adjustment=split&limit=10000&sort=asc{token}");
+        let page = a.api(reqwest::Method::GET, url, None).await?;
+        for sym in &a.cfg.universe {
+            let mut existing = bars[sym].as_array().cloned().unwrap_or_default();
+            existing.extend(page["bars"][sym].as_array().cloned().unwrap_or_default());
+            bars[sym] = json!(existing);
+        }
+        match page["next_page_token"].as_str() {
+            Some(t) => token = format!("&page_token={t}"),
+            None => break,
+        }
+    }
+    Ok(bars)
+}
+
+/// Sell everything at or after 15:50 ET. Retries every tick with a fresh intent id until flat.
+async fn flatten(a: &App, session: &str, minute: u32) -> Result<()> {
+    let positions = held(a);
+    if positions.is_empty() {
+        put(a, "flattened", &json!(session))?;
+        return Ok(());
+    }
+    if outstanding(a)? {
+        return Ok(());
+    }
+    let prices = latest_prices(a).await?;
+    for (sym, qty) in positions {
+        let px = num(&prices[&sym]["p"]);
+        if px <= 0. {
+            continue;
+        }
+        let id = format!("day-{session}-flat{minute}-{sym}");
+        // Flattening is risk-reducing, so it proceeds even when new orders are paused.
+        if let Err(e) = submit_order(a, &id, &sym, "sell", qty.floor() as i64, px, true).await {
+            event(a, &format!("Flatten {sym} failed: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot(a: &App, prices: &Value) -> Result<()> {
+    let now = Utc::now();
+    let account = val(a, "account");
+    let equity = num(&account["equity"]);
+    // Benchmark: the starting capital held in SPY since the experiment began.
+    let spy = num(&prices["SPY"]["p"]);
+    let mut base = val(a, "spy_base");
+    if base.is_null() && spy > 0. {
+        base = json!(spy);
+        put(a, "spy_base", &base)?;
+    }
+    let bench = if num(&base) > 0. && spy > 0. { a.cfg.capital * spy / num(&base) } else { a.cfg.capital };
+    put(a, "benchmark", &json!({"equity":bench,"cash":0.,"positions":{},"turnover":0.}))?;
+    let db = a.db.lock().unwrap();
+    db.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,'ml',?2)",
+        params![now.to_rfc3339(), json!({"strategy":"ml","time":now,"equity":equity,"cash":num(&account["cash"])}).to_string()])?;
+    db.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,'benchmark',?2)",
+        params![now.to_rfc3339(), json!({"strategy":"benchmark","time":now,"equity":bench}).to_string()])?;
+    Ok(())
+}
+
+pub async fn tick(a: &App) -> Result<()> {
+    let now = Utc::now();
+    let cal = py(a, json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}))?;
+    put(a, "calendar", &cal)?;
+    reconcile(a).await?;
+    let done = |a: &App| -> Result<()> {
+        put(a, "updated", &json!(Utc::now()))?;
+        put(a, "error", &Value::Null)?;
+        Ok(())
+    };
+    if cal["open"] != true {
+        return done(a);
+    }
+    let clock = a.get("/v2/clock").await?;
+    if clock["is_open"] != true {
+        return Err("Calendar and broker clock disagree".into());
+    }
+    let session = cal["session"].as_str().ok_or("Missing session")?.to_string();
+    let et = now.with_timezone(&New_York);
+    let minute = et.hour() * 60 + et.minute();
+    // Early closes: flatten 10 minutes before the actual close as well.
+    let close_minute = cal["close_at"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|c| { let c = c.with_timezone(&New_York); c.hour() * 60 + c.minute() })
+        .unwrap_or(16 * 60);
+    if minute >= FLATTEN.min(close_minute.saturating_sub(10)) {
+        if val(a, "flattened") != json!(session) {
+            flatten(a, &session, minute).await?;
+        }
+        return done(a);
+    }
+    let Some(slot) = slot(minute) else { return done(a) };
+    let key = format!("{session}-d{slot}");
+    if val(a, "checked_slot") == json!(key) {
+        return done(a);
+    }
+    if outstanding(a)? {
+        return Err("Previous orders still pending; waiting before the next slot".into());
+    }
+    let prev = cal["previous_session"].as_str().ok_or("Missing previous session")?;
+    let bars = bars_since(a, prev).await?;
+    let prices = latest_prices(a).await?;
+    super::fresh(&prices, &["SPY".to_string()], Utc::now(), a.cfg.stale_seconds)?;
+    put(a, "data", &json!({"source":"Alpaca","feed":"IEX — single exchange, not full market","prices":prices,"retrieved_at":now}))?;
+    let inference = py_script(a, "python/intraday.py", json!({"protocol":1,"action":"infer","now":now.to_rfc3339(),"bars":bars}))?;
+    put(a, "signals", &inference)?;
+    let signals = &inference["signals"];
+    let threshold = inference["threshold"].as_f64().ok_or("Model threshold missing")?;
+    let want = targets(signals, threshold, a.cfg.max_positions);
+    let paused = val(a, "paused") == true || val(a, "stop_orders") == true;
+    let account = val(a, "account");
+    let equity = num(&account["equity"]);
+    let mut cash = num(&account["cash"]);
+    let holding = held(a);
+    // Exits first so their cash can fund entries in the same slot.
+    for (sym, qty) in &holding {
+        if want.contains(sym) {
+            continue;
+        }
+        let px = num(&prices[sym]["p"]);
+        let id = format!("day-{session}-{slot}-{sym}-s");
+        record(a, &id, sym, &session, slot, &signals[sym], "SELL", "Dropped out of the top picks")?;
+        if !paused && px > 0. {
+            submit(a, &id, sym, "sell", qty.floor() as i64, px).await?;
+            cash += qty * px;
+        }
+    }
+    for sym in &want {
+        if holding.iter().any(|(s, _)| s == sym) {
+            record(a, &format!("day-{session}-{slot}-{sym}-h"), sym, &session, slot, &signals[sym], "HOLD", "Still a top pick")?;
+            continue;
+        }
+        let px = num(&prices[sym]["p"]);
+        let qty = safe_qty(equity, cash, 0., px, a.cfg.max_allocation, true);
+        let id = format!("day-{session}-{slot}-{sym}-b");
+        record(a, &id, sym, &session, slot, &signals[sym], "BUY", "Top pick above threshold")?;
+        if !paused && qty > 0 {
+            submit(a, &id, sym, "buy", qty, px).await?;
+            cash -= qty as f64 * px * 1.001;
+        }
+    }
+    snapshot(a, &prices)?;
+    put(a, "checked_slot", &json!(key))?;
+    done(a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(a: &App, id: &str, sym: &str, session: &str, slot: u32, signal: &Value, action: &str, reason: &str) -> Result<()> {
+    let minute = FIRST_SLOT + slot * SLOT_MINUTES;
+    a.db.lock().unwrap().execute(
+        "INSERT OR IGNORE INTO decisions VALUES(?1,?2,'ml',?3,?4)",
+        params![id, Utc::now().to_rfc3339(), sym, json!({"reason":reason,"action":action,"cutoff":session,
+            "slot":format!("{:02}:{:02}", minute / 60, minute % 60),"output":signal}).to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slots_cover_the_session() {
+        assert_eq!(slot(9 * 60 + 44), None);
+        assert_eq!(slot(9 * 60 + 45), Some(0));
+        assert_eq!(slot(10 * 60), Some(1));
+        assert_eq!(slot(15 * 60 + 30), Some(23));
+        assert_eq!(slot(15 * 60 + 31), None);
+    }
+    #[test]
+    fn targets_rank_and_cap() {
+        let s = json!({"A":{"score":0.003},"B":{"score":0.001},"C":{"score":0.005},"D":{"score":0.0004},"E":{"score":null}});
+        assert_eq!(targets(&s, 0.0009, 2), vec!["C", "A"]);
+        assert_eq!(targets(&s, 0.0009, 5), vec!["C", "A", "B"]);
+        assert!(targets(&s, 0.01, 5).is_empty());
+    }
+}

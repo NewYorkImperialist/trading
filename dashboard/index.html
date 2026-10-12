@@ -37,14 +37,14 @@
     </section>
 
     <section class="p" style="grid-area: equity">
-      <h2>EQUITY <span class="legend"><span><i style="background:var(--up)"></i>ML</span><span><i style="background:var(--s-rule)"></i>RULE</span><span><i style="background:var(--s-bh)"></i>B&amp;H</span></span>
+      <h2>EQUITY <span class="legend"><span><i style="background:var(--up)"></i><span id="eqLegMl">ML</span></span><span id="ruleLeg"><i style="background:var(--s-rule)"></i>RULE</span><span><i style="background:var(--s-bh)"></i><span id="eqLegBh">B&amp;H</span></span></span>
         <span class="seg" id="eqr"><button data-r="1D">1D</button><button data-r="1W">1W</button><button data-r="1M">1M</button><button data-r="ALL" class="on">ALL</button></span><span class="r" id="eqDate"></span></h2>
       <div class="body" style="flex:none;overflow:visible;padding-bottom:2px"><table id="books"></table></div>
       <div class="fill"><svg id="equity"></svg></div>
     </section>
 
     <section class="p" style="grid-area: book">
-      <h2>POSITIONS · ML<span class="r">max 20% / symbol</span></h2>
+      <h2>POSITIONS<span class="r" id="posNote">max 20% / symbol</span></h2>
       <div class="body" style="flex:none"><table id="pos"></table></div>
       <h2>ORDER BLOTTER<span class="r" id="blotterNote">latest</span></h2>
       <div class="body" style="flex:1"><table id="blotter"></table></div>
@@ -52,7 +52,7 @@
 
     <div class="side">
       <section class="p">
-        <h2>WATCHLIST · SIGNALS<span class="r">buy if score &gt; +0.00100</span></h2>
+        <h2>WATCHLIST · SIGNALS<span class="r" id="thrNote"></span></h2>
         <div class="body"><table id="watch" class="click"></table></div>
       </section>
       <section class="p">

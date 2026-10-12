@@ -19,7 +19,7 @@ FROM python:3.12-slim-bookworm
 WORKDIR /app
 COPY python/requirements.lock.txt python/
 RUN python -m venv .venv && .venv/bin/pip install --no-cache-dir -r python/requirements.lock.txt
-COPY config.toml ./
+COPY config.toml day.toml ./
 COPY python python
 COPY --from=rust /src/target/release/paper-lab /usr/local/bin/paper-lab
 COPY --from=web /src/dashboard/dist dashboard/dist

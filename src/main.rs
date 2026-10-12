@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 use tower_http::services::{ServeDir, ServeFile};
+mod day;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
 struct PidGuard(String);
@@ -33,6 +34,9 @@ struct Config {
     max_allocation: f64,
     stale_seconds: i64,
     python: String,
+    // Day mode only: concurrent positions held at once.
+    #[serde(default)]
+    max_positions: usize,
 }
 #[derive(Clone)]
 struct App {
@@ -80,8 +84,11 @@ fn event(a: &App, message: &str) {
     );
 }
 fn py(a: &App, input: Value) -> Result<Value> {
+    py_script(a, "python/lab.py", input)
+}
+fn py_script(a: &App, script: &str, input: Value) -> Result<Value> {
     let mut p = Command::new(&a.cfg.python)
-        .args(["python/lab.py", "protocol"])
+        .args([script, "protocol"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -187,7 +194,7 @@ async fn reconcile(a: &App) -> Result<()> {
             || !orders.as_array().ok_or("Invalid orders")?.is_empty()
             || (num(&account["equity"]) - a.cfg.capital).abs() > 1.
         {
-            return Err("Starting account must be clean, no order history/positions, and exactly configured $10,000 budget. Use a new dedicated paper account; lab never resets it".into());
+            return Err(format!("Starting account must be clean, no order history/positions, and exactly the configured ${:.0} budget. Use a new dedicated paper account; lab never resets it", a.cfg.capital).into());
         }
         put(
             a,
@@ -325,7 +332,11 @@ async fn reconcile(a: &App) -> Result<()> {
     Ok(())
 }
 async fn submit(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f64) -> Result<()> {
-    if val(a, "paused") == true || val(a, "stop_orders") == true {
+    submit_order(a, id, symbol, side, qty, price, false).await
+}
+/// `risk_reducing` lets an exit through while the operator has paused new orders (used by day-mode flattening).
+async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, price: f64, risk_reducing: bool) -> Result<()> {
+    if !(risk_reducing && side == "sell") && (val(a, "paused") == true || val(a, "stop_orders") == true) {
         return Err("New orders paused by operator".into());
     }
     {
@@ -867,7 +878,7 @@ fn ml_metrics(a: &App, ac: &Value) -> Value {
     json!({"equity":e,"last_equity":num(&ac["last_equity"]),"cash":num(&ac["cash"]),"positions":val(a,"positions"),"realized":realized,"income":val(a,"broker_income"),"turnover":turnover,"drawdown":dd,"peak":peak})
 }
 async fn status(State(a): State<App>) -> Json<Value> {
-    let model = std::fs::read_to_string("models/active.json")
+    let model = std::fs::read_to_string(if a.mode == "day" { "models/day-active.json" } else { "models/active.json" })
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let ml = if a.mode == "demo" {
@@ -877,7 +888,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
         ml_metrics(&a, &ac)
     };
     Json(
-        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":{"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")},"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"model":model}),
+        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" { json!({"ml":ml,"benchmark":val(&a,"benchmark")}) } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -1015,17 +1026,33 @@ fn demo(a: &App) -> Result<()> {
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let requested = std::env::args().nth(1).unwrap_or("demo".into());
-    let checking = requested == "check";
-    let mode = if checking {
+    let checking = requested == "check" || requested == "check-day";
+    let mode = if requested == "check" {
         "paper".to_string()
+    } else if requested == "check-day" {
+        "day".to_string()
     } else {
         requested
     };
-    if !["demo", "paper"].contains(&mode.as_str()) {
-        return Err("Usage: cargo run -- demo|paper".into());
+    if !["demo", "paper", "day"].contains(&mode.as_str()) {
+        return Err("Usage: cargo run -- demo|paper|day".into());
     }
-    let cfg: Config = toml::from_str(&std::fs::read_to_string("config.toml")?)?;
-    if cfg.capital != 10000.
+    let config_file = if mode == "day" { "day.toml" } else { "config.toml" };
+    let cfg: Config = toml::from_str(&std::fs::read_to_string(config_file)?)?;
+    let symbols_ok = !cfg.universe.is_empty()
+        && cfg.universe.iter().all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase()));
+    if mode == "day" {
+        if cfg.capital < 25000.
+            || cfg.max_allocation <= 0.
+            || cfg.max_allocation > 0.2
+            || cfg.max_positions == 0
+            || cfg.max_positions as f64 * cfg.max_allocation > 1.
+            || cfg.universe.len() > 40
+            || !symbols_ok
+        {
+            return Err("Invalid day-trading universe/budget/allocation".into());
+        }
+    } else if cfg.capital != 10000.
         || cfg.max_allocation <= 0.
         || cfg.max_allocation > 0.2
         || cfg.universe.is_empty()
@@ -1108,7 +1135,8 @@ async fn main() -> Result<()> {
     let worker = a.clone();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = tick(&worker).await {
+            let result = if worker.mode == "day" { day::tick(&worker).await } else { tick(&worker).await };
+            if let Err(e) = result {
                 let message = e.to_string();
                 if val(&worker, "error") != message {
                     event(&worker, &message);
@@ -1203,6 +1231,7 @@ mod tests {
                 max_allocation: 0.2,
                 stale_seconds: 180,
                 python: ".venv/bin/python".into(),
+                max_positions: 0,
             },
             mode: "paper".into(),
             token: "test-token".into(),

@@ -1,8 +1,9 @@
 // Main monitor: dense terminal view.
 import { candles, equity, spark } from "./charts";
 import {
-  RANGES, FEATURE_LABELS, THRESHOLD, et, fmtNum as f, signed as sg, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
-  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, equitySeries, control, store, books, positionsOf,
+  RANGES, et, fmtNum as f, signed as sg, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
+  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, control, store, books, positionsOf,
+  isDay, threshold, featureLabel,
   type Obj, type Range, type View, type Quote,
 } from "./live";
 import type { Bar } from "./charts";
@@ -55,6 +56,8 @@ function drawChart() {
   $("chartTitle").textContent = view?.title || "";
   chart.setData(view?.bars || []);
   document.querySelectorAll<HTMLElement>("#symTabs button").forEach(b => b.classList.toggle("on", b.textContent === sel));
+  const symSel = document.getElementById("symSel") as HTMLSelectElement | null;
+  if (symSel && symSel.value !== sel) symSel.value = sel;
   document.querySelectorAll<HTMLElement>("#tf button").forEach(b => b.classList.toggle("on", b.dataset.r === range));
 }
 
@@ -67,7 +70,9 @@ const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [
 function drawEquity() {
   eqSeries = equitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs();
-  eqChart.set([{ values: eqSeries.ml, color: COLORS.up }, { values: eqSeries.rule, color: v("--s-rule") }, { values: eqSeries.benchmark, color: v("--s-bh") }], eqSeries.dates);
+  eqOpts.base = st?.capital || 10000;
+  const others = [{ values: eqSeries.rule, color: v("--s-rule") }, { values: eqSeries.benchmark, color: v("--s-bh") }].filter(x => x.values.length);
+  eqChart.set([{ values: eqSeries.ml, color: COLORS.up }, ...others], eqSeries.dates);
   if (eqSeries.dates.length < 2) renderBooks(-1);
 }
 function renderBooks(i: number) {
@@ -76,10 +81,10 @@ function renderBooks(i: number) {
   $("eqDate").textContent = hist ? `${et(eqSeries.dates[i]).date} ${et(eqSeries.dates[i]).hm}` : "LIVE";
   const cap = st.capital || 10000;
   $("books").innerHTML = `<thead><tr><th>BOOK</th><th>EQUITY</th><th>TOTAL%</th><th>MAX DD</th><th>CASH</th><th>TURN</th></tr></thead><tbody>` +
-    books(st).map((b, k) => {
-      const series = [eqSeries.ml, eqSeries.rule, eqSeries.benchmark][k];
-      const val = hist ? series[i] : +b.p.equity || cap;
-      const color = [COLORS.up, v("--s-rule"), v("--s-bh")][k];
+    books(st).map(b => {
+      const series = (eqSeries as any)[b.key] as number[];
+      const val = hist && series?.[i] != null ? series[i] : +b.p.equity || cap;
+      const color = ({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh") } as Obj)[b.key];
       return `<tr><td><span class="sw" style="background:${color}"></span>${b.id}</td><td class="hi">${f(val)}</td>
         <td class="${cl(val - cap)}">${sg((val / cap - 1) * 100)}%</td><td class="down">${sg((+b.p.drawdown || 0) * 100)}%</td>
         <td>${f(+b.p.cash || 0)}</td><td>${f(+b.p.turnover || 0)}x</td></tr>`;
@@ -89,7 +94,8 @@ function renderBooks(i: number) {
 // Watchlist + decision panel
 function renderWatch() {
   if (!st) return;
-  const sig = st.signals?.signals || {};
+  const sig = st.signals?.signals || {}, thr = threshold(st);
+  $("thrNote").textContent = `${isDay(st) ? "top 5 picks above" : "buy if score >"} ${sg(thr, 5)}`;
   $("watch").innerHTML = `<thead><tr><th>SYM</th><th>LAST</th><th>CHG</th><th>CHG%</th><th>20D</th><th>SCORE</th><th>SIG</th></tr></thead><tbody>` +
     universe.map(s => {
       const q = quotes[s], ch = q ? q.px - q.ref : 0, sc = sig[s]?.score;
@@ -99,7 +105,7 @@ function renderWatch() {
         <td class="${cl(ch)}">${q ? sg(ch / q.ref * 100) + "%" : ""}</td>
         <td>${closes.length > 1 ? spark(closes, 56, 14, COLORS.up, COLORS.down) : ""}</td>
         <td class="hi">${sc != null ? sg(sc, 5) : "—"}</td>
-        <td class="${sc > THRESHOLD ? "up" : "dim"}">${sc == null ? "—" : sc > THRESHOLD ? "BUY" : "CASH"}</td></tr>`;
+        <td class="${sc > thr ? "up" : "dim"}">${sc == null ? "—" : sc > thr ? (isDay(st) ? "PICK" : "BUY") : isDay(st) ? "—" : "CASH"}</td></tr>`;
     }).join("") + `</tbody>`;
   document.querySelectorAll<HTMLElement>("#watch tbody tr").forEach(r => r.onclick = () => select(r.dataset.s!));
 }
@@ -118,18 +124,18 @@ function renderDecision() {
     const b = breakdown(model, s.features), mx = Math.max(.0012, ...b.parts.map(p => Math.abs(p.c)));
     const held = positionsOf(st.portfolios?.ml || {}).some(p => p.symbol === sel);
     html = `<table><thead><tr><th>FEATURE</th><th>VALUE</th><th>Z</th><th>WEIGHT</th><th>CONTRIB</th><th style="width:28%"></th></tr></thead><tbody>` +
-      b.parts.map(p => `<tr><td>${FEATURE_LABELS[p.k]}</td><td class="${cl(p.x)}">${sg(p.x * 100)}%</td><td>${sg(p.z)}</td>
+      b.parts.map(p => `<tr><td>${featureLabel(st, p.k)}</td><td class="${cl(p.x)}">${sg(p.x * 100)}%</td><td>${sg(p.z)}</td>
         <td class="dim">${sg(p.w * 1e4, 1)}bp</td><td class="${cl(p.c)}">${sg(p.c * 1e4, 1)}bp</td><td>${gauge(p.c, mx)}</td></tr>`).join("") +
       `<tr><td>INTERCEPT</td><td></td><td></td><td></td><td class="${cl(b.intercept)}">${sg(b.intercept * 1e4, 1)}bp</td><td>${gauge(b.intercept, mx)}</td></tr></tbody></table>
-      <div class="verdict"><span>SCORE <b class="hi">${sg(s.score * 1e4, 1)}bp</b> <span class="dim">vs threshold +10.0bp</span></span>
-        <b class="${s.score > THRESHOLD ? "up" : "dim"}">${s.score > THRESHOLD ? "BUY · HOLD UP TO 20%" : held ? "EXIT TO CASH" : "STAY IN CASH"}</b></div>`;
+      <div class="verdict"><span>SCORE <b class="hi">${sg(s.score * 1e4, 1)}bp</b> <span class="dim">vs threshold ${sg(threshold(st) * 1e4, 1)}bp</span></span>
+        <b class="${s.score > threshold(st) ? "up" : "dim"}">${s.score > threshold(st) ? (isDay(st) ? "CANDIDATE · TOP 5 GET 10%" : "BUY · HOLD UP TO 20%") : held ? "EXIT TO CASH" : "STAY IN CASH"}</b></div>`;
   }
-  const hist = decisionHistory(st.decisions, daily[sel] || [], sel);
+  const hist = isDay(st) ? slotHistory(st.decisions, view?.kind === "intra" ? view.bars : [], sel) : decisionHistory(st.decisions, daily[sel] || [], sel);
   const hmx = Math.max(.0015, ...hist.map(h => Math.abs(h.score)));
-  html += `<div class="sub">RECENT DECISIONS · ${esc(sel)}</div>` + (hist.length ?
-    `<table><thead><tr><th>SESSION</th><th>SCORE</th><th style="width:34%"></th><th>ACTION</th><th>NEXT DAY</th><th>RESULT</th></tr></thead><tbody>` +
-    hist.map(h => `<tr><td class="dim">${esc(h.session.slice(5))}</td><td class="hi">${sg(h.score * 1e4, 1)}bp</td><td>${gauge(h.score, hmx)}</td>
-      <td class="${h.buy ? "up" : "dim"}">${h.buy ? "BUY" : "CASH"}</td><td class="${h.r == null ? "dim" : cl(h.r)}">${h.r == null ? "PENDING" : sg(h.r * 100) + "%"}</td>
+  html += `<div class="sub">RECENT ${isDay(st) ? "SLOTS" : "DECISIONS"} · ${esc(sel)}</div>` + (hist.length ?
+    `<table><thead><tr><th>${isDay(st) ? "SLOT" : "SESSION"}</th><th>SCORE</th><th style="width:34%"></th><th>ACTION</th><th>${isDay(st) ? "NEXT 30M" : "NEXT DAY"}</th><th>RESULT</th></tr></thead><tbody>` +
+    hist.map((h: any) => `<tr><td class="dim">${esc(isDay(st) ? h.session : h.session.slice(5))}</td><td class="hi">${sg(h.score * 1e4, 1)}bp</td><td>${gauge(h.score, hmx)}</td>
+      <td class="${h.buy ? "up" : h.action === "SELL" ? "down" : "dim"}">${h.action || (h.buy ? "BUY" : "CASH")}</td><td class="${h.r == null ? "dim" : cl(h.r)}">${h.r == null ? "PENDING" : sg(h.r * 100) + "%"}</td>
       <td class="${h.r == null || !h.buy ? "dim" : h.r > 0 ? "up" : "down"}">${h.r == null ? "…" : !h.buy ? "—" : h.r > 0 ? "HIT" : "MISS"}</td></tr>`).join("") + `</tbody></table>`
     : `<div class="empty">No decisions recorded yet.</div>`);
   $("decision").innerHTML = html;
@@ -179,10 +185,11 @@ function renderBook() {
 function renderHeader() {
   if (!st) return;
   const ml = st.portfolios?.ml || {}, nav = +ml.equity || 0, last = +ml.last_equity || 0;
-  $("mode").textContent = st.mode === "demo" ? "DEMO (SYNTHETIC)" : "ALPACA PAPER";
+  $("mode").textContent = st.mode === "demo" ? "DEMO (SYNTHETIC)" : isDay(st) ? "ALPACA PAPER · DAY" : "ALPACA PAPER";
   $("nav").textContent = nav ? f(nav) : "—";
   $("navDay").innerHTML = nav && last ? `<span class="${cl(nav - last)}">${sg(nav - last)} (${sg((nav / last - 1) * 100)}%)</span>` : "—";
-  $("modelVer").textContent = st.model?.version ? "ridge " + st.model.version.split("-").pop() : "NONE";
+  $("modelVer").textContent = st.model?.version ? (isDay(st) ? "intraday " : "ridge ") + st.model.version.split("-").pop() : "NONE";
+  $("posNote").textContent = isDay(st) ? "10% each · top 5 · flat by 15:50" : "max 20% / symbol";
   $("mkt").innerHTML = st.calendar?.open ? `<span class="up">OPEN</span>` : `<span class="dim">CLOSED</span>`;
 }
 
@@ -218,8 +225,16 @@ async function refreshStatus() {
     if (!universe.length) {
       universe = Object.keys(st!.signals?.signals || {}).length ? Object.keys(st!.signals.signals) : (st!.model?.universe || ["SPY", "QQQ", "IWM", "DIA", "TLT"]);
       sel = universe.includes("QQQ") ? "QQQ" : universe[0];
-      $("symTabs").innerHTML = universe.map(s => `<button>${esc(s)}</button>`).join("");
-      document.querySelectorAll<HTMLElement>("#symTabs button").forEach(b => b.onclick = () => select(b.textContent!));
+      if (universe.length > 8) {
+        $("symTabs").innerHTML = `<select id="symSel" class="tok" style="width:auto">${universe.map(s => `<option>${esc(s)}</option>`).join("")}</select>`;
+        ($("symSel") as HTMLSelectElement).onchange = e => select((e.target as HTMLSelectElement).value);
+      } else {
+        $("symTabs").innerHTML = universe.map(s => `<button>${esc(s)}</button>`).join("");
+        document.querySelectorAll<HTMLElement>("#symTabs button").forEach(b => b.onclick = () => select(b.textContent!));
+      }
+      $("ruleLeg").style.display = isDay(st) ? "none" : "";
+      document.querySelector("#eqLegMl")!.textContent = isDay(st) ? "BOT" : "ML";
+      document.querySelector("#eqLegBh")!.textContent = isDay(st) ? "SPY" : "B&H";
       loadDaily(); loadChart();
     }
     renderHeader(); renderBook(); renderWatch(); renderDecision(); renderBooks(-1);

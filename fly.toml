@@ -9,6 +9,10 @@ swap_size_mb = 512
 
 [build]
 
+# Which experiment this machine runs: "day" (intraday, day.toml) or "paper" (daily ETF, config.toml).
+[processes]
+  app = "day"
+
 [env]
   LAB_BIND = "[::]:8080"
 
