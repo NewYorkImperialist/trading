@@ -212,7 +212,15 @@ export function equity(svg, series, dates, o) {
     const axisW = o.axisW || 68, timeH = 20, pad = 8, plotW = W - axisW, plotH = H - timeH;
     const n = Dt.length, all = S.flatMap(s => s.values).concat(base);
     let lo = Math.min(...all), hi = Math.max(...all); const m = (hi - lo) * .08 || 10; lo -= m; hi += m;
-    const x = i => i / (n - 1) * plotW, y = v => pad + (hi - v) / (hi - lo) * (plotH - pad);
+    // Points are placed by time (snapshots can be every 15 min or every minute), not by index.
+    const t0 = +Dt[0], tn = +Dt[n - 1], tspan = tn - t0 || 1;
+    const x = i => (+Dt[i] - t0) / tspan * plotW, y = v => pad + (hi - v) / (hi - lo) * (plotH - pad);
+    const nearest = (px: number) => {
+      const t = t0 + px / plotW * tspan;
+      let lo2 = 0, hi2 = n - 1;
+      while (hi2 - lo2 > 1) { const mid = (lo2 + hi2) >> 1; if (+Dt[mid] < t) lo2 = mid; else hi2 = mid; }
+      return Math.abs(+Dt[lo2] - t) <= Math.abs(+Dt[hi2] - t) ? lo2 : hi2;
+    };
     const g = el("g", {}, svg);
     const tagY = y(S[0].values[n - 1]);
     // In percent mode, pick round percentages (e.g. every 0.05%) rather than round dollar amounts.
@@ -223,8 +231,16 @@ export function equity(svg, series, dates, o) {
       if (Math.abs(y(v) - tagY) > fs + 4) el("text", { x: plotW + 8, y: y(v) + 4, fill: C.axis, "font-size": fs, "font-family": font }, g).textContent = o.percent ? pctText(v / base - 1) : fmt(v, 0);
     });
     const span = +Dt[n - 1] - +Dt[0];
-    const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 90))));
-    Dt.forEach((d, i) => { if (i % every === 0) el("text", { x: x(i), y: H - 5, fill: C.axis, "font-size": fs, "font-family": font, "text-anchor": i ? "middle" : "start" }, g).textContent = o.dateLabel(d, span); });
+    // Label where the text changes (e.g. a new day) and at least ~85 px apart, so labels never repeat.
+    let lastX = -1e9, prevLabel = "";
+    Dt.forEach((d, i) => {
+      const label = o.dateLabel(d, span);
+      if (label !== prevLabel && x(i) - lastX >= 85 && x(i) < plotW - 30) {
+        el("text", { x: x(i), y: H - 5, fill: C.axis, "font-size": fs, "font-family": font, "text-anchor": i ? "middle" : "start" }, g).textContent = label;
+        lastX = x(i);
+      }
+      prevLabel = label;
+    });
     el("line", { x1: plotW, x2: plotW, y1: 0, y2: plotH, stroke: C.axisLine || C.grid }, g);
     const by = y(base);
     const defs = el("defs", {}, svg);
@@ -247,7 +263,7 @@ export function equity(svg, series, dates, o) {
     const tip = tooltip(svg, C, font, fs);
     svg.onmousemove = e => {
       const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
-      const i = Math.max(0, Math.min(n - 1, Math.round(mx / plotW * (n - 1))));
+      const i = nearest(Math.max(0, Math.min(plotW, mx)));
       ch.setAttribute("x1", x(i)); ch.setAttribute("x2", x(i)); ch.setAttribute("visibility", "visible"); o.onHover && o.onHover(i);
       if (mx > plotW) { tip.hide(); return; }
       // Each book: value, change since the start of the visible range, and change since the previous point.

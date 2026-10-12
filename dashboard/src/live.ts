@@ -204,3 +204,42 @@ export function positionsOf(p: Obj): Obj[] {
   if (Array.isArray(p.positions)) return p.positions.map((x: Obj) => ({ symbol: x.symbol, qty: +x.qty, avg: +x.avg_entry_price, px: +x.current_price }));
   return Object.entries<Obj>(p.positions || {}).map(([symbol, x]) => ({ symbol, qty: +x.qty, avg: +(x.cost ?? x.avg ?? 0), px: +(x.price ?? 0) })).filter(x => x.qty > 0);
 }
+
+// Polls `fn` every `focusedMs` while the window has focus, every `blurredMs` while visible but unfocused, and not at
+// all while the page is hidden (minimized, other tab/desktop). Refreshes immediately when the page becomes visible.
+export function poll(fn: () => unknown, focusedMs: number, blurredMs = focusedMs * 3) {
+  let timer: ReturnType<typeof setTimeout> | undefined, last = Date.now(), running = false;
+  const every = () => (document.hasFocus() ? focusedMs : blurredMs);
+  const schedule = () => {
+    clearTimeout(timer);
+    if (document.visibilityState === "hidden") return;
+    timer = setTimeout(tick, Math.max(0, every() - (Date.now() - last)));
+  };
+  const tick = async () => {
+    if (running) return;
+    running = true; last = Date.now();
+    try { await fn(); } catch { /* each caller handles its own errors */ }
+    running = false; schedule();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") { clearTimeout(timer); return; }
+    if (Date.now() - last >= Math.min(every(), 2000)) tick(); else schedule();
+  });
+  window.addEventListener("focus", schedule);
+  window.addEventListener("blur", schedule);
+  schedule();
+}
+
+// Readable label for a client order id (the full id goes in a tooltip). Stock ids look like day-<session>-<slot>-<SYM>-<tag>
+// or day-<session>-flat<minute>-<SYM>; crypto ids look like cx-<slot key>-<PAIR>-<b|s>.
+export function shortOrderId(id: string): string {
+  const hm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  const tags: Record<string, string> = { b: "entry", t: "short", x: "exit", s: "exit", h: "hold" };
+  let m = id.match(/^day-\d{4}-\d\d-\d\d-(\d+)-[A-Z.]+-(\w)$/);
+  if (m) return `slot ${hm(585 + 15 * +m[1])} ${tags[m[2]] || m[2]}`;
+  m = id.match(/^day-\d{4}-\d\d-\d\d-flat(\d+)-[A-Z.]+$/);
+  if (m) return `flatten ${hm(+m[1])}`;
+  m = id.match(/^cx-(.+)-[A-Z0-9]+-(b|s)$/);
+  if (m) return `${m[1].replace(/^\d{4}-/, "").slice(-11)} ${m[2] === "b" ? "entry" : "exit"}`;
+  return id.length > 14 ? "…" + id.slice(-13) : id;
+}

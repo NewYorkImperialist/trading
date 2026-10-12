@@ -55,7 +55,7 @@
   .seg button:first-child { border-left: 0; padding-left: 0; }
   .seg button.on { color: var(--label); }
   .rng { display: flex; align-items: center; gap: 4px; color: var(--dim); }
-  .rng input { all: unset; color-scheme: dark; border: 1px solid var(--rule); padding: 0 4px; color: var(--text); font: inherit; width: 8.6em; }
+  .rng input { all: unset; display: inline-block; -webkit-appearance: none; appearance: none; color-scheme: dark; border: 1px solid var(--rule); padding: 0 4px; color: var(--text); font: inherit; width: 8.6em; }
   .rng input:focus { border-color: var(--label); }
   .rng button { all: unset; cursor: pointer; border: 1px solid var(--rule); padding: 0 8px; color: var(--label); }
   .rng button:hover { border-color: var(--label); }

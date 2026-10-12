@@ -3,8 +3,7 @@ import { pageMode, wireToggle } from "./mode";
 
 const mode = pageMode("aux");
 if (mode === "crypto") {
-  import("./crypto-aux");
+  import("./crypto-aux-svelte");
 } else {
-  wireToggle("aux", mode);
-  import("./aux");
+  import("./aux-svelte").then(() => wireToggle("aux", mode));
 }
