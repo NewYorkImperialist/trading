@@ -48,7 +48,7 @@
   .body { padding: 4px 10px 8px; overflow: auto; min-height: 0; }
   .fill { flex: 1; min-height: 0; position: relative; }
   .fill svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  .side { grid-area: side; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 1px; background: var(--rule); min-height: 0; }
+  .side { grid-area: side; display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 1px; background: var(--rule); min-height: 0; }
 
   .seg { display: flex; }
   .seg button { all: unset; cursor: pointer; padding: 0 8px; color: var(--text); border-left: 1px solid var(--rule); }

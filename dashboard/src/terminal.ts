@@ -3,7 +3,7 @@ import { candles, equity, spark } from "./charts";
 import {
   RANGES, et, fmtNum as f, signed as sg, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
   loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, control, store, books, positionsOf,
-  isDay, threshold, featureLabel,
+  isDay, threshold, featureLabel, nextDecision,
   type Obj, type Range, type View, type Quote,
 } from "./live";
 import type { Bar } from "./charts";
@@ -117,7 +117,7 @@ function renderDecision() {
   if (!st) return;
   const s = st.signals?.signals?.[sel], model = st.model;
   const slot = st.signals ? `CUTOFF ${esc(st.decisions?.find((d: Obj) => d.symbol === sel)?.cutoff || "")}` : "";
-  $("decTitle").innerHTML = `ML DECISION · <span class="sym">${esc(sel)}</span><span class="r">${slot} · NEXT-SESSION RETURN</span>`;
+  $("decTitle").innerHTML = `ML DECISION · <span class="sym">${esc(sel)}</span><span class="r">${slot} · ${isDay(st) ? "NEXT 30-MIN" : "NEXT-SESSION"} RETURN</span>`;
   let html = "";
   if (!s || !model?.mean) html = `<div class="empty">No signal yet. The first one is computed at the next decision slot during market hours.</div>`;
   else {
@@ -172,15 +172,15 @@ function renderBook() {
     ["STATE", `<span class="${state[1]}">${state[0]}</span>`],
     ["LAST TICK", st.updated ? `${et(new Date(st.updated)).hms} ET · ${age(st.updated)}` : "—"],
     ["DATA", data.retrieved_at ? `IEX · ${age(data.retrieved_at)}` : "IEX · AWAITING FIRST SLOT"],
-    ["NEXT", cal.next ? `${et(new Date(cal.next)).date.slice(5)} ${et(new Date(cal.next)).hm} ET` : "—"],
+    ["NEXT", (() => { const n = nextDecision(st); return n ? `${et(n).date.slice(5)} ${et(n).hm} ET` : "—"; })()],
     ["OPEN ORDERS", String(orders.filter((o: Obj) => !/FILL|CANCEL|REJECT|EXPIRE/.test(statusOf(o))).length)],
     ["ERROR", st.error ? `<span class="down">${esc(st.error)}</span>` : "NONE"],
     ["LAST EVENT", st.events?.[0]?.message ? esc(st.events[0].message) : "—"],
   ].map(([k, val]) => `<dt>${k}</dt><dd>${val}</dd>`).join("");
   $("pauseBtn").textContent = st.paused ? "RESUME" : "PAUSE";
   $("stopBtn").textContent = st.stop_orders ? "ENABLE NEW ORDERS" : "STOP NEW ORDERS";
-  $("statusBar").innerHTML = `<div class="${st.error ? "alert" : "up"}">● ${st.error ? "ATTENTION" : "CONNECTED"}</div><div>RECON 60s</div><div>SLOTS 30m</div><div>COST 10bp/side</div>
-    <div>${esc((st.mode || "").toUpperCase())} MONEY ONLY</div>`;
+  $("statusBar").innerHTML = `<div class="${st.error ? "alert" : "up"}">● ${st.error ? "ATTENTION" : "CONNECTED"}</div><div>RECON 60s</div><div>SLOTS ${isDay(st) ? "15m · 09:45–15:30 · FLAT 15:50" : "30m"}</div>
+    <div>${st.mode === "demo" ? "DEMO DATA" : "PAPER MONEY ONLY"}</div>`;
 }
 function renderHeader() {
   if (!st) return;

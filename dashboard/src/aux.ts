@@ -2,7 +2,7 @@
 import { candles, equity, spark } from "./charts";
 import {
   RANGES, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
-  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel,
+  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel, nextDecision,
   type Obj, type Range, type View, type Quote,
 } from "./live";
 import type { Bar } from "./charts";
@@ -150,7 +150,7 @@ function renderTop() {
     ["Status", `<span class="${state[1]}">${state[0]}</span>`],
     ["Last check", age(st.updated)],
     ["Market data", st.data?.retrieved_at ? `IEX, ${age(st.data.retrieved_at)}` : "Awaiting first slot"],
-    ["Next decision", st.calendar?.next ? `${et(new Date(st.calendar.next)).md} ${et(new Date(st.calendar.next)).hm} ET` : "—"],
+    ["Next decision", (() => { const n = nextDecision(st); return n ? `${et(n).md} ${et(n).hm} ET` : "—"; })()],
     ["Open orders", String(openOrders)],
     ["Model", esc(st.model?.version?.split("-").pop() || "none")],
     ...(st.error ? [["Error", `<span class="down">${esc(st.error)}</span>`]] : []),

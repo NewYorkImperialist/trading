@@ -159,6 +159,14 @@ export function slotHistory(decisions: Obj[], intra: Bar[], symbol: string, limi
   });
 }
 
+// Next decision time: day mode's first slot is 15 minutes after the open.
+export function nextDecision(st: Obj | null): Date | null {
+  const n = st?.calendar?.next ? new Date(st.calendar.next) : null;
+  if (!n || !isDay(st)) return n;
+  const open = st!.calendar.open_at ? new Date(st!.calendar.open_at) : null;
+  return open && n.getTime() - open.getTime() < 15 * 6e4 ? new Date(open.getTime() + 15 * 6e4) : n;
+}
+
 export async function control(action: string, token: string) {
   const r = await fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json", "X-Lab-Token": token }, body: JSON.stringify({ action }) });
   if (!r.ok) throw new Error(r.status === 401 ? "Control token rejected" : `Control failed (${r.status})`);
