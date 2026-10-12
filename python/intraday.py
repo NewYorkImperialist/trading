@@ -92,6 +92,11 @@ def score(model, F):
     return model["coef"][0] + z @ np.array(model["coef"][1:])
 
 
+def regular_minute(t):
+    e = t.astimezone(ET)
+    return 570 <= e.hour * 60 + e.minute < 960
+
+
 # Protocol
 def protocol(req):
     if req.get("protocol") != 1:
@@ -104,7 +109,8 @@ def protocol(req):
         today = now.astimezone(ET).date().isoformat()
         cur, prev = {}, {}
         for s, bars in req["bars"].items():
-            done = [b for b in bars if parse_t(b["t"]) + dt.timedelta(minutes=5) <= now]
+            # Completed regular-session bars only (09:30-16:00 ET), matching what training saw.
+            done = [b for b in bars if parse_t(b["t"]) + dt.timedelta(minutes=5) <= now and regular_minute(parse_t(b["t"]))]
             sess = by_session(done)
             if len(sess.get(today, [])) < 3:
                 continue

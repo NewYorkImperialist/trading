@@ -158,7 +158,7 @@ impl App {
 fn terminal(s: &str) -> bool {
     matches!(
         s,
-        "filled" | "canceled" | "expired" | "rejected" | "replaced"
+        "filled" | "canceled" | "expired" | "rejected" | "replaced" | "done_for_day" | "not_found"
     )
 }
 fn safe_qty(equity: f64, cash: f64, held: f64, price: f64, allocation: f64, buy: bool) -> i64 {
@@ -235,11 +235,17 @@ async fn reconcile(a: &App) -> Result<()> {
             .collect()
     };
     for id in pending {
-        let o = a
+        let o = match a
             .get(&format!(
                 "/v2/orders:by_client_order_id?client_order_id={id}"
             ))
-            .await?;
+            .await
+        {
+            Ok(o) => o,
+            // The broker has no such order: the POST never landed, so it can be closed out.
+            Err(e) if e.to_string().contains("HTTP 404") => json!({"status":"not_found"}),
+            Err(e) => return Err(e),
+        };
         a.db.lock().unwrap().execute(
             "UPDATE intents SET status=?2,body=?3 WHERE id=?1",
             params![id, o["status"].as_str().unwrap_or("unknown"), o.to_string()],
@@ -354,7 +360,12 @@ async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, pri
     } else {
         (price * 0.999 * 100.).ceil() / 100.
     };
-    let body = json!({"symbol":symbol,"qty":qty.to_string(),"side":side,"type":"limit","limit_price":format!("{bound:.2}"),"time_in_force":"ioc","client_order_id":id,"extended_hours":false});
+    // Price 0 on a risk-reducing exit means a market order (last-minutes flatten).
+    let body = if risk_reducing && price <= 0. {
+        json!({"symbol":symbol,"qty":qty.to_string(),"side":side,"type":"market","time_in_force":"day","client_order_id":id,"extended_hours":false})
+    } else {
+        json!({"symbol":symbol,"qty":qty.to_string(),"side":side,"type":"limit","limit_price":format!("{bound:.2}"),"time_in_force":"ioc","client_order_id":id,"extended_hours":false})
+    };
     // Persist before POST. Never blindly retry POST: any ambiguity stays blocked for lookup/manual resolution.
     match a
         .api(reqwest::Method::POST, paper_url("/v2/orders")?, Some(body))
@@ -372,9 +383,11 @@ async fn submit_order(a: &App, id: &str, symbol: &str, side: &str, qty: i64, pri
             Ok(())
         }
         Err(e) => {
+            // A 4xx response is a definite rejection (nothing was placed); anything else may have reached the broker.
+            let status = if e.to_string().contains("HTTP 4") { "rejected" } else { "uncertain" };
             a.db.lock()
                 .unwrap()
-                .execute("UPDATE intents SET status='uncertain' WHERE id=?1", [id])?;
+                .execute("UPDATE intents SET status=?2 WHERE id=?1", params![id, status])?;
             Err(e)
         }
     }

@@ -30,6 +30,27 @@ pub fn targets(signals: &Value, threshold: f64, max: usize) -> Vec<String> {
     ranked.into_iter().take(max).map(|(s, _)| s).collect()
 }
 
+pub const MIN_HOLD_SLOTS: u32 = 3;
+
+/// Slot plan with hysteresis (chosen in python/research_intraday.py, policy "d_half"):
+/// enter the top picks above `threshold`; keep a holding while it is a top pick, its score stays above
+/// half the threshold, or it was entered fewer than MIN_HOLD_SLOTS slots ago. Returns (keep, enter, exit).
+pub fn plan(signals: &Value, threshold: f64, max: usize, held: &[(String, u32)], slot: u32) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let top = targets(signals, threshold, max);
+    let (mut keep, mut exit) = (vec![], vec![]);
+    for (sym, entered) in held {
+        let score = signals[sym]["score"].as_f64().unwrap_or(f64::NEG_INFINITY);
+        if top.contains(sym) || score > threshold / 2. || slot.saturating_sub(*entered) < MIN_HOLD_SLOTS {
+            keep.push(sym.clone());
+        } else {
+            exit.push(sym.clone());
+        }
+    }
+    let room = max.saturating_sub(keep.len());
+    let enter = top.into_iter().filter(|s| !keep.contains(s)).take(room).collect();
+    (keep, enter, exit)
+}
+
 fn outstanding(a: &App) -> Result<bool> {
     let db = a.db.lock().unwrap();
     let mut st = db.prepare("SELECT status FROM intents")?;
@@ -75,24 +96,21 @@ async fn bars_since(a: &App, start: &str) -> Result<Value> {
     Ok(bars)
 }
 
-/// Sell everything at or after 15:50 ET. Retries every tick with a fresh intent id until flat.
-async fn flatten(a: &App, session: &str, minute: u32) -> Result<()> {
-    let positions = held(a);
+/// Sell everything from 15:50 ET (or 10 minutes before an early close). Each tick retries with a fresh intent id;
+/// IOC limits first, market orders in the last 5 minutes so nothing is carried overnight.
+async fn flatten(a: &App, session: &str, minute: u32, close_minute: u32, positions: Vec<(String, f64)>) -> Result<()> {
     if positions.is_empty() {
         put(a, "flattened", &json!(session))?;
         return Ok(());
     }
-    if outstanding(a)? {
-        return Ok(());
-    }
-    let prices = latest_prices(a).await?;
+    let market = minute + 5 >= close_minute;
+    let prices = if market { json!({}) } else { latest_prices(a).await? };
     for (sym, qty) in positions {
-        let px = num(&prices[&sym]["p"]);
-        if px <= 0. {
+        let px = if market { 0. } else { num(&prices[&sym]["p"]) };
+        if !market && px <= 0. {
             continue;
         }
         let id = format!("day-{session}-flat{minute}-{sym}");
-        // Flattening is risk-reducing, so it proceeds even when new orders are paused.
         if let Err(e) = submit_order(a, &id, &sym, "sell", qty.floor() as i64, px, true).await {
             event(a, &format!("Flatten {sym} failed: {e}"));
         }
@@ -125,19 +143,11 @@ pub async fn tick(a: &App) -> Result<()> {
     let now = Utc::now();
     let cal = py(a, json!({"protocol":1,"action":"calendar","now":now.to_rfc3339()}))?;
     put(a, "calendar", &cal)?;
-    reconcile(a).await?;
     let done = |a: &App| -> Result<()> {
         put(a, "updated", &json!(Utc::now()))?;
         put(a, "error", &Value::Null)?;
         Ok(())
     };
-    if cal["open"] != true {
-        return done(a);
-    }
-    let clock = a.get("/v2/clock").await?;
-    if clock["is_open"] != true {
-        return Err("Calendar and broker clock disagree".into());
-    }
     let session = cal["session"].as_str().ok_or("Missing session")?.to_string();
     let et = now.with_timezone(&New_York);
     let minute = et.hour() * 60 + et.minute();
@@ -147,9 +157,27 @@ pub async fn tick(a: &App) -> Result<()> {
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|c| { let c = c.with_timezone(&New_York); c.hour() * 60 + c.minute() })
         .unwrap_or(16 * 60);
-    if minute >= FLATTEN.min(close_minute.saturating_sub(10)) {
-        if val(a, "flattened") != json!(session) {
-            flatten(a, &session, minute).await?;
+    let flatten_time = cal["open"] == true && minute >= FLATTEN.min(close_minute.saturating_sub(10));
+    if let Err(e) = reconcile(a).await {
+        // Never carry positions overnight because bookkeeping is unhappy: flatten from live broker positions.
+        if flatten_time && val(a, "flattened") != json!(session) && !outstanding(a)? {
+            let live = a.get("/v2/positions").await?;
+            let positions = live.as_array().map(|ps| ps.iter().filter(|p| p["side"] == "long")
+                .map(|p| (p["symbol"].as_str().unwrap_or("").to_string(), num(&p["qty"]))).collect()).unwrap_or_default();
+            flatten(a, &session, minute, close_minute, positions).await?;
+        }
+        return Err(e);
+    }
+    if cal["open"] != true {
+        return done(a);
+    }
+    let clock = a.get("/v2/clock").await?;
+    if clock["is_open"] != true {
+        return Err("Calendar and broker clock disagree".into());
+    }
+    if flatten_time {
+        if val(a, "flattened") != json!(session) && !outstanding(a)? {
+            flatten(a, &session, minute, close_minute, held(a)).await?;
         }
         return done(a);
     }
@@ -170,39 +198,52 @@ pub async fn tick(a: &App) -> Result<()> {
     put(a, "signals", &inference)?;
     let signals = &inference["signals"];
     let threshold = inference["threshold"].as_f64().ok_or("Model threshold missing")?;
-    let want = targets(signals, threshold, a.cfg.max_positions);
     let paused = val(a, "paused") == true || val(a, "stop_orders") == true;
     let account = val(a, "account");
     let equity = num(&account["equity"]);
     let mut cash = num(&account["cash"]);
     let holding = held(a);
-    // Exits first so their cash can fund entries in the same slot.
-    for (sym, qty) in &holding {
-        if want.contains(sym) {
-            continue;
-        }
+    // Entry slot per held symbol, for the minimum hold. Unknown holdings count as entered this slot.
+    let mut entries = val(a, "entries");
+    if entries["session"] != json!(session) {
+        entries = json!({"session":session,"slots":{}});
+    }
+    let with_entry: Vec<(String, u32)> = holding
+        .iter()
+        .map(|(s, _)| (s.clone(), entries["slots"][s].as_u64().map(|x| x as u32).unwrap_or(slot)))
+        .collect();
+    let (keep, enter, exit) = plan(signals, threshold, a.cfg.max_positions, &with_entry, slot);
+    // Each order is independent: a failure is logged and the slot still completes, so it is never re-run.
+    for (sym, qty) in holding.iter().filter(|(s, _)| exit.contains(s)) {
         let px = num(&prices[sym]["p"]);
         let id = format!("day-{session}-{slot}-{sym}-s");
-        record(a, &id, sym, &session, slot, &signals[sym], "SELL", "Dropped out of the top picks")?;
+        record(a, &id, sym, &session, slot, &signals[sym], "SELL", "Score fell below the hold level after the minimum hold")?;
         if !paused && px > 0. {
-            submit(a, &id, sym, "sell", qty.floor() as i64, px).await?;
-            cash += qty * px;
+            match submit(a, &id, sym, "sell", qty.floor() as i64, px).await {
+                Ok(()) => { cash += qty * px; entries["slots"].as_object_mut().unwrap().remove(sym); }
+                Err(e) => event(a, &format!("Sell {sym} failed: {e}")),
+            }
         }
     }
-    for sym in &want {
-        if holding.iter().any(|(s, _)| s == sym) {
-            record(a, &format!("day-{session}-{slot}-{sym}-h"), sym, &session, slot, &signals[sym], "HOLD", "Still a top pick")?;
-            continue;
+    for sym in &keep {
+        record(a, &format!("day-{session}-{slot}-{sym}-h"), sym, &session, slot, &signals[sym], "HOLD", "Still a pick, above the hold level, or inside the minimum hold")?;
+        if entries["slots"][sym].is_null() {
+            entries["slots"][sym] = json!(slot);
         }
+    }
+    for sym in &enter {
         let px = num(&prices[sym]["p"]);
         let qty = safe_qty(equity, cash, 0., px, a.cfg.max_allocation, true);
         let id = format!("day-{session}-{slot}-{sym}-b");
         record(a, &id, sym, &session, slot, &signals[sym], "BUY", "Top pick above threshold")?;
         if !paused && qty > 0 {
-            submit(a, &id, sym, "buy", qty, px).await?;
-            cash -= qty as f64 * px * 1.001;
+            match submit(a, &id, sym, "buy", qty, px).await {
+                Ok(()) => { cash -= qty as f64 * px * 1.001; entries["slots"][sym] = json!(slot); }
+                Err(e) => event(a, &format!("Buy {sym} failed: {e}")),
+            }
         }
     }
+    put(a, "entries", &entries)?;
     snapshot(a, &prices)?;
     put(a, "checked_slot", &json!(key))?;
     done(a)
@@ -229,6 +270,22 @@ mod tests {
         assert_eq!(slot(10 * 60), Some(1));
         assert_eq!(slot(15 * 60 + 30), Some(23));
         assert_eq!(slot(15 * 60 + 31), None);
+    }
+    #[test]
+    fn plan_applies_hysteresis_and_min_hold() {
+        let s = json!({"A":{"score":0.003},"B":{"score":0.0001},"C":{"score":0.00002},"D":{"score":0.002},"E":{"score":0.0025}});
+        let thr = 0.00014;
+        // B is below the threshold but above half of it: keep. C is below half and held 5 slots: exit.
+        let held = vec![("B".to_string(), 1), ("C".to_string(), 1)];
+        let (keep, enter, exit) = plan(&s, thr, 3, &held, 6);
+        assert_eq!(keep, vec!["B"]);
+        assert_eq!(exit, vec!["C"]);
+        assert_eq!(enter, vec!["A", "E"]);
+        // Inside the minimum hold C is kept, so only one entry fits.
+        let (keep, enter, exit) = plan(&s, thr, 3, &held, 2);
+        assert_eq!(keep, vec!["B", "C"]);
+        assert!(exit.is_empty());
+        assert_eq!(enter, vec!["A"]);
     }
     #[test]
     fn targets_rank_and_cap() {
