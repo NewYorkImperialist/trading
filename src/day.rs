@@ -458,7 +458,8 @@ pub async fn tick(a: &App) -> Result<()> {
         record(a, &id, sym, &session, slot, &signals[sym], action, "Score fell below the hold level after the minimum hold")?;
         if !paused && px > 0. {
             match submit(a, &id, sym, side, qty.abs().floor() as i64, px).await {
-                Ok(()) => { cash += qty * px; entries["slots"].as_object_mut().unwrap().remove(sym); }
+                // Keep the entry slot until the position is gone: a partial fill must not restart the minimum hold.
+                Ok(()) => { cash += qty * px; }
                 Err(e) => event(a, &format!("{action} {sym} failed: {e}")),
             }
         }
@@ -487,6 +488,10 @@ pub async fn tick(a: &App) -> Result<()> {
                 Err(e) => event(a, &format!("{action} {sym} failed: {e}")),
             }
         }
+    }
+    // Forget entry slots only for symbols no longer held at all.
+    if let Some(m) = entries["slots"].as_object_mut() {
+        m.retain(|s, _| holding.iter().any(|(h, _)| h == s) || enter.iter().any(|(e, _)| e == s));
     }
     put(a, "entries", &entries)?;
     snapshot(a, &prices)?;
