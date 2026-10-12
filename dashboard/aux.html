@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Lab Aux</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/src/aux.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><i></i>PAPER LAB</div>
+    <div class="stat"><span class="l">Net value · ML</span><span class="v" id="nav">—</span></div>
+    <div class="stat"><span class="l">Today</span><span class="v" id="navDay">—</span></div>
+    <div class="stat"><span class="l">Cash</span><span class="v" id="cash">—</span></div>
+    <div class="stat"><span class="l">Since start</span><span class="v" id="navTot">—</span></div>
+    <span class="grow"></span>
+    <span class="mkt"><b id="mktDot"></b><span id="mkt">—</span> · <span id="clock">--:--:--</span> ET</span>
+    <a class="btn" href="/" target="paperlab-main" style="text-decoration:none">Terminal ↗</a>
+  </header>
+
+  <div class="app">
+    <aside class="col left">
+      <div class="ph"><h3 class="cond">Watchlist</h3><span class="muted" style="font-size:.82em">Model signal</span></div>
+      <div class="scroll" id="watch"></div>
+    </aside>
+
+    <section class="center">
+      <div class="symhead" id="symhead"></div>
+      <div class="chartbox">
+        <div class="toolbar">
+          <div class="legend" style="padding:0"><span><i style="background:var(--sma)"></i>SMA 20</span><span id="vwapLeg"><i style="background:var(--vwap)"></i>VWAP</span><span>▲ bot buy &nbsp;▼ bot sell</span><span class="muted" id="chartTitle"></span></div>
+          <div class="tfs" id="tfs">
+            <span id="tfButtons" style="display:flex;gap:2px"></span>
+            <span class="custom"><input type="date" id="from"><span>to</span><input type="date" id="to"><button id="go">Apply</button></span>
+          </div>
+        </div>
+        <div class="fill"><svg id="candles"></svg></div>
+      </div>
+      <div class="bottom">
+        <div class="btabs" id="btabs">
+          <button class="on" data-t="pos">Positions</button><button data-t="ord">Orders</button><button data-t="dec">Decisions</button><button data-t="perf">Performance</button>
+        </div>
+        <div class="scroll" id="btab"></div>
+      </div>
+    </section>
+
+    <aside class="col right scroll">
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">ML Ridge · paper account</h3><span class="eqr" id="eqr"><button data-r="1D">1D</button><button data-r="1W">1W</button><button data-r="1M">1M</button><button data-r="ALL" class="on">All</button></span></div>
+        <div class="bigv" id="mlv">—</div>
+        <div id="mlch" style="font-weight:600;margin-top:2px"></div>
+        <div class="eqbox"><svg id="equity"></svg></div>
+      </div>
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">since start</span></div>
+        <div class="race" id="race"></div>
+      </div>
+      <div class="card" id="signal"></div>
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">System</h3><span class="muted" style="font-size:.82em" id="modeTag">paper</span></div>
+        <dl class="kv" id="sys"></dl>
+      </div>
+    </aside>
+  </div>
+  <script type="module" src="/src/aux.ts"></script>
+</body>
+</html>

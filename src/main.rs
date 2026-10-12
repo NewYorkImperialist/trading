@@ -1,10 +1,10 @@
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use fs2::FileExt;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -12,9 +12,11 @@ use serde_json::{json, Value};
 use std::{
     io::Write,
     process::{Command, Stdio},
+    collections::HashMap,
     sync::{Arc, Mutex},
+    time::Instant,
 };
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
 struct PidGuard(String);
@@ -39,6 +41,8 @@ struct App {
     mode: String,
     token: String,
     client: reqwest::Client,
+    // Short-lived market-data responses for the dashboard, keyed by URL.
+    cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
 }
 fn num(v: &Value) -> f64 {
     v.as_f64()
@@ -860,7 +864,7 @@ fn ml_metrics(a: &App, ac: &Value) -> Value {
         peak = peak.max(e);
         dd = dd.min(e / peak - 1.);
     }
-    json!({"equity":e,"cash":num(&ac["cash"]),"positions":val(a,"positions"),"realized":realized,"income":val(a,"broker_income"),"turnover":turnover,"drawdown":dd,"peak":peak})
+    json!({"equity":e,"last_equity":num(&ac["last_equity"]),"cash":num(&ac["cash"]),"positions":val(a,"positions"),"realized":realized,"income":val(a,"broker_income"),"turnover":turnover,"drawdown":dd,"peak":peak})
 }
 async fn status(State(a): State<App>) -> Json<Value> {
     let model = std::fs::read_to_string("models/active.json")
@@ -875,6 +879,85 @@ async fn status(State(a): State<App>) -> Json<Value> {
     Json(
         json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":{"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")},"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"model":model}),
     )
+}
+// Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
+async fn market_get(a: &App, url: String, ttl: u64) -> Result<Value> {
+    if let Some((t, v)) = a.cache.lock().unwrap().get(&url) {
+        if t.elapsed().as_secs() < ttl {
+            return Ok(v.clone());
+        }
+    }
+    let v = a.api(reqwest::Method::GET, url.clone(), None).await?;
+    let mut cache = a.cache.lock().unwrap();
+    if cache.len() > 500 {
+        cache.retain(|_, (t, _)| t.elapsed().as_secs() < 600);
+    }
+    cache.insert(url, (Instant::now(), v.clone()));
+    Ok(v)
+}
+fn bars_url(symbol: &str, tf: &str, start: NaiveDate, end: NaiveDate, token: &str) -> String {
+    format!("{DATA}/v2/stocks/{symbol}/bars?timeframe={tf}&start={start}&end={end}T23:59:59Z&feed=iex&adjustment=split&limit=10000&sort=asc{token}")
+}
+fn bars_params(a: &App, q: &HashMap<String, String>) -> Option<(String, String, NaiveDate, NaiveDate)> {
+    let symbol = q.get("symbol")?.to_string();
+    let tf = q.get("tf")?.to_string();
+    let start = NaiveDate::parse_from_str(q.get("start")?, "%Y-%m-%d").ok()?;
+    let end = NaiveDate::parse_from_str(q.get("end")?, "%Y-%m-%d").ok()?;
+    let max_days = match tf.as_str() {
+        "5Min" | "30Min" => 14,
+        "1Day" => 800,
+        _ => return None,
+    };
+    if !a.cfg.universe.contains(&symbol) || end < start || (end - start).num_days() > max_days {
+        return None;
+    }
+    Some((symbol, tf, start, end))
+}
+async fn market_bars(State(a): State<App>, Query(q): Query<HashMap<String, String>>) -> std::result::Result<Json<Value>, StatusCode> {
+    if a.mode == "demo" {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let (symbol, tf, start, end) = bars_params(&a, &q).ok_or(StatusCode::BAD_REQUEST)?;
+    let ttl = if tf == "1Day" { 600 } else { 20 };
+    let mut out: Vec<Value> = Vec::new();
+    let mut token = String::new();
+    for _ in 0..10 {
+        let page = market_get(&a, bars_url(&symbol, &tf, start, end, &token), ttl)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        out.extend(page["bars"].as_array().cloned().unwrap_or_default());
+        match page["next_page_token"].as_str() {
+            Some(t) => token = format!("&page_token={t}"),
+            None => break,
+        }
+    }
+    Ok(Json(json!({"symbol":symbol,"tf":tf,"bars":out})))
+}
+async fn market_quotes(State(a): State<App>) -> std::result::Result<Json<Value>, StatusCode> {
+    if a.mode == "demo" {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let symbols = a.cfg.universe.join(",");
+    market_get(&a, format!("{DATA}/v2/stocks/snapshots?symbols={symbols}&feed=iex"), 3)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+async fn equity_history(State(a): State<App>) -> Json<Value> {
+    let db = a.db.lock().unwrap();
+    let mut st = db
+        .prepare("SELECT time,strategy,body FROM snapshots ORDER BY time ASC")
+        .unwrap();
+    let points: Vec<Value> = st
+        .query_map([], |r| {
+            let body: String = r.get(2)?;
+            let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+            Ok(json!({"t":r.get::<_, String>(0)?,"s":r.get::<_, String>(1)?,"e":num(&v["equity"])}))
+        })
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    Json(json!({"capital":a.cfg.capital,"points":points}))
 }
 async fn control(State(a): State<App>, headers: HeaderMap, Json(body): Json<Value>) -> StatusCode {
     if headers.get("x-lab-token").and_then(|v| v.to_str().ok()) != Some(&a.token) {
@@ -990,6 +1073,7 @@ async fn main() -> Result<()> {
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
+        cache: Arc::new(Mutex::new(HashMap::new())),
     };
     let settings = json!({"universe":a.cfg.universe,"capital":a.cfg.capital,"max_allocation":a.cfg.max_allocation});
     let previous = val(&a, "settings");
@@ -1037,6 +1121,10 @@ async fn main() -> Result<()> {
     let router = Router::new()
         .route("/api/status", get(status))
         .route("/api/control", post(control))
+        .route("/api/bars", get(market_bars))
+        .route("/api/quotes", get(market_quotes))
+        .route("/api/equity", get(equity_history))
+        .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))
         .fallback_service(ServeDir::new("dashboard/dist"))
         .with_state(a);
     println!(
@@ -1061,6 +1149,20 @@ mod tests {
         );
         assert!(paper_url("https://api.alpaca.markets/v2/orders").is_err());
         assert!(paper_url("/v2/../orders").is_err());
+    }
+    #[test]
+    fn bars_params_validate() {
+        let a = app_for(Connection::open_in_memory().unwrap());
+        let q = |s: &str, tf: &str, from: &str, to: &str| {
+            HashMap::from([("symbol".to_string(), s.to_string()), ("tf".to_string(), tf.to_string()), ("start".to_string(), from.to_string()), ("end".to_string(), to.to_string())])
+        };
+        assert!(bars_params(&a, &q("SPY", "5Min", "2026-10-12", "2026-10-12")).is_some());
+        assert!(bars_params(&a, &q("SPY", "1Day", "2025-10-01", "2026-10-12")).is_some());
+        assert!(bars_params(&a, &q("AAPL", "1Day", "2026-01-01", "2026-10-12")).is_none());
+        assert!(bars_params(&a, &q("SPY", "1Min", "2026-10-12", "2026-10-12")).is_none());
+        assert!(bars_params(&a, &q("SPY", "5Min", "2026-09-01", "2026-10-12")).is_none());
+        assert!(bars_params(&a, &q("SPY", "1Day", "2026-10-12", "2026-10-01")).is_none());
+        assert!(bars_params(&a, &q("SPY&x=1", "1Day", "2026-10-01", "2026-10-12")).is_none());
     }
     #[test]
     fn limits() {
@@ -1105,6 +1207,7 @@ mod tests {
             mode: "paper".into(),
             token: "test-token".into(),
             client: reqwest::Client::new(),
+            cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     #[test]

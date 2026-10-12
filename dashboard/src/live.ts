@@ -1,0 +1,168 @@
+// Live data shared by the terminal (/) and auxiliary (/aux) views.
+import type { Bar } from "./charts";
+
+export type Obj = Record<string, any>;
+export type Range = "1D" | "1W" | "1M" | "3M" | "6M" | "1Y" | { from: string; to: string };
+export const RANGES: Range[] = ["1D", "1W", "1M", "3M", "6M", "1Y"];
+export const FEATURE_LABELS = ["RET 1D", "MOM 5D", "MOM 20D", "VOL 20D", "VS SMA20"];
+export const FEATURE_NAMES = ["Previous day", "5-day momentum", "20-day momentum", "20-day volatility", "vs 20-day average"];
+export const THRESHOLD = 0.001;
+
+// Eastern-time formatting regardless of the viewer's time zone
+const etf = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", weekday: "short", hourCycle: "h23",
+});
+export function et(d: Date) {
+  const p: Obj = {};
+  for (const x of etf.formatToParts(d)) p[x.type] = x.value;
+  return { date: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}`, hms: `${p.hour}:${p.minute}:${p.second}`,
+    min: +p.hour * 60 + +p.minute, wd: p.weekday, md: `${+p.month}/${+p.day}`, month: +p.month };
+}
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+const addDays = (s: string, n: number) => { const d = new Date(s + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return isoDay(d); };
+
+export const fmtNum = (v: number, d = 2) => (v ?? 0).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+export const signed = (v: number, d = 2) => { const r = +(+v || 0).toFixed(d); return (r > 0 ? "+" : r < 0 ? "−" : "") + fmtNum(Math.abs(r), d); };
+export const money = (v: number, d = 2) => (v < 0 ? "−" : "") + "$" + fmtNum(Math.abs(v || 0), d);
+export const tone = (v: number) => (v > 0 ? "up" : v < 0 ? "down" : "dim");
+export const esc = (s: any) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
+async function getJSON(url: string) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
+  return r.json();
+}
+export const getStatus = () => getJSON("/api/status");
+export const getEquity = () => getJSON("/api/equity");
+
+// Quotes: price, reference close for the change, and today's bar if any.
+export type Quote = { px: number; ref: number; t: Date | null };
+export async function getQuotes(): Promise<Record<string, Quote>> {
+  const snap = await getJSON("/api/quotes");
+  const today = et(new Date()).date, out: Record<string, Quote> = {};
+  for (const [s, v] of Object.entries<any>(snap)) {
+    const day = v.dailyBar, prev = v.prevDailyBar;
+    const sameDay = day && et(new Date(day.t)).date === today;
+    const px = v.latestTrade?.p ?? day?.c;
+    if (px == null) continue;
+    out[s] = { px, ref: sameDay ? prev?.c ?? day.o : day?.c ?? px, t: v.latestTrade ? new Date(v.latestTrade.t) : null };
+  }
+  return out;
+}
+
+const toBars = (raw: any[]): Bar[] => (raw || []).map(b => ({ t: new Date(b.t), o: b.o, h: b.h, l: b.l, c: b.c, v: b.v }));
+export async function getBars(symbol: string, tf: string, start: string, end: string): Promise<Bar[]> {
+  const q = new URLSearchParams({ symbol, tf, start, end });
+  return toBars((await getJSON("/api/bars?" + q)).bars);
+}
+const regular = (b: Bar) => { const m = et(b.t).min; return m >= 570 && m < 960; };
+
+// Bars plus axis formatting for a chart range.
+export type View = { bars: Bar[]; kind: "intra" | "week" | "daily"; vwap: boolean; title: string;
+  label: (b: Bar, i: number, full?: boolean) => string; tickAt: ((b: Bar, i: number, a: Bar[]) => boolean) | null };
+export async function loadView(symbol: string, range: Range): Promise<View> {
+  const today = et(new Date()).date;
+  if (range === "1D") {
+    const all = (await getBars(symbol, "5Min", addDays(today, -6), today)).filter(regular);
+    const last = all.length ? et(all[all.length - 1].t).date : today;
+    return { bars: all.filter(b => et(b.t).date === last), kind: "intra", vwap: true, title: `5-MIN · ${last === today ? "TODAY" : last}`,
+      label: b => et(b.t).hm, tickAt: (b, i) => i === 0 || et(b.t).min % 60 === 30 };
+  }
+  if (range === "1W") {
+    const all = (await getBars(symbol, "30Min", addDays(today, -10), today)).filter(regular);
+    const days = [...new Set(all.map(b => et(b.t).date))].slice(-5);
+    return { bars: all.filter(b => days.includes(et(b.t).date)), kind: "week", vwap: false, title: "30-MIN · 5 SESSIONS",
+      label: (b, i, full) => { const e = et(b.t); return `${e.wd} ${e.md}` + (full ? ` ${e.hm}` : ""); },
+      tickAt: (b, i, a) => i === 0 || et(b.t).date !== et(a[i - 1].t).date };
+  }
+  let start: string, end = today, keep = Infinity, title: string;
+  if (typeof range === "object") { start = range.from; end = range.to; title = `DAILY · ${range.from} → ${range.to}`; }
+  else {
+    keep = { "1M": 22, "3M": 63, "6M": 126, "1Y": 252 }[range]!;
+    start = addDays(today, -Math.ceil(keep * 1.5) - 7); title = `DAILY · ${range}`;
+  }
+  const bars = (await getBars(symbol, "1Day", start, end)).slice(-keep);
+  const long = bars.length > 45;
+  return { bars, kind: "daily", vwap: false, title,
+    label: (b, i, full) => { const e = et(b.t); return full ? e.date : long ? MONTHS[e.month - 1] : `${MONTHS[e.month - 1]} ${+e.date.slice(8)}`; },
+    tickAt: long ? (b, i, a) => i > 0 && et(b.t).month !== et(a[i - 1].t).month : null };
+}
+
+// Fold a live trade price into the latest bar so the chart moves between refreshes.
+export function applyQuote(view: View | null, q: Quote | undefined) {
+  if (!view || !q || !view.bars.length) return false;
+  const b = view.bars[view.bars.length - 1];
+  const sameDay = et(b.t).date === et(new Date()).date;
+  if (!sameDay || (q.t && q.t < b.t)) return false;
+  b.c = q.px; b.h = Math.max(b.h, q.px); b.l = Math.min(b.l, q.px);
+  return true;
+}
+
+// Bot fills drawn on the chart: bar containing the fill time (or same session for daily bars).
+export function fillMarkers(view: View, fills: Obj[], symbol: string) {
+  const out: Obj[] = [];
+  for (const f of fills || []) {
+    if (f.strategy !== "ml" || f.symbol !== symbol || !f.time) continue;
+    const t = new Date(f.time); let idx = -1;
+    if (view.kind === "daily") idx = view.bars.findIndex(b => et(b.t).date === et(t).date);
+    else view.bars.forEach((b, i) => { if (b.t <= t && et(b.t).date === et(t).date) idx = i; });
+    if (idx >= 0) out.push({ i: idx, side: f.side === "buy" ? "B" : "S", label: `${f.side === "buy" ? "B" : "S"} ${f.qty}` });
+  }
+  return out;
+}
+
+// Contribution of each standardized feature to the score, from the active model.
+export function breakdown(model: Obj, features: Obj | number[]) {
+  const x = Array.isArray(features) ? features : (model.features as string[]).map(k => features[k]);
+  const parts = x.map((xi: number, k: number) => {
+    const z = (xi - model.mean[k]) / model.std[k];
+    return { k, x: xi, z, w: model.coef[k + 1], c: z * model.coef[k + 1] };
+  });
+  return { parts, intercept: model.coef[0], score: model.coef[0] + parts.reduce((a, p) => a + p.c, 0) };
+}
+
+// Daily ML decisions for one symbol, with the realised label return (next open → following open).
+export function decisionHistory(decisions: Obj[], daily: Bar[], symbol: string, limit = 10) {
+  const bySession = new Map<string, Obj>();
+  for (const d of decisions || []) {
+    if (d.strategy !== "ml" || d.symbol !== symbol || !d.cutoff || d.output?.score == null) continue;
+    if (!bySession.has(d.cutoff)) bySession.set(d.cutoff, d);
+  }
+  const idx = new Map(daily.map((b, i) => [et(b.t).date, i]));
+  return [...bySession.values()].slice(0, limit).map(d => {
+    const i = idx.get(d.cutoff);
+    const r = i != null && daily[i + 2] ? daily[i + 2].o / daily[i + 1].o - 1 : null;
+    return { session: d.cutoff, score: d.output.score as number, buy: d.output.score > THRESHOLD, r };
+  });
+}
+
+// Equity history grouped by strategy, cut to a range.
+export function equitySeries(points: Obj[], range: "1D" | "1W" | "1M" | "ALL") {
+  const now = Date.now(), span = { "1D": 1, "1W": 7, "1M": 31, ALL: Infinity }[range] * 864e5;
+  const by: Record<string, { t: Date; e: number }[]> = { ml: [], rule: [], benchmark: [] };
+  for (const p of points || []) if (by[p.s] && now - Date.parse(p.t) <= span) by[p.s].push({ t: new Date(p.t), e: p.e });
+  const n = Math.min(by.ml.length, by.rule.length, by.benchmark.length);
+  const cut = (a: any[]) => a.slice(a.length - n);
+  return { dates: cut(by.ml).map(p => p.t), ml: cut(by.ml).map(p => p.e), rule: cut(by.rule).map(p => p.e), benchmark: cut(by.benchmark).map(p => p.e) };
+}
+
+export async function control(action: string, token: string) {
+  const r = await fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json", "X-Lab-Token": token }, body: JSON.stringify({ action }) });
+  if (!r.ok) throw new Error(r.status === 401 ? "Control token rejected" : `Control failed (${r.status})`);
+}
+export const store = {
+  get: (k: string) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+  set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+};
+export const books = (st: Obj) => [
+  { key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
+  { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },
+  { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {} },
+];
+// Positions as a list for any book (ML uses Alpaca's array, shadow books use a symbol map)
+export function positionsOf(p: Obj): Obj[] {
+  if (Array.isArray(p.positions)) return p.positions.map((x: Obj) => ({ symbol: x.symbol, qty: +x.qty, avg: +x.avg_entry_price, px: +x.current_price }));
+  return Object.entries<Obj>(p.positions || {}).map(([symbol, x]) => ({ symbol, qty: +x.qty, avg: +(x.cost ?? x.avg ?? 0), px: +(x.price ?? 0) })).filter(x => x.qty > 0);
+}
