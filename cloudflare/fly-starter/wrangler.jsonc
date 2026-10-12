@@ -1,0 +1,16 @@
+{
+  // Backup for .github/workflows/fly-market-hours.yml: starts/stops the Fly machine on a schedule.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "paper-lab-fly-starter",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-25",
+  // No HTTP surface: this Worker only runs on cron triggers.
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    // UTC, weekdays. Offset from the GitHub runs (12:07, 12:37, 13:07, 21:43).
+    "crons": ["23 12 * * 1-5", "17 13 * * 1-5", "13 22 * * 1-5"]
+  },
+  "vars": { "FLY_APP": "paper-lab-jl" },
+  "observability": { "enabled": true }
+}

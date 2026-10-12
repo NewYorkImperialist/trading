@@ -1,0 +1,13 @@
+{
+  "name": "paper-lab-fly-starter",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "check": "tsc --noEmit && wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260930.2",
+    "typescript": "5.9.2",
+    "wrangler": "4.142.0"
+  }
+}
