@@ -108,3 +108,9 @@
 .msg { margin-top: 6px; min-height: 1.4em; }
 .alert { color: var(--down); }
 .empty { color: var(--dim); padding: 6px 0; }
+
+/* STOCKS / CRYPTO toggle */
+.mode { display: flex; }
+.mode b { padding: 4px 12px; border-right: 1px solid var(--rule); font-weight: 500; cursor: pointer; }
+.mode b.on { background: var(--hi); color: #000; }
+.mode b:not(.on):hover { color: var(--hi); }

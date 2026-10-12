@@ -35,6 +35,9 @@ export function candles(svg, data, o) {
     const vwap = o.vwap ? data.map(b => { cpv += (b.h + b.l + b.c) / 3 * b.v; cv += b.v; return cpv / cv; }) : [];
     let lo = Math.min(...data.map(b => b.l)), hi = Math.max(...data.map(b => b.h));
     [...sma, ...vwap].forEach(v => { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } });
+    // Optional horizontal reference (e.g. a 7-day high); only widens the range when it is reasonably close.
+    const ref = o.refLine && isFinite(o.refLine.value) ? o.refLine : null;
+    if (ref && ref.value > lo * .85 && ref.value < hi * 1.15) { lo = Math.min(lo, ref.value); hi = Math.max(hi, ref.value); }
     const m = (hi - lo) * .06; lo -= m; hi += m;
     const y = v => pad + (hi - v) / (hi - lo) * (priceH - pad);
     const vmax = Math.max(...data.map(b => b.v));
@@ -43,10 +46,10 @@ export function candles(svg, data, o) {
 
     // Grid + price axis
     const { ticks } = niceTicks(lo, hi, Math.max(3, Math.floor(priceH / 48)));
-    const lastY = y(data[n - 1].c);
+    const lastY = y(data[n - 1].c), dp = o.decimals ?? 2;
     ticks.forEach(v => {
       el("line", { x1: 0, x2: plotW, y1: y(v), y2: y(v), stroke: C.grid }, g);
-      if (Math.abs(y(v) - lastY) > fs + 4) el("text", { x: plotW + 8, y: y(v) + 4, fill: C.axis, "font-size": fs, "font-family": font }, g).textContent = fmt(v);
+      if (Math.abs(y(v) - lastY) > fs + 4) el("text", { x: plotW + 8, y: y(v) + 4, fill: C.axis, "font-size": fs, "font-family": font }, g).textContent = fmt(v, dp);
     });
     // Time axis
     const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 90))));
@@ -77,10 +80,14 @@ export function candles(svg, data, o) {
     if (o.sma) path(sma, C.sma);
     if (o.vwap) path(vwap, C.vwap);
 
+    if (ref && ref.value >= lo && ref.value <= hi) {
+      el("line", { x1: 0, x2: plotW, y1: y(ref.value), y2: y(ref.value), stroke: ref.color || C.sma, "stroke-dasharray": "6 4" }, g);
+      if (ref.label) el("text", { x: 4, y: y(ref.value) - 4, fill: ref.color || C.sma, "font-size": fs - 1, "font-family": font }, g).textContent = ref.label;
+    }
     // Trade markers
     (o.markers || []).forEach(mk => {
       const b = data[mk.i]; if (!b) return;
-      const x = xc(mk.i), buy = mk.side === "B", col = buy ? C.up : C.down;
+      const x = xc(mk.i), buy = mk.side === "B", col = mk.color || (buy ? C.up : C.down);
       const yy = buy ? y(b.l) + 8 : y(b.h) - 8, s = 5;
       el("path", { d: buy ? `M${x},${yy} l${s},${s * 1.6} l${-2 * s},0 z` : `M${x},${yy} l${s},${-s * 1.6} l${-2 * s},0 z`, fill: col }, g);
       const edge = x < 40 ? "start" : x > plotW - 40 ? "end" : "middle";
@@ -91,7 +98,7 @@ export function candles(svg, data, o) {
     const last = data[n - 1], lc = last.c >= (o.prevClose ?? last.o) ? C.up : C.down;
     el("line", { x1: 0, x2: plotW, y1: y(last.c), y2: y(last.c), stroke: lc, "stroke-dasharray": "2 3", "stroke-opacity": .8 }, g);
     el("rect", { x: plotW + 1, y: y(last.c) - 9, width: axisW - 1, height: 18, fill: lc }, g);
-    el("text", { x: plotW + 8, y: y(last.c) + 4, fill: C.tagText, "font-size": fs, "font-family": font, "font-weight": 600 }, g).textContent = fmt(last.c);
+    el("text", { x: plotW + 8, y: y(last.c) + 4, fill: C.tagText, "font-size": fs, "font-family": font, "font-weight": 600 }, g).textContent = fmt(last.c, dp);
 
     // Crosshair
     const ch = el("g", { visibility: "hidden" }, svg);
@@ -110,7 +117,7 @@ export function candles(svg, data, o) {
       hz.setAttribute("y1", my); hz.setAttribute("y2", my);
       if (my <= priceH) {
         const v = hi - (my - pad) / (priceH - pad) * (hi - lo);
-        pr.setAttribute("y", my - 9); pt.setAttribute("y", my + 4); pt.textContent = fmt(v);
+        pr.setAttribute("y", my - 9); pt.setAttribute("y", my + 4); pt.textContent = fmt(v, dp);
         pr.setAttribute("visibility", "visible"); pt.setAttribute("visibility", "visible");
       } else { pr.setAttribute("visibility", "hidden"); pt.setAttribute("visibility", "hidden"); }
       const label = o.timeLabel(b, i, true), tw = label.length * fs * .62 + 12;

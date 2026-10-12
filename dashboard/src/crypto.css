@@ -1,0 +1,37 @@
+/* Crypto views: book colors plus the terminal grid. Loaded on top of terminal.css or aux.css. */
+:root { --fast: #f0a020; --rand: #b48cff; --btc: #8c8c8c; --all: #4fb3e8; }
+
+main.crypto {
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) clamp(400px, 27vw, 600px);
+  grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr);
+  grid-template-areas: "chart chart radar" "race feed radar";
+}
+.ctag { padding: 0 5px; border: 1px solid var(--rule); white-space: nowrap; }
+.ctag.in { color: var(--up); border-color: #134d31; }
+.ctag.near { color: var(--label); border-color: #4d3a10; }
+.cdist { display: inline-block; width: 100%; min-width: 60px; height: 7px; background: #161616; position: relative; vertical-align: -.05em; }
+.cdist i { position: absolute; top: 0; bottom: 0; right: 0; }
+.cfeed .row { display: grid; grid-template-columns: 7.5em 9.5em 3.5em 4.5em 1fr; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+.cfeed .row span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.cbanner { color: var(--label); padding: 6px 0; }
+.fastmark { color: var(--fast); }
+
+@media (max-width: 1280px) {
+  body.cterm { height: auto; overflow: auto; }
+  main.crypto { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: 460px 320px auto;
+    grid-template-areas: "chart chart" "race feed" "radar radar"; }
+}
+@media (max-width: 760px) {
+  main.crypto { grid-template-columns: minmax(0, 1fr); grid-template-rows: 400px 300px 300px auto;
+    grid-template-areas: "chart" "race" "feed" "radar"; }
+}
+
+/* Aux (trading-app) crypto view */
+.wl-radar { grid-column: 1 / -1; margin-top: 6px; display: flex; align-items: center; gap: 8px; }
+.wl-radar .bar { flex: 1; height: 4px; background: var(--raised); position: relative; }
+.wl-radar .bar i { position: absolute; top: 0; bottom: 0; right: 0; }
+.wl-radar .st { font-size: .78em; font-weight: 600; letter-spacing: .05em; min-width: 5.5em; text-align: right; }
+.st.in { color: var(--up); } .st.near { color: var(--sma); } .st.watch { color: var(--faint); }
+.afeed td:last-child { white-space: normal; text-align: left; }
+
+@media (max-width: 1280px) { .center { align-content: start; } }

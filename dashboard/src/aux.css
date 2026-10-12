@@ -138,3 +138,8 @@
     .right { grid-template-columns: 1fr; }
     .top { gap: 16px; padding: 8px 16px; height: auto; }
   }
+
+/* Stocks / Crypto toggle */
+.modes { display: flex; gap: 2px; background: var(--panel); border: 1px solid var(--line); padding: 2px; }
+.modes button { all: unset; cursor: pointer; padding: .25em .8em; color: var(--muted); font-weight: 600; }
+.modes button.on { color: var(--hi); background: var(--raised); }

@@ -67,7 +67,9 @@ const eqOpts: Obj = { colors: COLORS, font: FONT, fontSize: fs(), axisW: 74, bas
   onHover: (i: number) => renderBooks(i) };
 let eqSeries = equitySeries([], "ALL");
 const eqChart = equity($("equity") as any, [{ values: [], color: COLORS.up }], [], eqOpts);
+let eqBase: number | undefined;
 function drawEquity() {
+  if (!st) return; // the baseline comes from the bot's capital; wait for the first status
   eqSeries = equitySeries(eqPoints, eqRange);
   eqOpts.fontSize = fs();
   eqOpts.base = st?.capital || 10000;
@@ -239,6 +241,7 @@ async function refreshStatus() {
       loadDaily(); loadChart();
     }
     renderHeader(); renderBook(); renderWatch(); renderDecision(); renderBooks(-1);
+    if (eqBase !== st!.capital) { eqBase = st!.capital; drawEquity(); }
     drawChart();
   } catch (e: any) {
     $("statusBar").innerHTML = `<div class="alert">● SERVICE UNREACHABLE · ${esc(e.message)}</div>`;
