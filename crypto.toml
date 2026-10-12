@@ -1,0 +1,9 @@
+# Crypto bot (runs inside the day-mode service): dedicated Alpaca crypto paper account with exactly this capital.
+# Keys: CRYPTO_APCA_API_KEY_ID / CRYPTO_APCA_API_SECRET_KEY (Fly secrets), or .env.crypto locally.
+universe = ["BTC/USD", "ETH/USD", "XRP/USD", "SOL/USD", "UNI/USD", "LINK/USD", "AVAX/USD",
+            "LTC/USD", "DOT/USD", "AAVE/USD", "ADA/USD", "DOGE/USD", "BCH/USD"]
+capital = 1000000.0
+max_allocation = 0.3333
+max_positions = 3
+stale_seconds = 900
+python = ".venv/bin/python"

@@ -2,7 +2,7 @@
 
 `python python/crypto.py protocol` (or no args) reads one JSON request from stdin:
   {"protocol":1,"action":"protocol"} -> {"protocol":1}
-  {"protocol":1,"action":"infer","now":ISO,"bars":{PAIR:[5-min bars t,o,h,l,c,v ascending]}}
+  {"protocol":1,"action":"infer","now":ISO,"timeframe":"5Min"|"15Min","universe":[optional pair order],"bars":{PAIR:[bars t,o,h,l,c,v ascending]}}
     -> {"protocol":1,"model_version","threshold","signals":{PAIR:{"score","features"}}}
 Score convention for the engine: score > threshold => hold long now; |score| <= threshold/2 => exit.
 Strategy and parameters come from models/crypto-active.json (see research_crypto.py for how they were chosen).
@@ -23,14 +23,15 @@ def parse_t(s):
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def grid(bars_by_pair, now):
-    """15-minute closes/highs on a common UTC grid, completed bars only, forward-filled."""
+def grid(bars_by_pair, now, bar_secs=300):
+    """15-minute closes/highs on a common UTC grid, completed bars only, forward-filled. Input bars may be 5- or
+    15-minute; a bar counts once it has completed (start + bar_secs <= now)."""
     end = int(now.timestamp()) // STEP * STEP          # start of the current (incomplete) 15-min bar
     pairs, cols = [], []
     t_min = None
     for p, bars in bars_by_pair.items():
         rows = [(int(parse_t(b["t"]).timestamp()), b) for b in bars]
-        rows = [(ts, b) for ts, b in rows if ts + 300 <= now.timestamp() and ts < end]
+        rows = [(ts, b) for ts, b in rows if ts + bar_secs <= now.timestamp() and ts < end]
         if not rows:
             continue
         pairs.append(p); cols.append(rows)
@@ -127,7 +128,11 @@ def protocol(req):
     if req["action"] == "infer":
         cfg = json.loads(MODEL.read_text())
         now = parse_t(req["now"])
-        pairs, T, C, H = grid(req["bars"], now)
+        bar_secs = {"5Min": 300, "15Min": 900}[req.get("timeframe", "5Min")]
+        bars = req["bars"]
+        if req.get("universe"):  # explicit pair order: "first come" ties within a bar follow it (engine order)
+            bars = {p: bars[p] for p in req["universe"] if p in bars}
+        pairs, T, C, H = grid(bars, now, bar_secs)
         sig = signals(cfg, pairs, T, C, H) if pairs else {}
         # Never emit NaN (invalid JSON for the engine)
         for v in sig.values():

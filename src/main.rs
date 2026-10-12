@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 use tower_http::services::{ServeDir, ServeFile};
+mod crypto;
 mod day;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
@@ -59,6 +60,8 @@ struct App {
     client: reqwest::Client,
     // Short-lived market-data responses for the dashboard, keyed by URL.
     cache: Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    // Broker keys for this instance; None reads APCA_API_KEY_ID/APCA_API_SECRET_KEY (stock bot).
+    keys: Option<(String, String)>,
 }
 fn num(v: &Value) -> f64 {
     v.as_f64()
@@ -132,9 +135,13 @@ impl App {
         url: String,
         body: Option<Value>,
     ) -> Result<Value> {
-        let key = std::env::var("APCA_API_KEY_ID").map_err(|_| "Missing paper credentials")?;
-        let secret =
-            std::env::var("APCA_API_SECRET_KEY").map_err(|_| "Missing paper credentials")?;
+        let (key, secret) = match &self.keys {
+            Some(k) => k.clone(),
+            None => (
+                std::env::var("APCA_API_KEY_ID").map_err(|_| "Missing paper credentials")?,
+                std::env::var("APCA_API_SECRET_KEY").map_err(|_| "Missing paper credentials")?,
+            ),
+        };
         for attempt in 0..3 {
             let mut r = self
                 .client
@@ -1057,6 +1064,9 @@ fn demo(a: &App) -> Result<()> {
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     let requested = std::env::args().nth(1).unwrap_or("demo".into());
+    if requested == "check-crypto" {
+        return crypto::check().await;
+    }
     let checking = requested == "check" || requested == "check-day";
     let mode = if requested == "check" {
         "paper".to_string()
@@ -1132,6 +1142,7 @@ async fn main() -> Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
         cache: Arc::new(Mutex::new(HashMap::new())),
+        keys: None,
     };
     let settings = json!({"universe":a.cfg.universe,"capital":a.cfg.capital,"max_allocation":a.cfg.max_allocation});
     let previous = val(&a, "settings");
@@ -1182,15 +1193,21 @@ async fn main() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
-    let router = Router::new()
+    // The crypto bot runs alongside the day bot in the same process when crypto.toml and its keys are present.
+    let crypto_routes = if mode == "day" { crypto::start().await? } else { None };
+    let mut router = Router::new()
         .route("/api/status", get(status))
         .route("/api/control", post(control))
         .route("/api/bars", get(market_bars))
         .route("/api/quotes", get(market_quotes))
         .route("/api/equity", get(equity_history))
-        .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))
-        .fallback_service(ServeDir::new("dashboard/dist"))
         .with_state(a);
+    if let Some(routes) = crypto_routes {
+        router = router.nest("/api/crypto", routes);
+    }
+    let router = router
+        .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))
+        .fallback_service(ServeDir::new("dashboard/dist"));
     println!(
         "Paper Lab ({mode}) listening on {bind}, open http://127.0.0.1:8080 — control token stored in data/control-token"
     );
@@ -1277,6 +1294,7 @@ mod tests {
             token: "test-token".into(),
             client: reqwest::Client::new(),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            keys: None,
         }
     }
     #[test]
