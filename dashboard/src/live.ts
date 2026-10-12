@@ -183,6 +183,13 @@ export const books = (st: Obj) => (isDay(st)
   : [{ key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
      { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },
      { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {} }]);
+// Symbols to show: the scanner's list for today (plus held names) when the bot scans, otherwise everything it scores.
+export function universeOf(st: Obj): string[] {
+  const held = positionsOf(st.portfolios?.ml || {}).map(p => p.symbol);
+  const scanned: string[] = st.universe_today?.symbols || [];
+  const base = scanned.length ? scanned : Object.keys(st.signals?.signals || {}).length ? Object.keys(st.signals.signals) : (st.model?.universe || ["SPY", "QQQ", "IWM", "DIA", "TLT"]);
+  return [...new Set([...base, ...held])];
+}
 export const threshold = (st: Obj | null) => +(st?.signals?.threshold ?? st?.model?.threshold ?? THRESHOLD);
 export const featureLabel = (st: Obj | null, k: number, long = false) =>
   isDay(st) ? String(st?.model?.features?.[k] ?? `F${k}`).replace(/_/g, " ").toUpperCase() : (long ? FEATURE_NAMES : FEATURE_LABELS)[k];

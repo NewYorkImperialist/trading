@@ -2,7 +2,7 @@
 import { candles, equity, spark } from "./charts";
 import {
   RANGES, et, fmtNum as f, signed as sg, money, tone as cl, esc, getStatus, getEquity, getQuotes, getBars,
-  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel, nextDecision,
+  loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory, equitySeries, books, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf,
   type Obj, type Range, type View, type Quote,
 } from "./live";
 import type { Bar } from "./charts";
@@ -220,9 +220,10 @@ document.querySelectorAll<HTMLElement>("#eqr button").forEach(b => b.onclick = (
 async function refreshStatus() {
   try {
     st = await getStatus();
-    if (!universe.length) {
-      universe = Object.keys(st!.signals?.signals || {}).length ? Object.keys(st!.signals.signals) : (st!.model?.universe || ["SPY", "QQQ", "IWM", "DIA", "TLT"]);
-      sel = universe.includes("QQQ") ? "QQQ" : universe[0];
+    const next = universeOf(st!);
+    if (next.join() !== universe.join()) {
+      universe = next;
+      if (!universe.includes(sel)) sel = universe.includes("QQQ") ? "QQQ" : universe[0];
       loadDaily(); loadChart();
     }
     renderTop(); renderWatch(); renderSignal(); renderRace(); renderMl(-1); renderTab(); drawChart();

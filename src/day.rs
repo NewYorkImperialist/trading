@@ -66,34 +66,92 @@ fn held(a: &App) -> Vec<(String, f64)> {
         .unwrap_or_default()
 }
 
-async fn latest_prices(a: &App) -> Result<Value> {
-    let symbols = a.cfg.universe.join(",");
-    let prices = a
-        .api(reqwest::Method::GET, format!("{DATA}/v2/stocks/trades/latest?symbols={symbols}&feed=iex"), None)
-        .await?["trades"]
-        .clone();
+/// Symbols traded today. With a scanner: today's scanned list plus anything held plus SPY (benchmark and
+/// market features). Without one: the configured universe.
+pub fn working_set(a: &App) -> Vec<String> {
+    if a.cfg.scanner.is_none() {
+        return a.cfg.universe.clone();
+    }
+    let mut out: Vec<String> = val(a, "universe_today")["symbols"]
+        .as_array()
+        .map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    for (s, _) in held(a) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    if !out.iter().any(|s| s == "SPY") {
+        out.push("SPY".into());
+    }
+    out.retain(|s| a.cfg.universe.contains(s) || s == "SPY");
+    out
+}
+
+async fn latest_prices(a: &App, symbols: &[String]) -> Result<Value> {
+    let mut prices = json!({});
+    for chunk in symbols.chunks(100) {
+        let page = a
+            .api(reqwest::Method::GET, format!("{DATA}/v2/stocks/trades/latest?symbols={}&feed=iex", chunk.join(",")), None)
+            .await?;
+        if let Some(m) = page["trades"].as_object() {
+            for (k, v) in m {
+                prices[k] = v.clone();
+            }
+        }
+    }
     Ok(prices)
 }
 
-async fn bars_since(a: &App, start: &str) -> Result<Value> {
-    let symbols = a.cfg.universe.join(",");
+/// Multi-symbol bars since `start` (a date), in chunks of 100 symbols, following page tokens.
+async fn bars_for(a: &App, symbols: &[String], tf: &str, start: &str) -> Result<Value> {
     let end = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let mut bars = json!({});
-    let mut token = String::new();
-    for _ in 0..20 {
-        let url = format!("{DATA}/v2/stocks/bars?symbols={symbols}&timeframe=5Min&start={start}T00:00:00Z&end={end}&feed=iex&adjustment=split&limit=10000&sort=asc{token}");
-        let page = a.api(reqwest::Method::GET, url, None).await?;
-        for sym in &a.cfg.universe {
-            let mut existing = bars[sym].as_array().cloned().unwrap_or_default();
-            existing.extend(page["bars"][sym].as_array().cloned().unwrap_or_default());
-            bars[sym] = json!(existing);
-        }
-        match page["next_page_token"].as_str() {
-            Some(t) => token = format!("&page_token={t}"),
-            None => break,
+    for chunk in symbols.chunks(100) {
+        let list = chunk.join(",");
+        let mut token = String::new();
+        for _ in 0..50 {
+            let url = format!("{DATA}/v2/stocks/bars?symbols={list}&timeframe={tf}&start={start}T00:00:00Z&end={end}&feed=iex&adjustment=split&limit=10000&sort=asc{token}");
+            let page = a.api(reqwest::Method::GET, url, None).await?;
+            for sym in chunk {
+                let mut existing = bars[sym].as_array().cloned().unwrap_or_default();
+                existing.extend(page["bars"][sym].as_array().cloned().unwrap_or_default());
+                bars[sym] = json!(existing);
+            }
+            match page["next_page_token"].as_str() {
+                Some(t) => token = format!("&page_token={t}"),
+                None => break,
+            }
         }
     }
     Ok(bars)
+}
+
+/// Once per session (first slot), pick today's symbols from the pool with the scanner script.
+async fn scan(a: &App, session: &str, scanner: &str) -> Result<()> {
+    if val(a, "universe_today")["session"] == json!(session) {
+        return Ok(());
+    }
+    let pool = &a.cfg.universe;
+    let since = (Utc::now() - chrono::Duration::days(45)).format("%Y-%m-%d").to_string();
+    let daily = bars_for(a, pool, "1Day", &since).await?;
+    let mut snapshots = json!({});
+    for chunk in pool.chunks(200) {
+        let page = a
+            .api(reqwest::Method::GET, format!("{DATA}/v2/stocks/snapshots?symbols={}&feed=iex", chunk.join(",")), None)
+            .await?;
+        if let Some(m) = page.as_object() {
+            for (k, v) in m {
+                snapshots[k] = v.clone();
+            }
+        }
+    }
+    let out = py_script(a, scanner, json!({"protocol":1,"action":"scan","now":Utc::now().to_rfc3339(),"snapshots":snapshots,"daily":daily}))?;
+    let mut symbols: Vec<Value> = out["symbols"].as_array().cloned().unwrap_or_default();
+    symbols.retain(|s| s.as_str().is_some_and(|s| pool.iter().any(|p| p == s)));
+    put(a, "universe_today", &json!({"session":session,"symbols":symbols,"reasons":out["reasons"],"at":Utc::now()}))?;
+    event(a, &format!("Scanner picked {} symbols for {session}", symbols.len()));
+    Ok(())
 }
 
 /// Sell everything from 15:50 ET (or 10 minutes before an early close). Each tick retries with a fresh intent id;
@@ -104,7 +162,8 @@ async fn flatten(a: &App, session: &str, minute: u32, close_minute: u32, positio
         return Ok(());
     }
     let market = minute + 5 >= close_minute;
-    let prices = if market { json!({}) } else { latest_prices(a).await? };
+    let syms: Vec<String> = positions.iter().map(|(s, _)| s.clone()).collect();
+    let prices = if market { json!({}) } else { latest_prices(a, &syms).await? };
     for (sym, qty) in positions {
         let px = if market { 0. } else { num(&prices[&sym]["p"]) };
         if !market && px <= 0. {
@@ -189,12 +248,17 @@ pub async fn tick(a: &App) -> Result<()> {
     if outstanding(a)? {
         return Err("Previous orders still pending; waiting before the next slot".into());
     }
+    if let Some(scanner) = a.cfg.scanner.clone() {
+        scan(a, &session, &scanner).await?;
+    }
+    let symbols = working_set(a);
     let prev = cal["previous_session"].as_str().ok_or("Missing previous session")?;
-    let bars = bars_since(a, prev).await?;
-    let prices = latest_prices(a).await?;
+    let bars = bars_for(a, &symbols, "5Min", prev).await?;
+    let prices = latest_prices(a, &symbols).await?;
     super::fresh(&prices, &["SPY".to_string()], Utc::now(), a.cfg.stale_seconds)?;
     put(a, "data", &json!({"source":"Alpaca","feed":"IEX — single exchange, not full market","prices":prices,"retrieved_at":now}))?;
-    let inference = py_script(a, "python/intraday.py", json!({"protocol":1,"action":"infer","now":now.to_rfc3339(),"bars":bars}))?;
+    let script = a.cfg.model_script.clone().unwrap_or_else(|| "python/intraday.py".into());
+    let inference = py_script(a, &script, json!({"protocol":1,"action":"infer","now":now.to_rfc3339(),"bars":bars}))?;
     put(a, "signals", &inference)?;
     let signals = &inference["signals"];
     let threshold = inference["threshold"].as_f64().ok_or("Model threshold missing")?;

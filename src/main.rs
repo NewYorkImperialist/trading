@@ -37,6 +37,12 @@ struct Config {
     // Day mode only: concurrent positions held at once.
     #[serde(default)]
     max_positions: usize,
+    // Day mode only: script that picks today's symbols from `universe` (the pool) at the first slot.
+    #[serde(default)]
+    scanner: Option<String>,
+    // Day mode only: script producing per-symbol scores (default python/intraday.py).
+    #[serde(default)]
+    model_script: Option<String>,
 }
 #[derive(Clone)]
 struct App {
@@ -901,7 +907,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
         ml_metrics(&a, &ac)
     };
     Json(
-        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" { json!({"ml":ml,"benchmark":val(&a,"benchmark")}) } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"model":model}),
+        json!({"mode":a.mode,"paper_only":true,"paused":val(&a,"paused"),"stop_orders":val(&a,"stop_orders"),"calendar":val(&a,"calendar"),"updated":val(&a,"updated"),"error":val(&a,"error"),"data":val(&a,"data"),"portfolios":if a.mode == "day" { json!({"ml":ml,"benchmark":val(&a,"benchmark")}) } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"snapshots":rows(&a,"snapshots",300),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -961,7 +967,7 @@ async fn market_quotes(State(a): State<App>) -> std::result::Result<Json<Value>,
     if a.mode == "demo" {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let symbols = a.cfg.universe.join(",");
+    let symbols = if a.mode == "day" { day::working_set(&a) } else { a.cfg.universe.clone() }.join(",");
     market_get(&a, format!("{DATA}/v2/stocks/snapshots?symbols={symbols}&feed=iex"), 3)
         .await
         .map(Json)
@@ -1060,7 +1066,7 @@ async fn main() -> Result<()> {
             || cfg.max_allocation > 0.2
             || cfg.max_positions == 0
             || cfg.max_positions as f64 * cfg.max_allocation > 1.
-            || cfg.universe.len() > 40
+            || cfg.universe.len() > if cfg.scanner.is_some() { 2000 } else { 40 }
             || !symbols_ok
         {
             return Err("Invalid day-trading universe/budget/allocation".into());
@@ -1250,6 +1256,8 @@ mod tests {
                 stale_seconds: 180,
                 python: ".venv/bin/python".into(),
                 max_positions: 0,
+                scanner: None,
+                model_script: None,
             },
             mode: "paper".into(),
             token: "test-token".into(),
