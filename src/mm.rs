@@ -87,6 +87,9 @@ pub struct MmConfig {
     pub l2_keep_days: i64,
     #[serde(default = "default_l2_max_gb")]
     pub l2_max_gb: f64,
+    /// Run the simulated market makers (mmsim.rs) 24/7 on the live BTC-USD book, with history in data/mm_sim.sqlite.
+    #[serde(default = "default_true")]
+    pub sim: bool,
 }
 fn default_keep() -> i64 {
     21
@@ -136,6 +139,10 @@ pub struct LiveTrade {
 }
 
 impl LiveBook {
+    /// Book time, levels, recent trades and the latest trade seq (for the 24/7 simulators in mmsim.rs).
+    pub fn parts(&self) -> (Option<chrono::DateTime<Utc>>, &Vec<[String; 2]>, &Vec<[String; 2]>, &VecDeque<LiveTrade>, u64) {
+        (self.t, &self.bids, &self.asks, &self.trades, self.seq)
+    }
     fn push_trade(&mut self, ms: i64, px: &str, qty: &str, side: &str) {
         self.seq += 1;
         self.trades.push_back(LiveTrade { seq: self.seq, ms, px: px.into(), qty: qty.into(), side: side.into() });
@@ -152,7 +159,7 @@ pub fn trades_since(ring: &VecDeque<LiveTrade>, since: u64, max: usize) -> Vec<L
     newer[newer.len().saturating_sub(max)..].iter().map(|t| (*t).clone()).collect()
 }
 
-type Lives = Arc<Mutex<HashMap<String, LiveBook>>>;
+pub type Lives = Arc<Mutex<HashMap<String, LiveBook>>>;
 
 // ---------- record formatting (byte-compatible with Python's json.dumps(separators=(",", ":"))) ----------
 
@@ -658,6 +665,7 @@ pub fn start() -> Option<Router> {
     if !cfg.enabled || cfg.products.is_empty() {
         return None;
     }
+    let (cfg_sim, products_has_btc) = (cfg.sim, cfg.products.iter().any(|p| p.eq_ignore_ascii_case("BTC-USD")));
     let root = PathBuf::from(std::env::var("MM_OUT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.out.clone()));
     let st: Shared = Arc::new(Mutex::new(Status { started: Utc::now().to_rfc3339(), ..Default::default() }));
     let lives: Lives = Arc::new(Mutex::new(cfg.products.iter().map(|p| (p.to_uppercase(), LiveBook::default())).collect()));
@@ -691,11 +699,17 @@ pub fn start() -> Option<Router> {
             }))
         }
     };
+    // 24/7 simulated market makers on the same live book (all-time results for the MARKET MAKING screen).
+    let sim = (cfg_sim && products_has_btc).then(|| crate::mmsim::start(lives.clone()));
     let book = move |q: Query<BookQuery>| {
         let lives = lives.clone();
         async move { book_view(&lives, q.0) }
     };
-    Some(Router::new().route("/status", get(status)).route("/book", get(book)))
+    let router = Router::new().route("/status", get(status)).route("/book", get(book));
+    Some(match sim {
+        Some(s) => router.nest("/sim", s),
+        None => router,
+    })
 }
 
 #[derive(Deserialize)]
@@ -717,6 +731,16 @@ fn book_view(lives: &Lives, q: BookQuery) -> axum::response::Response {
     let live = b.t.is_some_and(|t| Utc::now() - t < chrono::Duration::seconds(10));
     Json(json!({"product": product, "t": b.t.map(|t| t.to_rfc3339()), "bids": b.bids, "asks": b.asks, "trades": trades, "seq": b.seq, "live": live}))
         .into_response()
+}
+
+/// For mmsim's live test: run the snapshot/trade poller (no L2, files in a temp dir) filling `lives`.
+#[cfg(test)]
+pub fn start_for_test(lives: Lives) -> tokio::task::JoinHandle<()> {
+    let root = std::env::temp_dir().join(format!("mm-live-{}", std::process::id()));
+    let cfg = MmConfig { products: vec!["BTC-USD".into()], out: root.display().to_string(), keep_days: 1, max_gb: 0.1, enabled: true,
+        source: "kraken".into(), interval_ms: default_interval(), trade_every: default_trade_every(), l2: false, l2_depth: 10,
+        l2_keep_days: 1, l2_max_gb: 0.1, sim: true };
+    tokio::spawn(run(cfg, root, Arc::new(Mutex::new(Status::default())), lives))
 }
 
 /// Routes when the recorder is off: the live book answers "not live" instead of 404.

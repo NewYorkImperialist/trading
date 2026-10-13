@@ -86,3 +86,15 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
   .mm-ladder { height: 380px; flex: none; }
   .mm-blot { height: 220px; flex: none; }
 }
+
+/* LIVE SESSION | ALL TIME toggle, range buttons and REALISTIC's server-speed selector */
+.mm-span, .mm-rng { gap: 0 !important; }
+.mm-span button, .mm-rng button, .mm-speed button { all: unset; cursor: pointer; padding: 0 8px; color: var(--text); border-left: 1px solid var(--rule); }
+.mm-span button:first-child, .mm-rng span + button { border-left: 0; }
+.mm-span button.on, .mm-rng button.on, .mm-speed button.on { color: var(--label); }
+.mm-span button:disabled { color: var(--dim); cursor: default; }
+.mm-span span, .mm-rng span { margin: 0 6px; }
+.mm-speed { display: inline-flex; margin-left: 8px; font-weight: 400; }
+.mm-speed button:first-child { border-left: 0; }
+.mm-pnl .pace span { color: var(--dim); }
+.mm-pnl .pace b { font-size: 1em; }

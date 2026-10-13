@@ -23,6 +23,7 @@ mod day;
 mod calendar;
 mod intraday;
 mod mm;
+mod mmsim;
 mod stream;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";

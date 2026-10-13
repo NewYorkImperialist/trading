@@ -23,6 +23,48 @@
   const REFS: [string, string][] = [["3", "STOCK-LIKE 3bp"], ["0", "VENUE BEST"]];
   const TAG_COLOR: Record<Tag, string> = { MAKER: "var(--dim)", PICKED: "var(--down)", RETAIL: "var(--up)", SHARP: "var(--down)", ROUTED: "var(--dim)", HEDGE: "var(--label)" };
 
+  // ALL TIME: the same simulators running 24/7 on the server (src/mmsim.rs) with fixed settings; LIVE SESSION is
+  // this window's own run (resets on reload, follows the latency slider). Server books per column:
+  const REAL_KEYS: [string, string][] = [["real_40ms", "40ms"], ["real_1ms", "1ms"], ["real_1us", "1µs"]];
+  const RANGES = ["1H", "1D", "1W", "1M", "ALL"];
+  let span: "session" | "all" = $state("session"), picked = false, range = $state("1D"), realKey = $state("real_40ms");
+  let simApi: "wait" | "ok" | "off" = $state("wait");
+  const serverKey = (k: ModeKey) => k === "fan" ? "fantasy" : k === "cit" ? "citadel" : realKey;
+  const sumSrc = live<any>("mm-sim-summary", async () => {
+    const r = await fetch("/api/mm/sim/summary", { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  }, 5000, 15000);
+  const histSrc = (book: string, rg: string) => live<any>(`mm-sim-hist-${book}-${rg}`, async () => {
+    const r = await fetch(`/api/mm/sim/history?book=${book}&range=${rg}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  }, rg === "1H" ? 15000 : 60000, 180000);
+  const sumStore = sumSrc.store;
+  let hFan = $derived(histSrc("fantasy", range).store), hCit = $derived(histSrc("citadel", range).store), hReal = $derived(histSrc(realKey, range).store);
+  function pickSpan(x: "session" | "all") { picked = true; span = x; }
+  $effect(() => {
+    const st = $sumStore;
+    if (st.data?.books) { if (simApi !== "ok") { simApi = "ok"; if (!picked) span = "all"; } }
+    else if (st.error && simApi === "wait") simApi = "off";
+  });
+  let allModes = $derived.by(() => {
+    const sum = $sumStore.data;
+    if (simApi !== "ok" || !sum?.books) return null;
+    const hs = { fan: $hFan.data?.points, cit: $hCit.data?.points, real: $hReal.data?.points } as Record<ModeKey, [number, number][] | undefined>;
+    return MODE_KEYS.map(k => {
+      const b = sum.books[serverKey(k)]; if (!b) return null;
+      const a = b.all;
+      const s = { pnl: a.pnl, inv: a.inv, fills: a.fills, notional: a.notional, spread: a.spread, fees: a.fees, adverse: a.adverse,
+        resolved: a.resolved, wins: (a.win_rate ?? 0) * a.resolved, cit: a.cit ?? undefined,
+        feed: (b.feed || []).map((f: any) => ({ ...f, vsMidBp: f.vs_mid_bp })),
+        hist: (hs[k] || []).map(([t, v]) => ({ t, v })) };
+      return { k, s, fps: b.live.fps, pace: b.pace_day as number | null, mid: b.live.mid, mk: a.markout_bp as (number | null)[], today: b.today.pnl as number,
+        lat: b.latency_s as number, maker: b.maker_bp as number };
+    });
+  });
+  let histSince = $derived($sumStore.data?.since ? new Date($sumStore.data.since) : null);
+
   const q = new URLSearchParams(location.search).get("lat");
   const initX = q != null && isFinite(+q) ? Math.max(0, Math.min(5, +q)) : 0.4; // ≈40 ms: about our real speed
   let latX = $state(initX), feeSel = $state("auto"), refSel = $state("3"), info = $state(false);
@@ -160,7 +202,9 @@
   const tone = (x: number | null) => x == null ? "" : x > 0 ? "up" : x < 0 ? "down" : "";
 
   type Row = [string, string, string?, string?]; // label, value, tone class, tooltip
-  function rows(k: ModeKey, x: (typeof view.modes)[number]): Row[] {
+  // One column's numbers: from this window's simulator (LIVE SESSION) or the server's totals (ALL TIME).
+  type ModeView = { s: any; fps: number; pace: number | null; mk: (number | null)[] };
+  function rows(k: ModeKey, x: ModeView): Row[] {
     const s = x.s, capt = s.notional > 0 ? s.spread / s.notional * 1e4 : null;
     const mk: Row[] = MARKOUTS.map((h, j) => [`MKOUT ${h}s bp`, bp(x.mk[j]), tone(x.mk[j]), `Average price move ${h} s after our fills, in basis points of what we traded. Negative = the price moved against us (adverse selection).`]);
     const common: Row[] = [
@@ -228,7 +272,15 @@
   <div class="name">TRADING LAB</div>
   <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
   <div><span>BTC-USD</span><b>KRAKEN</b></div>
+  <div class="mm-span" title={simApi === "ok" ? "LIVE SESSION: this window's own run (resets on reload). ALL TIME: the same simulators running 24/7 on the server with fixed settings." : "ALL TIME needs the server simulators (not deployed yet)."}>
+    <button class:on={span === "session"} onclick={() => pickSpan("session")}>LIVE SESSION</button><button class:on={span === "all"} disabled={simApi !== "ok"} onclick={() => pickSpan("all")}>ALL TIME</button></div>
+  {#if span === "all" && allModes}
+    <div class="mm-rng" title="P&L chart range"><span>RANGE</span>{#each RANGES as r}<button class:on={range === r} onclick={() => (range = r)}>{r}</button>{/each}</div>
+    <div title="When the server simulators started keeping history"><span>SINCE</span><b>{histSince ? `${et(histSince).date.slice(5)} ${et(histSince).hm}` : "—"}</b></div>
+    <div title="Coinbase ticker on the server, CITADEL's lead signal"><span>2ND VENUE</span><b class={$sumStore.data?.venue?.live ? "up" : "dim"}>{$sumStore.data?.venue?.live ? "CB ●" : "OFF"}</b></div>
+  {/if}
   <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>{source === "live" ? "LIVE BOOK" : source === "demo" ? "DEMO FEED" : "CONNECTING"}</span></div>
+  {#if span === "session"}
   <div class="mm-lat" title={LAT_TIP}><span>LATENCY</span>
     <input type="range" min="0" max="5" step="0.01" bind:value={latX} oninput={applySpeed}><b class="val">{latText(lat)}</b><span>{whoAt(lat).replace("≈ ", "")}</span></div>
   <div title="REALISTIC's maker fee per fill. AUTO assumes the fee tier improves with speed, since fast firms trade huge volume."><span>FEE</span>
@@ -237,6 +289,7 @@
     <select bind:value={refSel} onchange={changeRef}>{#each REFS as [k, label]}<option value={k}>{label}</option>{/each}</select></div>
   <div title="Coinbase's live ticker, used by CITADEL as a lead signal for fair value (fast firms watch other venues). Only with the live Kraken book."><span>2ND VENUE</span><b class={venue === "live" ? "up" : "dim"}>{venue === "live" ? "CB ●" : venue === "connecting" ? "CB …" : "OFF"}</b></div>
   <div><button class="reset" onclick={reset}>RESET</button></div>
+  {/if}
   <div class="grow"></div>
   <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"}</b></div>
 </div>
@@ -273,12 +326,14 @@
   </section>
 
   <div class="mm-modes">
-    {#each MODES as m, i (m.key)}{@const x = view.modes[i]}{@const s = x.s}
+    {#each MODES as m, i (m.key)}{@const ax = span === "all" ? allModes?.[i] ?? null : null}{@const x = ax ?? view.modes[i]}{@const s = x.s}
       {@const util = Math.min(1, Math.abs(s.inv) / m.limit)}
       <section class="mm-mode">
-        <h2 class="mm-h2" title={m.tip}><i style="background:{m.color}"></i>{m.name}<span class="r">{m.sub}{#if m.key === "cit" && view.citLag != null} · T−{Math.round(view.citLag)}s{/if}</span></h2>
-        <div class="mm-pnl"><b class={s.pnl >= 0 ? "up" : "down"}>{money(s.pnl)}</b><span>SESSION P&amp;L</span>
-          <span class="pace" title="P&L pace per hour since this book started">{x.pace ? money(x.pace) + "/H" : ""}</span></div>
+        <h2 class="mm-h2" title={m.tip}><i style="background:{m.color}"></i>{m.name}<span class="r">{#if ax}{m.sub} · {latText(ax.lat).replace(" ", "")}{#if m.key === "real"} · {ax.maker}bp{/if}{:else}{m.sub}{#if m.key === "cit" && view.citLag != null} · T−{Math.round(view.citLag)}s{/if}{/if}</span>
+          {#if ax && m.key === "real"}<span class="mm-speed" title="Which server book to show: REALISTIC at 40 ms (≈ us), 1 ms, or 1 µs (≈ Citadel speed)">{#each REAL_KEYS as [k, label]}<button class:on={realKey === k} onclick={() => (realKey = k)}>{label}</button>{/each}</span>{/if}</h2>
+        <div class="mm-pnl"><b class={s.pnl >= 0 ? "up" : "down"}>{money(s.pnl)}</b><span>{ax ? "ALL-TIME P&L" : "SESSION P&L"}</span>
+          {#if ax}<span class="pace" title="Today (since midnight ET) and the average P&L per day since history began"><span>TODAY</span> <b class={tone(ax.today)}>{money(ax.today)}</b> · {ax.pace != null ? money(ax.pace) : "—"}/DAY</span>
+          {:else}<span class="pace" title="P&L pace per hour since this book started">{x.pace ? money(x.pace) + "/H" : ""}</span>{/if}</div>
         <div class="mm-chart"><canvas use:chart={{ hist: s.hist, v }}></canvas></div>
         <div class="mm-stats">
           {#each rows(m.key, x) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}

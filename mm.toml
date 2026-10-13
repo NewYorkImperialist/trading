@@ -14,3 +14,6 @@ l2 = true
 l2_depth = 10
 l2_keep_days = 3
 l2_max_gb = 0.5
+# Simulated market makers (FANTASY / CITADEL / REALISTIC at 40ms, 1ms, 1µs) running 24/7 on the live BTC-USD book,
+# with all-time history in data/mm_sim.sqlite (minute P&L 30 days, hourly snapshots forever). Simulated only.
+sim = true
