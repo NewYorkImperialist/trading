@@ -4,7 +4,11 @@ Fetches about a year of 5-minute IEX bars for the live universe once and trains 
 - base: the live recipe from python/intraday.py (ridge on the same 10 features, 60/20/20 chronological split, lambda
   picked on validation IC, threshold = 95th percentile of validation scores) -> models/day-challenger.json
 - calendar: the same plus intraday.CALENDAR (Monday, Friday, first hour, last hour) -> models/day-challenger-cal.json
-Both are written in the day-active.json format, atomically. It never touches models/day-active.json: promotion is
+- swing: the base 10 features and ridge recipe on a multi-day label (python/research_swing.py, config
+  base/1d/hourly/q98/half/5/5): the next session's last close over the open of the bar after the scored bar; threshold
+  = 98th percentile of validation scores at the hourly decisions -> models/day-challenger-swing.json, read by the
+  Swing shadow book (src/books.rs), never by the bot's policy
+All are written in the day-active.json format, atomically. It never touches models/day-active.json: promotion is
 manual and user-confirmed (python/promotion.py).
 
 Memory: numpy only (no pandas / exchange_calendars; sessions come from python/calendar_xnys.json). Bars live in flat
@@ -12,12 +16,18 @@ arrays (highs/lows/volume as float32), features are computed from arrays (bit-id
 the same inputs), training rows are reduced to running moments, and only validation/test sessions are kept. The
 calendar recipe adds a second 14-column moment matrix and one byte per held-out row (its calendar flags); its
 widened features are built per chunk / per session on demand, so the peak is the same as training the base alone.
-Measured on the Mac for 30 symbols x 1 year: peak RSS ~110-116 MB, ~160 s (almost all of it the data download).
+The swing recipe adds one more 10-column moment matrix (its training labels look one session ahead in the bars,
+which are all in memory) and rebuilds its held-out rows from S as index lists, so it stores no feature rows; it runs
+first, before the calendar recipe's peak. The fetched bars are released once built (train(release=True)).
+Measured on the Mac for 30 symbols x 1 year from a cache: max RSS 123-132 MB before the swing recipe and bar release,
+113-130 MB after (phys footprint 91-94 -> 83-89 MB); ~5 s plus the data download (~160 s).
 Output keys match day-active.json plus "role": "challenger", "recipe", "trainer", "champion" (the active version) and
-"threshold_q995" (99.5th percentile of validation scores, the Patient book's entry bar).
+"threshold_q995" (99.5th percentile of validation scores, the Patient book's entry bar). The swing file also has
+"label", "label_definition", "horizon_sessions", "hold_sessions", "threshold_quantile", "decision_minutes_after_open".
 
 Usage: .venv/bin/python python/retrain.py [--days 365] [--out models/day-challenger.json]
-       [--out-cal models/day-challenger-cal.json] [--recipes base,calendar] [--cache file.npz] [--no-fetch]
+       [--out-cal models/day-challenger-cal.json] [--out-swing models/day-challenger-swing.json]
+       [--recipes base,calendar,swing] [--cache file.npz] [--no-fetch]
 Prints one summary line (JSON) per trained model on stdout; progress goes to stderr. Exit 0 on success, 1 on failure.
 """
 import argparse, array, datetime as dt, hashlib, json, os, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
@@ -227,9 +237,11 @@ class CalendarView:
 
 
 def build(bars):
-    """The compact equivalent of intraday.build. Returns (dates, S, moments, X, Y, di, a, b, cal_moments, cal_bits):
-    training sessions (< a) go into running moments (base 10 and base + calendar 14); only validation/test sessions
-    keep per-session arrays (S), float32 base feature rows (X) and their packed calendar flags."""
+    """The compact equivalent of intraday.build. Returns (dates, S, moments, X, Y, di, a, b, cal_moments, cal_bits,
+    swing_moments): training sessions (< a) go into running moments (base 10, base + calendar 14, and base 10 against
+    the swing label, see swing_label); only validation/test sessions keep per-session arrays (S), float32 base feature
+    rows (X) and their packed calendar flags. The swing recipe's held-out rows are rebuilt from S (swing_rows), so it
+    adds no per-row buffers here."""
     t_all = np.concatenate([d["t"] for d in bars.values()])
     first = dt.datetime.fromtimestamp(t_all.min(), dt.timezone.utc).date().isoformat()
     last = dt.datetime.fromtimestamp(t_all.max(), dt.timezone.utc).date().isoformat()
@@ -253,7 +265,7 @@ def build(bars):
     # Held-out rows go into buffers sized by the bar count of the held-out sessions (an upper bound), not a list + concat.
     held = set(dates[a + 1:])
     cap = sum(hi - lo for s in idx for x, (lo, hi) in idx[s].items() if x in held)
-    S, M, MC, k_out = {}, Moments(len(I.FEATURES)), Moments(len(I.FEATURES) + len(I.CALENDAR)), 0
+    S, M, MC, MS, k_out = {}, Moments(len(I.FEATURES)), Moments(len(I.FEATURES) + len(I.CALENDAR)), Moments(len(I.FEATURES)), 0
     X, Y, DI = np.empty((cap, len(I.FEATURES)), np.float32), np.empty(cap), np.empty(cap, np.int32)
     CB = np.empty(cap, np.uint8)
     for di, x in enumerate(dates):
@@ -266,6 +278,7 @@ def build(bars):
         del today, prev
         close_min = I.et_minute(dt.datetime.fromtimestamp(cal[x][1], dt.timezone.utc))
         keep = di > a
+        next_x = dates[di + 1] if di + 1 < n else None
         if keep:
             S[x] = {"close": close_min, "syms": {}}
         for s, (m, F) in feats.items():
@@ -274,6 +287,11 @@ def build(bars):
             at = At(m)
             if keep:
                 S[x]["syms"][s] = {"m": m, "o": d["o"].copy(), "c": d["c"].copy(), "F": F.astype(np.float32), "at": at}
+            if not keep and next_x is not None and next_x in idx[s]:
+                # Swing label on training rows: the next session's last close (bars are all in memory, so no buffering).
+                k_sw, y_sw = swing_label(m, d["o"], at, close_min, float(bars[s]["c"][idx[s][next_x][1] - 1]))
+                if len(k_sw):
+                    MS.add(F[k_sw], y_sw)
             rows, ys = [], []
             for k, mk in enumerate(m):
                 e, ex = at.get(int(mk) + 5), at.get(int(mk) + 5 * (I.HORIZON + 1))
@@ -291,7 +309,7 @@ def build(bars):
                 M.add(F[rows], y)
                 MC.add(np.column_stack([F[rows], C]), y)
         del feats
-    return dates, S, M, X[:k_out], Y[:k_out], DI[:k_out], a, b, MC, CB[:k_out]
+    return dates, S, M, X[:k_out], Y[:k_out], DI[:k_out], a, b, MC, CB[:k_out], MS
 
 
 def score(model, X, chunk=8192, cal_bits=None):
@@ -321,12 +339,161 @@ def rank_ic(scores, y_ranks):
     return float(np.corrcoef(ranks(scores), y_ranks)[0, 1]) if len(scores) > 2 else float("nan")
 
 
-RECIPES = {"base": I.FEATURES, "calendar": I.FEATURES + I.CALENDAR}
+# ---------------------------------------------------------------- swing recipe (python/research_swing.py)
+# Recommended config base/1d/hourly/q98/half/5/5: the base 10 features, label = the next session's last close over the
+# open of the bar after the scored bar (research_swing.labels, horizon "1d"), entry above the 98th percentile of
+# validation scores at the hourly decisions, top 5 long at 10%, a fixed 5-session hold (min = max, so the keep rule
+# never matters), carried overnight. The live Swing book (src/books.rs, src/day.rs swing_step) runs it.
+SWING_DECISIONS = (15, 75, 135, 195, 255, 315)  # minutes after the open: the live hourly slots 09:45 ... 14:45
+# (books::patient_slot). Research also decided at 15:45, but live slots end at 15:30.
+SWING_Q = 0.98
+SWING_HOLD = 5          # sessions held, counted on the trading calendar
 
 
-def train(bars, digest, recipes=("base",)):
-    """Trains each recipe on one shared build, sequentially. Returns {recipe: model}."""
-    dates, S, M, X, Y, di, a, b, MC, CB = build(bars)
+def swing_label(m, o, at, close_min, next_last):
+    """Swing label rows for one symbol-session: (row indices k, labels). Row k (the bar starting m[k] minutes after the
+    open, scored once it has closed) enters at the open of the bar after it (minute m[k] + 5) and is labelled
+    next_last / that open - 1, where next_last is the symbol's last close of the NEXT session. Rows whose entry minute
+    is outside [15, close - 10] (research_swing.labels) or whose next bar is missing get no label."""
+    m = np.asarray(m)
+    if not len(m) or not (np.isfinite(next_last) and next_last > 0):
+        return np.zeros(0, int), np.zeros(0)
+    em = m + 5
+    e = np.minimum(np.searchsorted(m, em), len(m) - 1)
+    k = np.flatnonzero((m[e] == em) & (em >= 15) & (em <= close_min - 10))
+    return k, next_last / np.asarray(o, float)[e[k]] - 1
+
+
+def swing_rows(S, ds, next_of):
+    """Held-out swing rows rebuilt from S for sessions `ds` whose next session is in S: (groups, labels) with groups
+    a list of (that symbol-session's F in S, row indices) in label order. No feature rows are copied."""
+    groups, ys = [], [np.zeros(0)]
+    for x in ds:
+        nx = next_of.get(x)
+        if nx not in S:
+            continue
+        nd = S[nx]["syms"]
+        for sym, v in S[x]["syms"].items():
+            if sym in nd:
+                k, y = swing_label(v["m"], v["o"], v["at"], S[x]["close"], float(nd[sym]["c"][-1]))
+                if len(k):
+                    groups.append((v["F"], k)); ys.append(y)
+    return groups, np.concatenate(ys)
+
+
+def score_groups(model, groups):
+    """Scores of swing_rows groups, concatenated in label order."""
+    return np.concatenate([np.zeros(0)] + [score(model, F[k]) for F, k in groups])
+
+
+def swing_decisions(close_min):
+    """Decision minutes (after the open) on a session closing `close_min` minutes after the open."""
+    return [T for T in SWING_DECISIONS if T <= close_min - 10]
+
+
+def swing_decision_scores(S, ds, model):
+    """Scores at the swing decisions (the bar ending at T, with the next bar's open available): the threshold sample."""
+    out = []
+    for x in ds:
+        day = S[x]
+        for v in day["syms"].values():
+            sc = None
+            for T in swing_decisions(day["close"]):
+                k, e = v["at"].get(T - 5), v["at"].get(T)
+                if k is not None and e is not None:
+                    sc = score(model, v["F"]) if sc is None else sc
+                    out.append(sc[k])
+    return np.array(out)
+
+
+def simulate_swing(ds, S, model, thr, random_seed=None, hold=SWING_HOLD):
+    """research_swing.sim for one book over consecutive sessions `ds` (constant book: net = gross - cost x turnover).
+    At each decision: mark holdings to the price (open of the bar after the scored one), sell those held >= `hold`
+    sessions, then buy the top POSITIONS names (by score) above `thr` not already held at WEIGHT each (a forced exit
+    does not re-enter on the same decision). Mark at each session's last close; liquidate at the end. With random_seed
+    the scores are shuffled across the available names at every decision (the same-policy random book).
+    Returns (daily net returns, per-trade returns)."""
+    rng = np.random.default_rng(random_seed) if random_seed is not None else None
+    held, daily, trades = {}, [], []   # sym -> [shares, entry session index, mark, entry price]
+    for li, x in enumerate(ds):
+        day = S[x]
+        gross = turn = 0.0
+        sc = {sym: score(model, v["F"]) for sym, v in day["syms"].items()}
+        for T in swing_decisions(day["close"]):
+            px, avail = {}, {}
+            for sym, v in day["syms"].items():
+                k, e = v["at"].get(T - 5), v["at"].get(T)
+                if e is not None:
+                    px[sym] = float(v["o"][e])
+                    if k is not None:
+                        avail[sym] = float(sc[sym][k])
+            if rng is not None and avail:
+                names = sorted(avail)
+                avail = dict(zip(names, rng.permutation([avail[n] for n in names]).tolist()))
+            for sym, h in held.items():
+                if sym in px:
+                    gross += h[0] * (px[sym] - h[2]); h[2] = px[sym]
+            ranked = [sym for sym, v in sorted(avail.items(), key=lambda kv: (-kv[1], kv[0]))[:I.POSITIONS] if v > thr]
+            exits = [sym for sym, h in held.items() if sym in avail and li - h[1] >= hold]
+            for sym in exits:
+                h = held.pop(sym)
+                turn += h[0] * px[sym]; trades.append(px[sym] / h[3] - 1)
+            for sym in ranked:
+                if len(held) < I.POSITIONS and sym not in held and sym not in exits:
+                    held[sym] = [I.WEIGHT / px[sym], li, px[sym], px[sym]]
+                    turn += I.WEIGHT
+        for sym, h in held.items():
+            v = day["syms"].get(sym)
+            if v is not None and len(v["c"]):
+                c = float(v["c"][-1]); gross += h[0] * (c - h[2]); h[2] = c
+        if li == len(ds) - 1:
+            for h in held.values():
+                turn += h[0] * h[2]; trades.append(h[2] / h[3] - 1)
+        daily.append(gross - I.COST * turn)
+    return np.array(daily), np.array(trades)
+
+
+def train_swing(dates, S, MS, a, b, lambdas=(1, 10, 100, 1000)):
+    """The swing recipe from its training moments and S: (model, val_ic, threshold, results). Lambda by validation
+    rank IC like the other recipes; threshold = the SWING_Q quantile of validation scores at the swing decisions."""
+    next_of = dict(zip(dates, dates[1:]))
+    val_dates, test_dates = dates[a + 1:b], dates[b + 1:]
+    gv, yv = swing_rows(S, val_dates, next_of)
+    if MS.n < 100 or len(yv) < 3:
+        raise RuntimeError(f"swing: too few rows ({MS.n} training, {len(yv)} validation)")
+    rv = ranks(yv)
+    best = None
+    for lam in lambdas:
+        m = fit(MS, lam)
+        ic = rank_ic(score_groups(m, gv), rv)
+        if best is None or ic > best[1]:
+            best = (lam, ic, m)
+    lam, val_ic, model = best
+    del gv, yv, rv
+    log(f"swing: fit ridge={lam}, peak rss {peak_rss_mb()} MB")
+    thr = float(np.quantile(swing_decision_scores(S, val_dates, model), SWING_Q))
+    results = {}
+    for name, ds in [("validation", val_dates), ("test", test_dates)]:
+        g, y = swing_rows(S, ds, next_of)
+        daily, trades = simulate_swing(ds, S, model, thr)
+        rd, rt = simulate_swing(ds, S, model, thr, random_seed=7)
+        results[name] = {"model": I.summarize(daily, trades), "random": I.summarize(rd, rt),
+                         "ic": rank_ic(score_groups(model, g), ranks(y)), "samples": int(len(y))}
+        del g, y
+    return model, val_ic, thr, results
+
+
+RECIPES = {"base": I.FEATURES, "calendar": I.FEATURES + I.CALENDAR, "swing": I.FEATURES}
+
+
+def train(bars, digest, recipes=("base",), release=False):
+    """Trains each recipe on one shared build, sequentially. Returns {recipe: model}. With release=True the caller's
+    `bars` dict is emptied once built (nothing after the build reads raw bars; S keeps the held-out sessions), which
+    frees the fetched arrays before the recipes' peaks."""
+    dates, S, M, X, Y, di, a, b, MC, CB, MS = build(bars)
+    universe = sorted(bars)
+    if release:
+        bars.clear()
     n = len(dates)
     log(f"built {n} sessions, {M.n} training + {len(Y)} held-out samples, peak rss {peak_rss_mb()} MB")
     if n < 60:
@@ -338,8 +505,23 @@ def train(bars, digest, recipes=("base",)):
     rva = ranks(Yva)
     val_dates, test_dates = dates[a + 1:b], dates[b + 1:]
     now = dt.datetime.now(dt.timezone.utc)
+    swing = None
+    if "swing" in recipes:
+        # Trained first, while memory is lowest (its small allocations then sit under the calendar recipe's peak);
+        # it needs no per-row buffers, only its training moments and S. Still reported last.
+        model, val_ic, thr, results = train_swing(dates, S, MS, a, b)
+        version = "day-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + digest[:8] + "-swing"
+        model.update(protocol=1, version=version, trained_at=now.isoformat(), features=RECIPES["swing"], threshold=thr,
+                     threshold_quantile=SWING_Q, label="next_close",
+                     label_definition="next session's last close / open of the bar after the scored bar - 1",
+                     horizon_sessions=1, hold_sessions=SWING_HOLD, decision_minutes_after_open=list(SWING_DECISIONS),
+                     positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=universe,
+                     dataset_sha256=digest, dataset_range=[dates[0], dates[-1]], train_range=[dates[0], dates[a - 1]],
+                     validation_range=[val_dates[0], val_dates[-1]], test_range=[test_dates[0], test_dates[-1]], validation_ic_for_lambda=val_ic,
+                     role="challenger", recipe="swing", trainer="python/retrain.py", **results)
+        swing = model
     models = {}
-    for recipe in recipes:
+    for recipe in [r for r in recipes if r != "swing"]:
         features = RECIPES[recipe]
         moments, view = (M, S) if recipe == "base" else (MC, CalendarView(S))
         best = None
@@ -363,11 +545,13 @@ def train(bars, digest, recipes=("base",)):
                              "ic": rank_ic(score(model, X[mask], cal_bits=CB[mask]), ranks(Y[mask])), "samples": int(len(Y[mask]))}
         version = "day-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + digest[:8] + ("" if recipe == "base" else "-cal")
         model.update(protocol=1, version=version, trained_at=now.isoformat(), features=features, threshold=thr, threshold_q995=thr_q995, horizon_bars=I.HORIZON,
-                     slot_minutes=I.SLOT, positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=sorted(bars),
+                     slot_minutes=I.SLOT, positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=universe,
                      dataset_sha256=digest, dataset_range=[dates[0], dates[-1]], train_range=[dates[0], dates[a - 1]],
                      validation_range=[val_dates[0], val_dates[-1]], test_range=[test_dates[0], test_dates[-1]], validation_ic_for_lambda=val_ic,
                      role="challenger", recipe=recipe, trainer="python/retrain.py", **results)
         models[recipe] = model
+    if swing is not None:
+        models["swing"] = swing
     return models
 
 
@@ -385,16 +569,17 @@ def main():
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--out", default=str(ROOT / "models/day-challenger.json"))
     p.add_argument("--out-cal", default=str(ROOT / "models/day-challenger-cal.json"))
-    p.add_argument("--recipes", default="base,calendar", help="comma-separated: base, calendar")
+    p.add_argument("--out-swing", default=str(ROOT / "models/day-challenger-swing.json"))
+    p.add_argument("--recipes", default="base,calendar,swing", help="comma-separated: base, calendar, swing")
     p.add_argument("--cache", help="save fetched bars here (npz), or read them with --no-fetch")
     p.add_argument("--no-fetch", action="store_true")
     a = p.parse_args()
     recipes = [r.strip() for r in a.recipes.split(",") if r.strip()]
     if not recipes or any(r not in RECIPES for r in recipes):
         raise SystemExit(f"--recipes must be a subset of {','.join(RECIPES)}")
-    outs = {"base": pathlib.Path(a.out), "calendar": pathlib.Path(a.out_cal)}
-    if any(outs[r].resolve().name == "day-active.json" for r in recipes) or outs["base"].resolve() == outs["calendar"].resolve():
-        raise SystemExit("refusing to write day-active.json (promotion is manual) or both recipes to one file")
+    outs = {"base": pathlib.Path(a.out), "calendar": pathlib.Path(a.out_cal), "swing": pathlib.Path(a.out_swing)}
+    if any(outs[r].resolve().name == "day-active.json" for r in recipes) or len({o.resolve() for o in outs.values()}) < len(outs):
+        raise SystemExit("refusing to write day-active.json (promotion is manual) or two recipes to one file")
     t0 = time.time()
     active_path = ROOT / "models/day-active.json"
     active = json.loads(active_path.read_text()) if active_path.exists() else {}
@@ -407,7 +592,8 @@ def main():
             save_cache(a.cache, bars)
     t_fetch = time.time() - t0
     log(f"bars ready: {len(bars)} symbols, peak rss {peak_rss_mb()} MB")
-    models = train(bars, digest_of(bars), recipes)
+    n_symbols = len(bars)
+    models = train(bars, digest_of(bars), recipes, release=True)  # empties `bars` once built
     for recipe, model in models.items():
         out = outs[recipe]
         model["champion"] = active.get("version")
@@ -416,7 +602,7 @@ def main():
         tmp.replace(out)
         v, te = model["validation"], model["test"]
         print(json.dumps({"ok": True, "recipe": recipe, "challenger": model["version"], "champion": model["champion"], "out": str(out),
-                          "dataset_range": model["dataset_range"], "symbols": len(bars), "requests": requests,
+                          "dataset_range": model["dataset_range"], "symbols": n_symbols, "requests": requests,
                           "ridge": model["ridge"], "threshold": model["threshold"],
                           "test_bp_day": round(te["model"]["daily_mean_bp"], 2), "test_random_bp_day": round(te["random"]["daily_mean_bp"], 2),
                           "val_bp_day": round(v["model"]["daily_mean_bp"], 2), "val_random_bp_day": round(v["random"]["daily_mean_bp"], 2),

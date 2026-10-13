@@ -15,7 +15,12 @@ export const etSession = (t: Date) => etDay.format(t);
 /** Day key for a crypto point: its UTC calendar date (crypto trades 24/7, so there is no session close). */
 export const utcDay = (t: Date) => t.toISOString().slice(0, 10);
 
-/** Per book, per day: last/first − 1 of that day's equity points. Days with fewer than two points are skipped. */
+/**
+ * Per book, per day: the day's last equity over the previous day's last − 1 (close to close, as python/checkup.py
+ * session_returns and promotion.py), so a book that carries positions overnight (Swing) has the gap in that day's
+ * return; a book's first day is measured from its own first point. For books that are flat overnight this equals
+ * last/first. Days with fewer than two points are skipped (their last point still anchors the next day).
+ */
 export function dayReturns(points: Point[], dayOf: (t: Date) => string): Record<string, Record<string, number>> {
   const span: Record<string, Record<string, { t0: number; e0: number; t1: number; e1: number }>> = {};
   for (const p of points || []) {
@@ -31,7 +36,12 @@ export function dayReturns(points: Point[], dayOf: (t: Date) => string): Record<
   const out: Record<string, Record<string, number>> = {};
   for (const [k, days] of Object.entries(span)) {
     out[k] = {};
-    for (const [d, x] of Object.entries(days)) if (x.t1 > x.t0) out[k][d] = x.e1 / x.e0 - 1;
+    let prev: number | null = null;
+    for (const d of Object.keys(days).sort()) {
+      const x = days[d];
+      if (x.t1 > x.t0) out[k][d] = x.e1 / (prev ?? x.e0) - 1;
+      prev = x.e1;
+    }
   }
   return out;
 }

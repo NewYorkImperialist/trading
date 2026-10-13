@@ -29,6 +29,13 @@ impl Calendar {
         self.sessions.get(i).filter(|s| s.0 == date).map(|s| s.2)
     }
 
+    /// Trading sessions from session `from` to session `to` (both YYYY-MM-DD session dates): 0 on the same session,
+    /// 1 on the next one, skipping weekends and holidays. None if either date is not a session in the table.
+    pub fn sessions_between(&self, from: &str, to: &str) -> Option<i64> {
+        let ix = |d: &str| self.sessions.binary_search_by(|s| s.0.as_str().cmp(d)).ok();
+        Some(ix(to)? as i64 - ix(from)? as i64)
+    }
+
     /// Same JSON as lab.py: open, session, open_at, close_at, slot (30-minute index or −1), next, previous_session.
     pub fn at(&self, now: DateTime<Utc>) -> Option<Value> {
         let day = now.with_timezone(&New_York).date_naive().to_string();
@@ -104,5 +111,18 @@ mod tests {
         assert_eq!(v["open"], false);
         assert_eq!(v["session"], "2026-10-19");
         assert_eq!(v["next"], "2026-10-19T13:30:00+00:00");
+    }
+
+    #[test]
+    fn sessions_between_skips_weekends_and_holidays() {
+        let cal = Calendar::from_json(&std::fs::read_to_string(TABLE).unwrap()).unwrap();
+        assert_eq!(cal.sessions_between("2026-10-13", "2026-10-13"), Some(0));
+        // Friday -> Monday is one session.
+        assert_eq!(cal.sessions_between("2026-10-16", "2026-10-19"), Some(1));
+        // Thanksgiving week: Mon 23, Tue 24, Wed 25, (Thu 26 closed), Fri 27 (early close), Mon 30, Tue Dec 1.
+        assert_eq!(cal.sessions_between("2026-11-23", "2026-11-30"), Some(4));
+        assert_eq!(cal.sessions_between("2026-11-23", "2026-12-01"), Some(5));
+        assert_eq!(cal.sessions_between("2026-11-23", "2026-11-26"), None); // a holiday is not a session
+        assert_eq!(cal.sessions_between("2026-10-19", "2026-10-16"), Some(-1));
     }
 }

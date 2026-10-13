@@ -26,11 +26,11 @@ import numpy as np
 
 # ---------------------------------------------------------------- rule (versioned) ----
 RULES = {
-    "version": "2026-10-13.1",
+    "version": "2026-10-13.2",
     "stocks": {
         "live": "ml",                      # the book trading the Alpaca paper account
         "random": "random",                # same-policy random baseline (shuffled scores)
-        "baselines": ["random", "benchmark", "rule", "patient_random"],   # never challengers
+        "baselines": ["random", "benchmark", "rule", "patient_random", "swing_random"],   # never challengers
         "min_sessions": 20,                # complete trading days (09:30 → 15:50 ET)
         "complete_after": (15, 45),        # a session counts once it has a point at/after 15:45 ET
         # Model challengers (nightly retrain, src/books.rs CHALLENGERS): the file a user-confirmed promotion would
@@ -322,7 +322,7 @@ def synthetic(n_days, books, seed=1):
 def selftest():
     books = {"ml": (0.0, 0.004), "random": (-0.0002, 0.004), "benchmark": (0.0002, 0.006),
              "better": (0.0040, 0.003), "equal": (0.0, 0.004), "worse": (-0.0030, 0.004),
-             "challenger": (0.0, 0.004), "challenger_cal": (0.0040, 0.003)}
+             "challenger": (0.0, 0.004), "challenger_cal": (0.0040, 0.003), "swing_random": (0.0040, 0.003)}
     res = evaluate("stocks", synthetic(40, books), {})
     v = {x["book"]: x for x in res["verdicts"] if x["role"] == "challenger"}
     checks = {
@@ -334,7 +334,7 @@ def selftest():
         "equal → KEEP": v["equal"]["verdict"] == "KEEP",
         "worse → KEEP, more data won't help": v["worse"]["verdict"] == "KEEP"
             and any("won't help" in r for r in v["worse"]["reasons"]),
-        "baselines are never challengers": not ({"random", "benchmark"} & set(v)),
+        "baselines are never challengers": not ({"random", "benchmark", "swing_random"} & set(v)),
     }
     short = evaluate("stocks", synthetic(10, books), {})
     vb = next(x for x in short["verdicts"] if x["book"] == "better")

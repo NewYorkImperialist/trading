@@ -1,7 +1,8 @@
 // Intraday mode: 15-minute decision slots, long (and optionally short), flat by 15:50 ET.
 // Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
 // Shadow books (random, challengers, Patient and the extra strategy books in books.rs) are simulated next to the real
-// book with the same slots, prices, costs and 15:50 flatten. They never place orders.
+// book with the same slots, prices, costs and 15:50 flatten. They never place orders. The exception to the flatten is
+// books::CARRY (Swing and its random twin): they hold for days, so they are marked to market instead.
 use super::books::{self, BORROW_PER_SLOT};
 use super::{event, num, put, py_script, reconcile, safe_qty, submit_limit, terminal, val, App, Result, DATA};
 use chrono::{Timelike, Utc};
@@ -379,16 +380,25 @@ fn book_trade(a: &App, book: &mut Value, sym: &str, qty: f64, px: f64, slot: u32
     } else {
         let p = &book["positions"][sym];
         let (entered, entry) = (p["entered"].as_u64().unwrap_or(slot as u64), p["entry"].as_f64().unwrap_or(px));
+        // Entry session (the book's current session when first bought): multi-day books count their hold from it.
+        let since = p["since"].as_str().or(book["session"].as_str()).map(String::from);
         book["positions"][sym] = json!({"qty":next,"px":px,"entered":entered,"entry":entry});
+        if let Some(s) = since {
+            book["positions"][sym]["since"] = json!(s);
+        }
     }
 }
 
-/// A new session starts flat (books are closed at 15:50; close any leftovers at the current mark).
+/// A new session starts flat (books are closed at 15:50; close any leftovers at the current mark). Books that carry
+/// overnight (books::CARRY) keep their positions: only the session changes.
 fn begin(a: &App, book: &mut Value, session: &str, prices: &Value, slot: u32) {
     if book["session"] == json!(session) {
         return;
     }
-    let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+    let carry = book["name"].as_str().is_some_and(books::carries);
+    let left: Vec<(String, f64)> = if carry { vec![] } else {
+        book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default()
+    };
     for (s, q) in left {
         let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
         book_trade(a, book, &s, -q, px, slot);
@@ -696,6 +706,138 @@ pub fn patient_step(a: &App, cal: &std::result::Result<(Value, f64), String>, pr
     Ok(())
 }
 
+/// Swing's slot plan (books::SWING_*): held is (symbol, trading sessions held). A holding is sold once it has been
+/// held `hold` sessions (min hold = max hold, so there is no score-based exit); entries are this slot's top `max` long
+/// picks above `threshold` that are not held and were not just sold (a forced exit does not re-enter on the same
+/// decision), up to the room left. Returns (keep, enter, exit).
+pub fn swing_plan(signals: &Value, threshold: f64, max: usize, hold: i64, held: &[(String, i64)]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (exit, keep): (Vec<&(String, i64)>, Vec<&(String, i64)>) = held.iter().partition(|(_, age)| *age >= hold);
+    let (exit, keep): (Vec<String>, Vec<String>) = (exit.into_iter().map(|(s, _)| s.clone()).collect(), keep.into_iter().map(|(s, _)| s.clone()).collect());
+    let room = max.saturating_sub(keep.len());
+    let enter = targets(signals, threshold, max, false).into_iter().map(|(s, _)| s)
+        .filter(|s| !held.iter().any(|(h, _)| h == s)).take(room).collect();
+    (keep, enter, exit)
+}
+
+/// One Swing decision on a loaded book: time-based exits first, then entries at SWING_WEIGHT of the equity after them.
+/// A holding without a price this slot is kept (and still counts against the room) until it can be sold.
+fn swing_apply(a: &App, book: &mut Value, signals: &Value, threshold: f64, prices: &Value, session: &str, slot: u32) {
+    let held: Vec<(String, i64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| {
+        (s.clone(), p["since"].as_str().map(|d| books::sessions_held(d, session)).unwrap_or(0))
+    }).collect()).unwrap_or_default();
+    let (_, enter, exit) = swing_plan(signals, threshold, books::SWING_POSITIONS, books::SWING_HOLD_SESSIONS, &held);
+    for sym in &exit {
+        let px = num(&prices[sym]["p"]);
+        if px > 0. {
+            let q = num(&book["positions"][sym]["qty"]);
+            book_trade(a, book, sym, -q, px, slot);
+        }
+    }
+    let room = books::SWING_POSITIONS.saturating_sub(book["positions"].as_object().map_or(0, |m| m.len()));
+    let equity = book_equity(book, prices);
+    for sym in enter.into_iter().take(room) {
+        let px = num(&prices[&sym]["p"]);
+        if px <= 0. {
+            continue;
+        }
+        let n = (equity * books::SWING_WEIGHT / (px * (1. + SHADOW_COST))).floor();
+        if n >= 1. {
+            book_trade(a, book, &sym, n, px, slot);
+        }
+    }
+}
+
+/// Swing and its same-policy random twin on the swing model's scores for this slot (`sw` = those signals and the
+/// model's threshold, or why they are unavailable). They decide only on Patient's hourly slots and are marked to market
+/// on the others. They carry overnight: begin() keeps their positions and the 15:50 shadow flatten skips them
+/// (shadow_close_of_day). Without a usable swing model both close anything held and sit flat, with the reason in `note`.
+pub fn swing_step(a: &App, sw: &std::result::Result<(Value, f64), String>, prices: &Value, session: &str, slot: u32, seed: &str) -> Result<()> {
+    for (name, label, shuffle) in [("swing", "Swing", false), ("swing_random", "Swing random", true)] {
+        let mut book = load_book(a, name);
+        begin(a, &mut book, session, prices, slot);
+        if books::patient_slot(slot) {
+            match sw {
+                Ok((signals, thr)) => {
+                    book.as_object_mut().unwrap().remove("note");
+                    let s = if shuffle { shuffled(signals, seed) } else { signals.clone() };
+                    swing_apply(a, &mut book, &s, *thr, prices, session, slot);
+                }
+                Err(reason) => {
+                    close_all(a, &mut book, prices, slot);
+                    if book["note"].as_str() != Some(reason.as_str()) {
+                        event(a, &format!("{label} book flat: {reason}"));
+                    }
+                    book["note"] = json!(reason);
+                }
+            }
+        }
+        mark(&mut book, prices);
+        save_book(a, name, &mut book, prices)?;
+        point(a, name, &book)?;
+    }
+    Ok(())
+}
+
+/// Close every position of a shadow book at the latest price (or its last known one).
+fn close_all(a: &App, book: &mut Value, prices: &Value, slot: u32) {
+    let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+    for (s, q) in left {
+        let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
+        book_trade(a, book, &s, -q, px, slot);
+    }
+}
+
+/// Record the latest price as each position's last known price (`px`), so a book carried overnight is valued at its
+/// newest mark (not its entry) whenever a symbol has no price.
+fn mark(book: &mut Value, prices: &Value) {
+    if let Some(m) = book["positions"].as_object_mut() {
+        for (s, p) in m.iter_mut() {
+            let px = num(&prices[s]["p"]);
+            if px > 0. {
+                p["px"] = json!(px);
+            }
+        }
+    }
+}
+
+/// The 15:50 shadow close: every shadow book is flattened except books::CARRY, which are marked to market and kept.
+pub fn shadow_close_of_day(a: &App, prices: &Value) -> Result<()> {
+    for name in shadow_names(a) {
+        if books::carries(&name) {
+            let mut book = load_book(a, &name);
+            mark(&mut book, prices);
+            save_book(a, &name, &mut book, prices)?;
+            point(a, &name, &book)?;
+        } else {
+            shadow_flatten(a, &name, prices)?;
+        }
+    }
+    Ok(())
+}
+
+/// Carried books after the shadow close (15:50 until the bell): one mark per minute, so the session's last point is
+/// at the close and the next session's return starts from it.
+async fn carry_mark(a: &App, session: &str, minute: u32) -> Result<()> {
+    let key = json!(format!("{session}-{minute}"));
+    if val(a, "carry_minute") == key {
+        return Ok(());
+    }
+    let mut syms: Vec<String> = vec![];
+    for name in books::CARRY {
+        if let Some(m) = load_book(a, name)["positions"].as_object() {
+            syms.extend(m.keys().filter(|k| !syms.contains(k)).cloned().collect::<Vec<_>>());
+        }
+    }
+    let prices = if syms.is_empty() { json!({}) } else { latest_prices(a, &syms).await? };
+    for name in books::CARRY {
+        let mut book = load_book(a, name);
+        mark(&mut book, &prices);
+        save_book(a, name, &mut book, &prices)?;
+        point(a, name, &book)?;
+    }
+    put(a, "carry_minute", &key)
+}
+
 fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
     let mut book = load_book(a, name);
     let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
@@ -708,7 +850,8 @@ fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
 }
 
 /// Book names: "random" first, then one per challenger script (file stem), then the strategy books; each
-/// challenger-model book (books::CHALLENGERS) only while its model file exists; then Patient and its random twin.
+/// challenger-model book (books::CHALLENGERS) only while its model file exists; then Patient, Swing and their random
+/// twins.
 pub fn shadow_names(a: &App) -> Vec<String> {
     let mut names = vec!["random".to_string()];
     for c in &a.cfg.challengers {
@@ -720,8 +863,9 @@ pub fn shadow_names(a: &App) -> Vec<String> {
             names.push(key.into());
         }
     }
-    // Always listed: without the calendar model (or its q995 threshold) they sit flat and say why.
-    names.extend(["patient", "patient_random"].map(String::from));
+    // Always listed: without the calendar model (or its q995 threshold) they sit flat and say why. Same for Swing
+    // without models/day-challenger-swing.json.
+    names.extend(["patient", "patient_random", "swing", "swing_random"].map(String::from));
     names.push("scan".into());
     names
 }
@@ -879,13 +1023,15 @@ pub async fn tick(a: &App) -> Result<()> {
                 }
             }
             let prices = if syms.is_empty() { json!({}) } else { latest_prices(a, &syms).await? };
-            for name in shadow_names(a) {
-                shadow_flatten(a, &name, &prices)?;
-            }
+            // Everything flat except the books that carry overnight (Swing and its twin), which are marked instead.
+            shadow_close_of_day(a, &prices)?;
             put(a, "shadow_flattened", &json!(session))?;
         }
         if val(a, "flattened") != json!(session) && !outstanding(a)? {
             flatten(a, &session, minute, close_minute, held(a)).await?;
+        }
+        if let Err(e) = carry_mark(a, &session, minute).await {
+            event(a, &format!("Swing close mark failed: {e}"));
         }
         return done(a);
     }
@@ -1060,6 +1206,16 @@ pub async fn tick(a: &App) -> Result<()> {
     }
     if let Err(e) = patient_step(a, &cal, &prices, &session, slot, &format!("{key}-patient")) {
         event(a, &format!("Patient book failed: {e}"));
+    }
+    // Swing: its own model file (cached per path, re-read when the nightly retrain replaces it), base 10 features.
+    let swing_model = books::challenger_model(books::SWING_MODEL);
+    let sw = books::swing_threshold(swing_model.as_ref()).and_then(|thr| {
+        let out = super::intraday::infer(swing_model.as_ref().unwrap(), now, &bars).map_err(|e| format!("Swing model failed: {e}"))?;
+        let _ = put(a, "signals:swing", &out);
+        Ok((out["signals"].clone(), thr))
+    });
+    if let Err(e) = swing_step(a, &sw, &prices, &session, slot, &format!("{key}-swing")) {
+        event(a, &format!("Swing book failed: {e}"));
     }
     if let Err(e) = scan_step(a, &session, prev, slot, minute).await {
         event(a, &format!("Scan book failed: {e}"));
@@ -1252,6 +1408,100 @@ mod tests {
         let meta = books_meta(&a);
         let p = meta.as_array().unwrap().iter().find(|m| m["key"] == "patient").unwrap();
         assert_eq!(p["baseline"], "patient_random");
+    }
+    #[test]
+    fn swing_plan_exits_on_time_only_and_enters_above_q98() {
+        let s = json!({"A":{"score":0.009},"B":{"score":0.008},"C":{"score":0.007},"D":{"score":0.006},"E":{"score":0.005},
+            "F":{"score":0.004},"G":{"score":0.001},"H":{"score":-0.02}});
+        let thr = 0.0045; // the model's q98: F (0.004) and G are below it
+        // Empty book: the 5 strongest above the bar, long only (no short of H).
+        let (_, enter, _) = swing_plan(&s, thr, 5, 5, &[]);
+        assert_eq!(enter, vec!["A", "B", "C", "D", "E"]);
+        let (_, enter, _) = swing_plan(&s, 0.0075, 5, 5, &[]);
+        assert_eq!(enter, vec!["A", "B"]);
+        // G has a weak score and H a terrible one, but neither has been held 5 sessions: both kept (no score exit).
+        let held = vec![("G".to_string(), 4), ("H".to_string(), 0), ("A".to_string(), 5)];
+        let (keep, enter, exit) = swing_plan(&s, thr, 5, 5, &held);
+        assert_eq!(keep, vec!["G", "H"]);
+        // A is sold after 5 sessions even though it is the top pick, and is not bought back on the same decision.
+        assert_eq!(exit, vec!["A"]);
+        assert_eq!(enter, vec!["B", "C", "D"]);
+        // Only this slot's top 5 are candidates: with A..D held, E is the one free name (F is below the bar anyway).
+        let held: Vec<(String, i64)> = ["A", "B", "C", "D"].iter().map(|x| (x.to_string(), 1)).collect();
+        assert_eq!(swing_plan(&s, thr, 5, 5, &held).1, vec!["E"]);
+    }
+    #[test]
+    fn swing_carries_overnight_holds_five_sessions_and_sits_flat_without_a_model() {
+        let a = crate::tests::app_for(rusqlite::Connection::open_in_memory().unwrap());
+        let syms = ["A", "B", "C", "D", "E", "F", "G"];
+        let px = |p: f64| json!(syms.iter().map(|s| (s.to_string(), json!({"p":p}))).collect::<serde_json::Map<_, _>>());
+        let sig = |xs: [f64; 7]| json!(syms.iter().zip(xs).map(|(s, x)| (s.to_string(), json!({"score":x}))).collect::<serde_json::Map<_, _>>());
+        let pos = |name: &str| load_book(&a, name)["positions"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let thr = 0.003;
+        let s0 = sig([0.009, 0.004, 0.002, 0.001, 0., -0.001, -0.002]);
+        // Mon 2026-11-23 09:45 (slot 0): A and B clear the q98 bar, ~10% each.
+        swing_step(&a, &Ok((s0.clone(), thr)), &px(100.), "2026-11-23", 0, "k0-swing").unwrap();
+        assert_eq!(pos("swing"), vec!["A", "B"]);
+        assert_eq!(num(&load_book(&a, "swing")["positions"]["A"]["qty"]), 9.); // floor(10000 × 10% / (100 × 1.0005))
+        assert_eq!(load_book(&a, "swing")["positions"]["A"]["since"], "2026-11-23");
+        // Random twin: same policy on the shuffled scores, seeded.
+        let mut want: Vec<String> = targets(&shuffled(&s0, "k0-swing"), thr, 5, false).into_iter().map(|(s, _)| s).collect();
+        want.sort();
+        let mut rnd = pos("swing_random");
+        rnd.sort();
+        assert_eq!(rnd, want);
+        assert_eq!(rnd.len(), 2);
+        // Hourly gating: 10:00 (slot 1) is not a decision slot, so a new top score changes nothing.
+        let s1 = sig([-0.01, 0.004, 0.02, 0., 0., 0., 0.]);
+        swing_step(&a, &Ok((s1.clone(), thr)), &px(100.), "2026-11-23", 1, "k1-swing").unwrap();
+        assert_eq!(pos("swing"), vec!["A", "B"]);
+        // 15:50: every other shadow book is flattened; Swing and its twin are exempt and marked to market.
+        patient_step(&a, &Ok((s0.clone(), thr)), &px(100.), "2026-11-23", 0, "k0-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["A", "B"]);
+        let cash = num(&load_book(&a, "swing")["cash"]);
+        shadow_close_of_day(&a, &px(110.)).unwrap();
+        assert!(pos("patient").is_empty());
+        assert_eq!(pos("swing"), vec!["A", "B"]);
+        assert_eq!(rnd.len(), pos("swing_random").len());
+        let sw = load_book(&a, "swing");
+        assert_eq!(num(&sw["cash"]), cash, "no trade at the shadow close");
+        assert!((num(&sw["equity"]) - (cash + 9. * 110. * 2.)).abs() < 1e-6, "marked at the close: {}", sw["equity"]);
+        assert_eq!(num(&sw["positions"]["A"]["px"]), 110.);
+        // Next sessions: the new-session begin keeps the positions (Thanksgiving, Thu 26, is not a session).
+        for (day, n) in [("2026-11-24", 1), ("2026-11-25", 2), ("2026-11-27", 3), ("2026-11-30", 4)] {
+            swing_step(&a, &Ok((s1.clone(), thr)), &px(110.), day, 0, &format!("{day}-swing")).unwrap();
+            let p = pos("swing");
+            assert!(p.contains(&"A".to_string()) && p.contains(&"B".to_string()), "{day}: still held after {n} sessions");
+            assert_eq!(books::sessions_held("2026-11-23", day), n);
+        }
+        // C (score 0.02) entered on 11-24; A and B stay through 11-30 (4 sessions) despite A's negative score.
+        assert_eq!(pos("swing"), vec!["A", "B", "C"]);
+        // Tue 12-01 09:45: 5 trading sessions after entry, A and B are sold; A (top score again) is not re-bought on
+        // the same decision; C (entered 11-24) stays. At 10:45 (slot 4) A can come back.
+        let s5 = sig([0.009, 0.0001, 0.02, 0., 0., 0., 0.]);
+        swing_step(&a, &Ok((s5.clone(), thr)), &px(120.), "2026-12-01", 0, "d0-swing").unwrap();
+        assert_eq!(pos("swing"), vec!["C"]);
+        swing_step(&a, &Ok((s5.clone(), thr)), &px(120.), "2026-12-01", 4, "d4-swing").unwrap();
+        assert_eq!(pos("swing"), vec!["A", "C"]);
+        assert!(load_book(&a, "swing")["note"].is_null());
+        // No swing model: both books close out and say why (logged once), then resume when the file is back.
+        let why: std::result::Result<(Value, f64), String> = books::swing_threshold(None).map(|t| (json!({}), t));
+        swing_step(&a, &why, &px(120.), "2026-12-01", 8, "d8-swing").unwrap();
+        swing_step(&a, &why, &px(120.), "2026-12-01", 12, "d12-swing").unwrap();
+        for name in ["swing", "swing_random"] {
+            assert!(pos(name).is_empty());
+            assert!(load_book(&a, name)["note"].as_str().unwrap().contains("missing"));
+        }
+        let logged: i64 = a.db.lock().unwrap().query_row("SELECT count(*) FROM events WHERE body LIKE '%Swing%book flat%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(logged, 2);
+        swing_step(&a, &Ok((s5, thr)), &px(120.), "2026-12-01", 16, "d16-swing").unwrap();
+        assert_eq!(pos("swing"), vec!["A", "C"]);
+        assert!(load_book(&a, "swing")["note"].is_null());
+        // Always listed, judged against its own random book.
+        let names = shadow_names(&a);
+        assert!(names.contains(&"swing".to_string()) && names.contains(&"swing_random".to_string()));
+        let meta = books_meta(&a);
+        assert_eq!(meta.as_array().unwrap().iter().find(|m| m["key"] == "swing").unwrap()["baseline"], "swing_random");
     }
     #[test]
     fn shadow_trade_accounting_long_and_short() {

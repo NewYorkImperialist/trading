@@ -1,5 +1,6 @@
 // Extra simulated stock books (no orders ever): buy-the-dip, top-2 momentum, YOLO, shorts only, pairs,
-// challenger model, Patient (hourly, high bar) and most-active scan. Pure selection logic lives here; day.rs runs the books.
+// challenger model, Patient (hourly, high bar), Swing (multi-day holds, carried overnight) and most-active scan. Pure
+// selection logic lives here; day.rs runs the books.
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use chrono_tz::{America::New_York, Tz};
 use serde_json::{json, Value};
@@ -8,7 +9,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// Keys, plain names and descriptions of every simulated book, for the dashboard (`books_meta`).
-pub const META: [(&str, &str, &str); 12] = [
+pub const META: [(&str, &str, &str); 14] = [
     ("random", "Random picks", "The bot's own scores shuffled across symbols: same timing, same policy, no skill"),
     ("dip", "Buy the dip", "Holds the 5 worst trailing 60-minute performers, 10% each, re-picked every 15 minutes"),
     ("top2", "Top-2 momentum", "Holds the 2 best trailing 60-minute performers, 25% each, re-picked every 15 minutes"),
@@ -19,6 +20,8 @@ pub const META: [(&str, &str, &str); 12] = [
     ("challenger_cal", "Challenger + calendar", "models/day-challenger-cal.json: the nightly retrain plus Monday/Friday and first/last-hour features, same policy"),
     ("patient", "Patient", "Challenger + calendar model, trading less: decides hourly, enters above its 99.5th-pct validation score, top 5 long at 10% each, holds while the score is positive for at least 90 minutes"),
     ("patient_random", "Patient random", "Patient's exact policy and timing with the calendar model's scores shuffled across symbols: Patient's own random baseline"),
+    ("swing", "Swing", "Holds for days: models/day-challenger-swing.json (trained on the next session's close), decides hourly, enters above its 98th-pct validation score, top 5 long at 10% each, sells 5 trading sessions after entry, carries overnight (no 15:50 flatten)"),
+    ("swing_random", "Swing random", "Swing's exact policy, timing and overnight holds with the swing model's scores shuffled across symbols: Swing's own random baseline"),
     ("scan", "Most-active scan", "The bot's model and policy on today's 40 most-active US stocks over $5"),
     ("benchmark", "SPY hold", "Starting capital held in SPY"),
 ];
@@ -45,7 +48,7 @@ pub const RETRAIN_TIMEOUT_SECS: u64 = 20 * 60;
 pub const CHALLENGERS: [(&str, &str); 2] = [("challenger", "models/day-challenger.json"), ("challenger_cal", CAL_MODEL)];
 pub const CAL_MODEL: &str = "models/day-challenger-cal.json";
 /// Books judged against their own same-policy random book instead of "random" (`baseline` in books_meta).
-pub const BASELINES: [(&str, &str); 1] = [("patient", "patient_random")];
+pub const BASELINES: [(&str, &str); 2] = [("patient", "patient_random"), ("swing", "swing_random")];
 
 /// The Patient book (python/research_costs.py `sim`, best cost-aware config): the challenger_cal model's scores,
 /// a decision only every PATIENT_EVERY live slots (09:45, 10:45 … 14:45), entry above the model's 99.5th-pct
@@ -67,6 +70,42 @@ pub fn patient_threshold(model: Option<&Value>) -> Result<f64, String> {
     let m = model.ok_or_else(|| format!("{CAL_MODEL} missing or unreadable"))?;
     m["threshold_q995"].as_f64().filter(|x| x.is_finite())
         .ok_or_else(|| "Calendar model has no threshold_q995 yet (written by the next nightly retrain)".to_string())
+}
+
+/// The Swing book (python/research_swing.py, recommended config base/1d/hourly/q98/half/5/5): the swing model's
+/// scores (base 10 features, label = next session's close), decided on Patient's hourly slots (patient_slot: 09:45 …
+/// 14:45; research also decided at 15:45, but live slots end at 15:30), entry above `threshold` (the model's 98th-pct
+/// validation score), top 5 long at 10% each, sold at the first decision slot at least SWING_HOLD_SESSIONS trading
+/// sessions after entry (min hold = max hold, so exits are time-based only). Written by the nightly retrain.
+pub const SWING_MODEL: &str = "models/day-challenger-swing.json";
+pub const SWING_HOLD_SESSIONS: i64 = 5;
+pub const SWING_POSITIONS: usize = 5;
+pub const SWING_WEIGHT: f64 = 0.10;
+/// Books that carry positions overnight: exempt from the 15:50 shadow flatten and from the new-session close-out.
+pub const CARRY: [&str; 2] = ["swing", "swing_random"];
+
+pub fn carries(name: &str) -> bool {
+    CARRY.contains(&name)
+}
+
+/// Swing's entry bar from the swing model, or why the book sits flat. Only a model trained on the swing label is used.
+pub fn swing_threshold(model: Option<&Value>) -> Result<f64, String> {
+    let m = model.ok_or_else(|| format!("{SWING_MODEL} missing or unreadable (written by the next nightly retrain)"))?;
+    if m["label"] != "next_close" {
+        return Err(format!("{SWING_MODEL} is not a swing model (label {})", m["label"]));
+    }
+    m["threshold"].as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{SWING_MODEL} has no threshold"))
+}
+
+/// Trading sessions from the entry session to `today` (YYYY-MM-DD) on the NYSE calendar (src/calendar.rs), so weekends
+/// and holidays don't count. Without the calendar table (or for a date not in it) weekdays are counted instead.
+pub fn sessions_held(entry: &str, today: &str) -> i64 {
+    if let Some(n) = super::calendar::get().and_then(|c| c.sessions_between(entry, today)) {
+        return n;
+    }
+    let parse = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    let (Some(a), Some(b)) = (parse(entry), parse(today)) else { return 0 };
+    a.iter_days().skip(1).take_while(|d| *d <= b).filter(|d| d.weekday().number_from_monday() <= 5).count() as i64
 }
 
 pub fn pair_key(a: &str, b: &str) -> String {
@@ -482,5 +521,27 @@ mod tests {
         assert!(patient_threshold(Some(&json!({"threshold":0.001}))).unwrap_err().contains("threshold_q995"));
         assert!(patient_threshold(Some(&json!({"threshold_q995":null}))).is_err());
         assert!(patient_threshold(None).unwrap_err().contains("missing"));
+    }
+
+    #[test]
+    fn swing_reads_its_own_model_and_counts_trading_sessions() {
+        // Entry bar: the swing file's `threshold` (its q98), only from a model trained on the swing label.
+        assert_eq!(swing_threshold(Some(&json!({"label":"next_close","threshold":0.003}))), Ok(0.003));
+        assert!(swing_threshold(Some(&json!({"threshold":0.0001}))).unwrap_err().contains("not a swing model"));
+        assert!(swing_threshold(Some(&json!({"label":"next_close"}))).unwrap_err().contains("no threshold"));
+        assert!(swing_threshold(None).unwrap_err().contains("missing"));
+        // Sessions held on the NYSE calendar: a weekend and Thanksgiving (Thu 2026-11-26) don't count.
+        assert_eq!(sessions_held("2026-10-16", "2026-10-19"), 1);
+        assert_eq!(sessions_held("2026-11-23", "2026-11-30"), 4);
+        assert_eq!(sessions_held("2026-11-23", "2026-12-01"), 5);
+        // Off the table (not a session): weekdays instead.
+        assert_eq!(sessions_held("2026-11-26", "2026-11-30"), 2);
+        assert_eq!(sessions_held("bad", "2026-11-30"), 0);
+        assert!(carries("swing") && carries("swing_random") && !carries("patient") && !carries("random"));
+        let m = meta(&["swing".into(), "swing_random".into()]);
+        assert_eq!((m[0]["name"].as_str(), m[0]["baseline"].as_str()), (Some("Swing"), Some("swing_random")));
+        assert!(m[1]["baseline"].is_null());
+        // The swing model is not a challenger-policy book: it only feeds Swing.
+        assert!(!CHALLENGERS.iter().any(|(_, f)| *f == SWING_MODEL));
     }
 }

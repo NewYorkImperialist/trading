@@ -1,5 +1,6 @@
 # python/checkup.py on synthetic dashboard API payloads (no network): per-session returns, the sign-flip luck test
-# and scoring books against their own books_meta baseline (patient → patient_random), including flat days.
+# and scoring books against their own books_meta baseline (patient → patient_random, swing → swing_random), including
+# flat days and a position carried overnight.
 import contextlib, importlib.util, io, pathlib, sys, unittest
 from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -84,6 +85,21 @@ class CheckupTests(unittest.TestCase):
         self.assertIn("no sessions yet for New book", text)
         self.assertIn("New book is SITTING FLAT right now: model missing", text)
         self.assertEqual(C.baseline_report({"books_meta": []}, {}), [])
+
+    def test_swing_overnight_carry_counts_the_gap(self):
+        # Swing holds overnight: day 1 closes at 100500; day 2 opens at 101500 (the gap) and closes there. The session
+        # return chains from the previous close, so day 2 is +99.5 bp (within-day last/first would be 0).
+        pts = [{"s": "swing", "t": "2026-10-07T13:45:00Z", "e": 100000}, {"s": "swing", "t": "2026-10-07T19:59:00Z", "e": 100500},
+               {"s": "swing", "t": "2026-10-08T13:31:00Z", "e": 101500}, {"s": "swing", "t": "2026-10-08T19:59:00Z", "e": 101500}]
+        pts += [{"s": "swing_random", "t": f"{d}T19:59:00Z", "e": CAP} for d in DAYS[:2]]
+        r = C.session_returns(pts, CAP)
+        self.assertAlmostEqual(r["swing"]["2026-10-07"], 100500 / CAP - 1)
+        self.assertAlmostEqual(r["swing"]["2026-10-08"], 101500 / 100500 - 1)
+        st = {"capital": CAP, "portfolios": {}, "books_meta": [{"key": "swing", "name": "Swing", "baseline": "swing_random"},
+                                                               {"key": "swing_random", "name": "Swing random"}]}
+        text = "\n".join(C.baseline_report(st, r))
+        self.assertIn("Swing vs Swing random (its same-policy random)", text)
+        self.assertIn("beat Swing random on 2/2 session(s)", text)
 
     def test_stocks_prints_both_sections_from_the_api(self):
         buf = io.StringIO()

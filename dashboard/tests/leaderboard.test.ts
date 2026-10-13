@@ -8,6 +8,12 @@ const test = (name: string, f: () => void) => tests.push([name, f]);
 // A session of points for one book: start equity, then a list of later equities (times 09:45 ET onward).
 const day = (s: string, date: string, eqs: number[]): Point[] =>
   eqs.map((e, i) => ({ s, t: new Date(Date.parse(`${date}T13:45:00Z`) + i * 15 * 60e3).toISOString(), e }));
+// A book's equity over several sessions, continuous like a real book: each session opens where the last one closed
+// and returns rets[i], so close-to-close and within-day returns agree (nothing moves overnight).
+const run = (s: string, dates: string[], rets: number[]): Point[] => {
+  let e = 100;
+  return dates.flatMap((d, i) => { const p = day(s, d, [e, e * (1 + rets[i])]); e *= 1 + rets[i]; return p; });
+};
 
 test("sessions bucket by Eastern date, not UTC", () => {
   // 23:30 ET on Oct 12 is 03:30 UTC on Oct 13.
@@ -54,13 +60,12 @@ test("verdict thresholds", () => {
 
 test("leaderboard ranks by average daily excess over random, excludes the random book, empties last", () => {
   const dates = ["2026-10-12", "2026-10-13", "2026-10-14"];
-  const pts: Point[] = [];
-  dates.forEach((d, i) => {
-    pts.push(...day("random", d, [100, 100]));
-    pts.push(...day("ml", d, [100, 100.1]));                 // +10bp/day
-    pts.push(...day("dip", d, [100, i === 0 ? 100.35 : 99.9])); // +35, −10, −10 → avg +5
-    pts.push(...day("yolo", d, [100, 99.8]));                // −20bp/day
-  });
+  const pts: Point[] = [
+    ...run("random", dates, [0, 0, 0]),
+    ...run("ml", dates, [.001, .001, .001]),                 // +10bp/day
+    ...run("dip", dates, [.0035, -.001, -.001]),             // +35, −10, −10 → avg +5
+    ...run("yolo", dates, [-.002, -.002, -.002]),            // −20bp/day
+  ];
   const rows = leaderboard(pts, ["ml", "random", "dip", "yolo", "scan"], etSession);
   assert.deepEqual(rows.map(r => r.key), ["ml", "dip", "yolo", "scan"]);
   const ml = rows[0];
@@ -75,13 +80,12 @@ test("leaderboard ranks by average daily excess over random, excludes the random
 
 test("a book with a declared baseline is judged against it, and that baseline gets no row", () => {
   const dates = ["2026-10-12", "2026-10-13"];
-  const pts: Point[] = [];
-  for (const d of dates) {
-    pts.push(...day("random", d, [100, 100.3]));          // +30bp
-    pts.push(...day("patient_random", d, [100, 99.9]));   // −10bp
-    pts.push(...day("patient", d, [100, 100]));           // 0: −30 vs random, +10 vs its own random
-    pts.push(...day("ml", d, [100, 100.1]));              // +10: −20 vs random
-  }
+  const pts: Point[] = [
+    ...run("random", dates, [.003, .003]),                // +30bp
+    ...run("patient_random", dates, [-.001, -.001]),      // −10bp
+    ...run("patient", dates, [0, 0]),                     // 0: −30 vs random, +10 vs its own random
+    ...run("ml", dates, [.001, .001]),                    // +10: −20 vs random
+  ];
   const rows = leaderboard(pts, ["ml", "random", "patient", "patient_random"], etSession, "random", { patient: "patient_random" });
   assert.deepEqual(rows.map(r => r.key), ["patient", "ml"]);
   close(rows[0].avgBp!, 10, 1e-9); assert.equal(rows[0].vs, "patient_random"); assert.equal(rows[0].wins, 2);
@@ -91,6 +95,27 @@ test("a book with a declared baseline is judged against it, and that baseline ge
   assert.equal(plain.find(r => r.key === "patient")!.vs, "random");
   close(plain.find(r => r.key === "patient")!.avgBp!, -30, 1e-9);
   assert.ok(plain.some(r => r.key === "patient_random"));
+});
+
+test("a book carried overnight gets the gap in the next session's return (close to close)", () => {
+  // Swing holds overnight: closes 15:59 at 100.5, opens the next morning at 101.5 (gap), ends that day at 101.5.
+  // Within-day last/first would say 0 for day 2; close to close it is 101.5 / 100.5 − 1. Its random twin is flat.
+  const at = (s: string, iso: string, e: number): Point => ({ s, t: iso, e });
+  const pts: Point[] = [
+    at("swing", "2026-10-12T13:45:00Z", 100), at("swing", "2026-10-12T19:59:00Z", 100.5),
+    at("swing", "2026-10-13T13:31:00Z", 101.5), at("swing", "2026-10-13T19:59:00Z", 101.5),
+    at("swing", "2026-10-14T13:31:00Z", 101), at("swing", "2026-10-14T19:59:00Z", 101.5),
+    ...day("swing_random", "2026-10-12", [100, 100]), ...day("swing_random", "2026-10-13", [100, 100]), ...day("swing_random", "2026-10-14", [100, 100]),
+    ...day("random", "2026-10-12", [100, 100]), ...day("random", "2026-10-13", [100, 100]), ...day("random", "2026-10-14", [100, 100]),
+  ];
+  const r = dayReturns(pts, etSession);
+  close(r.swing["2026-10-12"], 100.5 / 100 - 1);
+  close(r.swing["2026-10-13"], 101.5 / 100.5 - 1);
+  close(r.swing["2026-10-14"], 0);                     // dipped overnight and recovered: no change close to close
+  const rows = leaderboard(pts, ["random", "swing", "swing_random"], etSession, "random", { swing: "swing_random" });
+  assert.deepEqual(rows.map(x => x.key), ["swing"]);
+  assert.equal(rows[0].vs, "swing_random");
+  close(rows[0].totalBp, (100.5 / 100 - 1 + 101.5 / 100.5 - 1) * 1e4, 1e-6); // the overnight gap is counted once
 });
 
 let failed = 0;
