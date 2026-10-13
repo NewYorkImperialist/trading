@@ -146,3 +146,11 @@ tr.pick.focus td:first-child { box-shadow: inset 2px 0 0 var(--label); }
 .headline .h.pick { padding: 2px 6px; margin: -2px -6px; border: 1px solid transparent; }
 .headline .h.pick:hover { border-color: var(--grid); }
 .headline .h.pick.focus { border-color: #3a3a3a; background: #111; }
+
+/* LEADERBOARD view (key 3): the "who's beating random" table takes the whole main area. */
+main > .lbfull { display: none; }
+body.view-leaderboard main { display: flex; }
+body.view-leaderboard main > * { display: none; }
+body.view-leaderboard main > .lbfull { display: flex; flex: 1; min-width: 0; }
+body.view-leaderboard main > .lbfull .body { flex: 1; }
+body.view-leaderboard .lb { font-size: 1.12em; }

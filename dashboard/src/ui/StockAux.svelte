@@ -4,6 +4,7 @@
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
   import Hero from "./Hero.svelte";
+  import Leaderboard from "./Leaderboard.svelte";
   import { spark, luckBand, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, money, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory,
@@ -273,6 +274,7 @@
         {/each}
       </div>
     </div>
+    <div class="card"><Leaderboard compact /></div>
     <div class="card">
       {#if signal && signal.s}{@const sg2 = signal}
         <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Model signal · {sel}</h3><span class="muted" style="font-size:.82em">latest decision</span></div>

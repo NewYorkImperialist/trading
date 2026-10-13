@@ -4,6 +4,7 @@
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
   import Hero from "./Hero.svelte";
+  import Leaderboard from "./Leaderboard.svelte";
   import { spark, luckBand, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory,
@@ -191,9 +192,10 @@
   <div class="f"><a href="/aux" target="paperlab-aux" style="color:var(--label);text-decoration:none">AUX VIEW ↗</a></div>
   <div class="f hi">{et($now).hms} ET</div>
 </div>
-<div class="tabs" id="viewTabs"><button data-view="portfolio"><b>1</b>PORTFOLIO</button><button data-view="market"><b>2</b>MARKET</button></div>
+<div class="tabs" id="viewTabs"><button data-view="portfolio"><b>1</b>PORTFOLIO</button><button data-view="market"><b>2</b>MARKET</button><button data-view="leaderboard"><b>3</b>LEADERBOARD</button></div>
 
 <main>
+  <section class="p lbfull" style="grid-area: lb"><div class="body" style="padding:0"><Leaderboard /></div></section>
   <section class="p" style="grid-area: chart">
     <h2>
       <span class="seg">
