@@ -13,14 +13,14 @@
 // Runs as an independent task: network or disk errors back off and are reported in /api/mm/status, never
 // touching the trading workers. Kraken is the default source because Coinbase's REST book has no top-N depth
 // (level=2 returns the whole book, ~1 MB per request), as found when building the Python recorder.
-use axum::{routing::get, Json, Router};
+use axum::{extract::Query, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 use chrono::{TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -31,6 +31,11 @@ const UA: &str = "trading-lab-mm-recorder/1.0 (research; public market data only
 const KRAKEN: &str = "https://api.kraken.com/0/public";
 const COINBASE: &str = "https://api.exchange.coinbase.com";
 const LEVELS: usize = 10;
+/// Levels kept in memory for the live /api/mm/book view (files still store LEVELS).
+const LIVE_LEVELS: usize = 25;
+/// Recent trades kept in memory per product for /api/mm/book (a few hundred kB at most).
+const RING: usize = 2000;
+const LIVE_TRADES_MAX: usize = 500;
 const KRAKEN_WS: &str = "wss://ws.kraken.com";
 
 fn default_source() -> String {
@@ -111,13 +116,55 @@ struct Status {
 
 type Shared = Arc<Mutex<Status>>;
 
+/// Latest book and recent trades per product, for the live market-making view.
+#[derive(Default)]
+pub struct LiveBook {
+    t: Option<chrono::DateTime<Utc>>,
+    bids: Vec<[String; 2]>,
+    asks: Vec<[String; 2]>,
+    trades: VecDeque<LiveTrade>,
+    seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTrade {
+    pub seq: u64,
+    pub ms: i64,
+    pub px: String,
+    pub qty: String,
+    pub side: String,
+}
+
+impl LiveBook {
+    fn push_trade(&mut self, ms: i64, px: &str, qty: &str, side: &str) {
+        self.seq += 1;
+        self.trades.push_back(LiveTrade { seq: self.seq, ms, px: px.into(), qty: qty.into(), side: side.into() });
+        while self.trades.len() > RING {
+            self.trades.pop_front();
+        }
+    }
+}
+
+/// Trades newer than `since`, oldest first. When more than `max` are newer, the newest `max` are returned
+/// (a live view would rather skip ahead than fall behind); the caller then continues from the returned `seq`.
+pub fn trades_since(ring: &VecDeque<LiveTrade>, since: u64, max: usize) -> Vec<LiveTrade> {
+    let newer: Vec<&LiveTrade> = ring.iter().filter(|t| t.seq > since).collect();
+    newer[newer.len().saturating_sub(max)..].iter().map(|t| (*t).clone()).collect()
+}
+
+type Lives = Arc<Mutex<HashMap<String, LiveBook>>>;
+
 // ---------- record formatting (byte-compatible with Python's json.dumps(separators=(",", ":"))) ----------
 
 fn levels(rows: &Value) -> Vec<[String; 2]> {
+    levels_n(rows, LEVELS)
+}
+
+fn levels_n(rows: &Value, n: usize) -> Vec<[String; 2]> {
     rows.as_array()
         .map(|a| {
             a.iter()
-                .take(LEVELS)
+                .take(n)
                 .filter_map(|x| Some([text(&x[0])?, text(&x[1])?]))
                 .collect()
         })
@@ -183,17 +230,20 @@ impl Source {
         r.json::<Value>().await.map_err(|e| format!("decode: {e}"))
     }
 
-    async fn book(&self, client: &reqwest::Client) -> Result<String, String> {
+    /// The book line to store (top LEVELS) plus the top LIVE_LEVELS bids and asks for the live view.
+    async fn book(&self, client: &reqwest::Client) -> Result<(String, Vec<[String; 2]>, Vec<[String; 2]>), String> {
         if self.kind == "coinbase" {
             let d = Self::get(client, &format!("{COINBASE}/products/{}/book?level=1", self.product)).await?;
-            return Ok(book_line(now_ms(), &levels(&d["bids"]), &levels(&d["asks"])));
+            let (b, a) = (levels_n(&d["bids"], LIVE_LEVELS), levels_n(&d["asks"], LIVE_LEVELS));
+            return Ok((book_line(now_ms(), &levels(&d["bids"]), &levels(&d["asks"])), b, a));
         }
-        let d = Self::get(client, &format!("{KRAKEN}/Depth?pair={}&count={LEVELS}", kraken_pair(&self.product))).await?;
+        let d = Self::get(client, &format!("{KRAKEN}/Depth?pair={}&count={LIVE_LEVELS}", kraken_pair(&self.product))).await?;
         if d["error"].as_array().is_some_and(|e| !e.is_empty()) {
             return Err(format!("kraken: {}", d["error"]));
         }
         let r = d["result"].as_object().and_then(|m| m.values().next()).cloned().ok_or("kraken: empty result")?;
-        Ok(book_line(now_ms(), &levels(&r["bids"]), &levels(&r["asks"])))
+        let (b, a) = (levels_n(&r["bids"], LIVE_LEVELS), levels_n(&r["asks"], LIVE_LEVELS));
+        Ok((book_line(now_ms(), &levels(&r["bids"]), &levels(&r["asks"])), b, a))
     }
 
     async fn trades(&mut self, client: &reqwest::Client) -> Result<Vec<String>, String> {
@@ -495,7 +545,7 @@ async fn run_l2(product: String, depth: u32, root: PathBuf, st: Shared) {
 
 // ---------- loop ----------
 
-async fn run(cfg: MmConfig, root: PathBuf, st: Shared) {
+async fn run(cfg: MmConfig, root: PathBuf, st: Shared, lives: Lives) {
     let client = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(10))
@@ -518,12 +568,20 @@ async fn run(cfg: MmConfig, root: PathBuf, st: Shared) {
         let mut failed = false;
         for (src, store) in sources.iter_mut().zip(stores.iter_mut()) {
             let result: Result<(u64, u64), String> = async {
-                let book = src.book(&client).await?;
+                let (book, bids, asks) = src.book(&client).await?;
                 store.add(now_ms(), book).map_err(|e| format!("disk: {e}"))?;
+                {
+                    let mut l = lives.lock().unwrap();
+                    let lb = l.entry(src.product.clone()).or_default();
+                    (lb.t, lb.bids, lb.asks) = (Some(Utc::now()), bids, asks);
+                }
                 let mut n = 0;
                 if cycle % cfg.trade_every.max(1) == 0 {
                     for line in src.trades(&client).await? {
-                        let ms = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["t"].as_i64()).unwrap_or_else(now_ms);
+                        let v = serde_json::from_str::<Value>(&line).unwrap_or_default();
+                        let ms = v["t"].as_i64().unwrap_or_else(now_ms);
+                        lives.lock().unwrap().entry(src.product.clone()).or_default().push_trade(
+                            ms, v["p"].as_str().unwrap_or(""), v["s"].as_str().unwrap_or(""), v["side"].as_str().unwrap_or(""));
                         store.add(ms, line).map_err(|e| format!("disk: {e}"))?;
                         n += 1;
                     }
@@ -602,7 +660,8 @@ pub fn start() -> Option<Router> {
     }
     let root = PathBuf::from(std::env::var("MM_OUT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.out.clone()));
     let st: Shared = Arc::new(Mutex::new(Status { started: Utc::now().to_rfc3339(), ..Default::default() }));
-    tokio::spawn(run(cfg.clone(), root.clone(), st.clone()));
+    let lives: Lives = Arc::new(Mutex::new(cfg.products.iter().map(|p| (p.to_uppercase(), LiveBook::default())).collect()));
+    tokio::spawn(run(cfg.clone(), root.clone(), st.clone(), lives.clone()));
     if cfg.l2 && cfg.source == "kraken" {
         for p in &cfg.products {
             tokio::spawn(run_l2(p.to_uppercase(), cfg.l2_depth, root.clone(), st.clone()));
@@ -632,7 +691,37 @@ pub fn start() -> Option<Router> {
             }))
         }
     };
-    Some(Router::new().route("/status", get(status)))
+    let book = move |q: Query<BookQuery>| {
+        let lives = lives.clone();
+        async move { book_view(&lives, q.0) }
+    };
+    Some(Router::new().route("/status", get(status)).route("/book", get(book)))
+}
+
+#[derive(Deserialize)]
+pub struct BookQuery {
+    product: Option<String>,
+    since: Option<u64>,
+}
+
+fn book_view(lives: &Lives, q: BookQuery) -> axum::response::Response {
+    let l = lives.lock().unwrap();
+    let product = q.product.map(|p| p.to_uppercase()).or_else(|| l.keys().min().cloned()).unwrap_or_default();
+    let Some(b) = l.get(&product) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": format!("unknown product {product}")}))).into_response();
+    };
+    let trades: Vec<Value> = trades_since(&b.trades, q.since.unwrap_or(0), LIVE_TRADES_MAX)
+        .iter()
+        .map(|t| json!({"seq": t.seq, "t": Utc.timestamp_millis_opt(t.ms).single().map(|x| x.to_rfc3339()), "px": t.px, "qty": t.qty, "side": t.side}))
+        .collect();
+    let live = b.t.is_some_and(|t| Utc::now() - t < chrono::Duration::seconds(10));
+    Json(json!({"product": product, "t": b.t.map(|t| t.to_rfc3339()), "bids": b.bids, "asks": b.asks, "trades": trades, "seq": b.seq, "live": live}))
+        .into_response()
+}
+
+/// Routes when the recorder is off: the live book answers "not live" instead of 404.
+pub fn disabled() -> Router {
+    Router::new().route("/book", get(|| async { Json(json!({"live": false, "bids": [], "asks": [], "trades": [], "seq": 0})) }))
 }
 
 #[cfg(test)]
@@ -649,6 +738,23 @@ mod tests {
         assert!(trade_line(1, "1", "1", "sell", None).ends_with(r#""id":null}"#));
         assert_eq!(kraken_pair("BTC-USD"), "XBTUSD");
         assert_eq!(kraken_pair("ETH-USD"), "ETHUSD");
+    }
+
+    #[test]
+    fn live_trades_since_cursor() {
+        let mut b = LiveBook::default();
+        for i in 0..(RING + 5) {
+            b.push_trade(i as i64, "1", "1", "buy");
+        }
+        assert_eq!(b.trades.len(), RING); // the ring keeps only the newest RING
+        assert_eq!(b.trades.front().unwrap().seq, 6);
+        let last = b.seq;
+        assert!(trades_since(&b.trades, last, 500).is_empty());
+        let t = trades_since(&b.trades, last - 3, 500);
+        assert_eq!(t.iter().map(|x| x.seq).collect::<Vec<_>>(), vec![last - 2, last - 1, last]);
+        // More than max newer: the newest max, oldest first.
+        let t = trades_since(&b.trades, 0, 500);
+        assert_eq!((t.len(), t[0].seq, t[499].seq), (500, last - 499, last));
     }
 
     #[test]
@@ -687,6 +793,27 @@ mod tests {
         assert_eq!((cfg.l2_depth, cfg.l2_keep_days), (10, 3));
         prune_all(&root, &cfg, chrono::NaiveDate::from_ymd_opt(2026, 10, 12).unwrap());
         assert!(!path.exists() && snap.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Read-only live check of /api/mm/book against Kraken's public API: `cargo test --release -- --ignored book_live --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn book_live() {
+        let cfg: MmConfig = toml::from_str("products=[\"BTC-USD\"]\nout=\"x\"\nl2=false").unwrap();
+        let root = std::env::temp_dir().join(format!("mmbook-{}", uuid::Uuid::new_v4()));
+        let lives: Lives = Arc::new(Mutex::new([("BTC-USD".to_string(), LiveBook::default())].into_iter().collect()));
+        let task = tokio::spawn(run(cfg, root.clone(), Arc::new(Mutex::new(Status::default())), lives.clone()));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        task.abort();
+        let r = book_view(&lives, BookQuery { product: Some("btc-usd".into()), since: None });
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        println!("live={} bids={} asks={} trades={} seq={} best={} / {}", v["live"], v["bids"].as_array().unwrap().len(), v["asks"].as_array().unwrap().len(),
+            v["trades"].as_array().unwrap().len(), v["seq"], v["bids"][0], v["asks"][0]);
+        println!("first trade: {}", v["trades"][0]);
+        let r = book_view(&lives, BookQuery { product: Some("ETH-USD".into()), since: None });
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1275,9 +1275,9 @@ async fn main() -> Result<()> {
     }
     // Market-making data recorder (public crypto order books), when mm.toml is present and enabled.
     if mode == "day" || mode == "demo" {
-        if let Some(routes) = mm::start() {
-            router = router.nest("/api/mm", routes);
-        }
+        router = router.nest("/api/mm", mm::start().unwrap_or_else(mm::disabled));
+    } else {
+        router = router.nest("/api/mm", mm::disabled());
     }
     let router = router
         .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))
