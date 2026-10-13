@@ -120,7 +120,7 @@
 
 <header class="top">
   <div class="brand"><i></i>TRADING LAB</div>
-  <span class="modes"><button data-mode="stocks">Stocks</button><button data-mode="crypto">Crypto</button><button data-mode="mm">Citadel</button></span>
+  <span class="modes"><button data-mode="stocks">Stocks</button><button data-mode="crypto">Crypto</button><button data-mode="mm">Market making</button></span>
   <div class="stat"><span class="l">Slow breakout</span><span class="v">{top.slow?.equity != null ? money(+top.slow.equity, 0) : "—"}</span></div>
   <div class="stat"><span class="l">Last 24h</span><span class="v">{#if top.slow?.equity != null && top.ago}<span class={cl(+top.slow.equity - +top.ago.e)}>{sg(+top.slow.equity - +top.ago.e, 0)} ({sg((+top.slow.equity / +top.ago.e - 1) * 100)}%)</span>{:else}—{/if}</span></div>
   <div class="stat"><span class="l">Fees paid</span><span class="v">{top.slow ? money(top.fees.value, 0) + (top.fees.sim ? " (sim)" : "") : "—"}</span></div>

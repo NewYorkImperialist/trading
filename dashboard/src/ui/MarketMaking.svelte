@@ -1,41 +1,43 @@
 <script lang="ts">
-  // MARKET MAKING screen (Citadel mode): three simulated market makers running side by side on the real Kraken
-  // BTC-USD book (/api/mm/book), or on a demo feed when that endpoint isn't deployed. Nothing places orders.
+  // MARKET MAKING screen: three simulated books side by side on the real Kraken BTC-USD book (/api/mm/book), or on
+  // a demo feed when that endpoint isn't deployed. A desk-style layout: numbers first, explanations in tooltips.
+  // Nothing places orders.
   import { onMount } from "svelte";
   import { live } from "../stores";
   import { now } from "../stores";
   import { et } from "../live";
-  import { MarketSim, DemoFeed, parseBook, latencyAt, latText, whoAt, MODE_KEYS, best, midOf, type ModeKey, type Trade } from "../mm-sim";
+  import { MarketSim, DemoFeed, parseBook, latencyAt, latText, whoAt, MODE_KEYS, MARKOUTS, best, midOf, type ModeKey, type Trade, type Tag } from "../mm-sim";
 
   const PRODUCT = "BTC-USD";
-  const MODES: { key: ModeKey; name: string; color: string; tag: string; sub: string; explain: string; cap: number }[] = [
-    { key: "fan", name: "FANTASY", color: "var(--fan)", tag: "F", sub: "not possible", cap: .05,
-      explain: "Pretend we're first in line at the best prices: every trade on our side fills us, and whatever we're left holding vanishes at the mid price for free, plus a small rebate. Not possible in real life." },
-    { key: "cit", name: "CITADEL-STYLE", color: "var(--cit)", tag: "C", sub: "how wholesalers earn", cap: .5,
-      explain: "Made-up retail orders (like Robinhood's) arrive at random. We fill them at the exchange's best price plus the small markup a retail app shows. They don't know where price goes next, so the gap mostly sticks. Leftover coins get hedged on the real book." },
-    { key: "real", name: "REALISTIC", color: "var(--real)", tag: "R", sub: "physics on", cap: .25,
-      explain: "Us quoting on the real book. We wait in line behind everyone already at our price, and when a burst of trades moves the price before we move our quote, they trade against our stale quote. Drag OUR SPEED. (Real fast firms also see moves coming from other exchanges; we can't simulate that.)" },
+  const MODES: { key: ModeKey; name: string; color: string; sub: string; tip: string; limit: number }[] = [
+    { key: "fan", name: "FANTASY", color: "var(--fan)", sub: "TOUCH · FIRST IN QUEUE", limit: .05,
+      tip: "Unrealistic on purpose: first in line at the best prices, filled by every trade on our side, flattened at mid for free, plus a rebate." },
+    { key: "cit", name: "CITADEL", color: "var(--cit)", sub: "INTERNALIZER · RETAIL FLOW", limit: .6,
+      tip: "How a retail wholesaler earns: pay brokers for their customers' orders, fill them slightly better than the exchange's best price, route away the ones that look sharp, net buyers against sellers, hedge the rest. Customer orders are simulated (mostly uninformed retail, some informed); prices, spreads and hedges use the real book. Runs 10 s behind live so the simulator can create orders that know the next move; decisions never see it." },
+    { key: "real", name: "REALISTIC", color: "var(--real)", sub: "KRAKEN MAKER · QUEUE", limit: .25,
+      tip: "Us quoting on the real book: behind the queue at our price, picked off when a burst moves the price before we move our quote. Faster firms also see moves on other venues first." },
   ];
-  const FEES: [string, string][] = [["auto", "AUTO · follows speed"], ["16", "0.16% retail"], ["8", "0.08% mid tier"], ["0", "0% top tier"]];
+  const FEES: [string, string][] = [["auto", "AUTO"], ["16", "16bp"], ["8", "8bp"], ["0", "0bp"]];
   // AUTO: firms that fast trade huge volume and sit in the exchange's lowest fee tiers.
   const autoFee = (lat: number) => lat >= 20e-3 ? 16 : lat >= 1e-3 ? 8 : lat >= 50e-6 ? 2 : 0;
+  const REFS: [string, string][] = [["3", "STOCK-LIKE 3bp"], ["0", "VENUE BEST"]];
+  const TAG_COLOR: Record<Tag, string> = { MAKER: "var(--dim)", PICKED: "var(--down)", RETAIL: "var(--up)", SHARP: "var(--down)", ROUTED: "var(--dim)", HEDGE: "var(--label)" };
 
   const q = new URLSearchParams(location.search).get("lat");
   const initX = q != null && isFinite(+q) ? Math.max(0, Math.min(5, +q)) : 0.4; // ≈40 ms: about our real speed
-  let latX = $state(initX), feeSel = $state("auto");
+  let latX = $state(initX), feeSel = $state("auto"), refSel = $state("3"), info = $state(false);
   let lat = $derived(latencyAt(latX));
   let makerBp = $derived(feeSel === "auto" ? autoFee(lat) : +feeSel);
 
+  const make = () => new MarketSim({ latency: lat, makerBp, refSpreadBp: +refSel });
   let sim = new MarketSim({ latency: latencyAt(initX), makerBp: autoFee(latencyAt(initX)) });
   let v = $state(0), source: "wait" | "live" | "demo" = $state("wait"), stale = $state(false), feedErr = $state("");
+  let venue: "off" | "connecting" | "live" = $state("off");
   let since = 0, tape: Trade[] = [], lastAt = 0, demo: DemoFeed | null = null, demoTimer: ReturnType<typeof setInterval> | undefined;
 
-  function applySpeed() {
-    sim.cfg.makerBp = makerBp;
-    sim.setLatency(lat); // a new speed starts REALISTIC over, so its numbers belong to that speed
-    v++;
-  }
+  function applySpeed() { sim.cfg.makerBp = makerBp; sim.setLatency(lat); v++; } // a new speed restarts REALISTIC only
   function changeFee() { sim.cfg.makerBp = makerBp; sim.reset(["real"]); v++; }
+  function changeRef() { sim.cfg.refSpreadBp = +refSel; sim.reset(["cit"]); v++; }
   function reset() { sim.reset(); v++; }
   $effect(() => { void makerBp; sim.cfg.makerBp = makerBp; });
 
@@ -65,6 +67,28 @@
   }
   function stopDemo() { clearInterval(demoTimer); demo = null; }
 
+  // Second venue: Coinbase's public ticker straight from the browser, a lead signal for CITADEL's fair value.
+  // Only with the live Kraken book (the demo's prices are made up). Fails quietly to "off".
+  let ws: WebSocket | null = null, wsRetry: ReturnType<typeof setTimeout> | undefined, wsBackoff = 2000, closing = false;
+  function connectVenue() {
+    if (ws || closing) return;
+    venue = "connecting";
+    try { ws = new WebSocket("wss://ws-feed.exchange.coinbase.com"); } catch { venue = "off"; ws = null; return; }
+    ws.onopen = () => ws?.send(JSON.stringify({ type: "subscribe", product_ids: ["BTC-USD"], channels: ["ticker"] }));
+    ws.onmessage = e => {
+      try {
+        const m = JSON.parse(e.data);
+        if (m.type !== "ticker") return;
+        const t = Date.parse(m.time), b = +m.best_bid, a = +m.best_ask;
+        if (isFinite(t) && b > 0 && a > 0) { sim.feedVenue(t, b, a); venue = "live"; wsBackoff = 2000; }
+      } catch { /* ignore malformed */ }
+    };
+    ws.onclose = ws.onerror = () => {
+      ws = null; venue = "off";
+      if (!closing) { clearTimeout(wsRetry); wsRetry = setTimeout(connectVenue, wsBackoff); wsBackoff = Math.min(60000, wsBackoff * 2); }
+    };
+  }
+
   function onFeed(s: { data: any; error: unknown; at: number }) {
     if (!s.at || s.at === lastAt) return;
     lastAt = s.at;
@@ -76,8 +100,9 @@
     if (source !== "live") {
       // The real feed came up: drop the demo and start every simulator fresh on real data.
       stopDemo(); tape = []; since = 0;
-      sim = new MarketSim({ latency: lat, makerBp });
+      sim = make();
       source = "live";
+      connectVenue();
     }
     const p = parseBook(s.data);
     if (p.seq < since) sim.resync(); // the server restarted and its trade counter began again
@@ -90,7 +115,7 @@
 
   onMount(() => {
     const unsub = feedSrc.store.subscribe(onFeed);
-    return () => { unsub(); stopDemo(); };
+    return () => { unsub(); stopDemo(); closing = true; clearTimeout(wsRetry); ws?.close(); };
   });
 
   // Everything the template reads, recomputed on each tick (v).
@@ -98,11 +123,13 @@
     void v;
     // Copies of each mode's numbers: the sim mutates its objects in place, so the same reference wouldn't re-render.
     const b = best(sim.book), mid = midOf(sim.book), rq = { ...sim.modes.real.quote! };
-    return { b, mid, rq, modes: MODE_KEYS.map(k => { const m = sim.modes[k]; return { k, s: { ...m, feed: m.feed.slice(0, 24) }, fps: sim.fps(k), pace: sim.pace(k) }; }), t: sim.book?.t ?? null, tape: tape.slice(0, 14) };
+    return { b, mid, rq, t: sim.book?.t ?? null, tape: tape.slice(0, 18), citLag: sim.citClock != null && sim.book ? (sim.book.t - sim.citClock) / 1000 : null,
+      modes: MODE_KEYS.map(k => { const m = sim.modes[k]; return { k, s: { ...m, cit: m.cit ? { ...m.cit } : undefined, feed: m.feed.slice(0, 40) }, fps: sim.fps(k), pace: sim.pace(k), mid: sim.markMid(k),
+        mk: MARKOUTS.map((_, j) => sim.markoutBp(k, j)) }; }) };
   });
 
-  // Order-book ladder: as many levels as fit, our quotes tagged. A stale REALISTIC quote that's no longer in the
-  // book (the price ran through it) still gets its own row so you can see it.
+  // Order-book ladder: as many levels as fit, our quotes tagged (CITADEL fills off-exchange, so it has no quote here).
+  // A stale REALISTIC quote that's no longer in the book (the price ran through it) still gets its own row.
   let ladderH = $state(400);
   let ladder = $derived.by(() => {
     void v;
@@ -116,7 +143,7 @@
     const mx = Math.max(...asks.map(l => l.sz), ...bids.map(l => l.sz), 1e-9);
     const tags = (px: number, side: "bid" | "ask") => {
       const t: [string, string][] = [];
-      if (near(px, side === "ask" ? view.b!.ask : view.b!.bid)) t.push(["F", "var(--fan)"], ["C", "var(--cit)"]);
+      if (near(px, side === "ask" ? view.b!.ask : view.b!.bid)) t.push(["F", "var(--fan)"]);
       const r = side === "ask" ? rq.ask : rq.bid;
       if (r != null && near(px, r)) t.push(["R", "var(--real)"]);
       return t;
@@ -124,12 +151,53 @@
     return { asks: asks.reverse().map(l => ({ ...l, w: l.sz / mx * 100, tags: tags(l.px, "ask") })), bids: bids.map(l => ({ ...l, w: l.sz / mx * 100, tags: tags(l.px, "bid") })), spread: view.b.ask - view.b.bid };
   });
 
-  const money = (x: number) => (x < 0 ? "−$" : "+$") + Math.abs(x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const money = (x: number) => (x < 0 ? "−" : x > 0 ? "+" : "") + "$" + Math.abs(x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const usd = (x: number, d = 1) => x.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const big = (x: number) => "$" + Math.abs(x).toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const bp = (x: number | null, d = 2) => x == null || !isFinite(x) ? "—" : (x > 0 ? "+" : x < 0 ? "−" : "") + Math.abs(x).toFixed(d);
+  const pct = (a: number, b: number) => b > 0 ? (a / b * 100).toFixed(1) + "%" : "—";
   const hms = (t: number) => { const d = new Date(t); return d.toLocaleTimeString("en-US", { hour12: false, timeZone: "America/New_York" }) + "." + String(d.getMilliseconds()).padStart(3, "0").slice(0, 1); };
-  const tone = (x: number) => x > 0 ? "up" : x < 0 ? "down" : "";
+  const tone = (x: number | null) => x == null ? "" : x > 0 ? "up" : x < 0 ? "down" : "";
 
-  // P&L sparkline on a canvas: green above zero, red below.
+  type Row = [string, string, string?, string?]; // label, value, tone class, tooltip
+  function rows(k: ModeKey, x: (typeof view.modes)[number]): Row[] {
+    const s = x.s, capt = s.notional > 0 ? s.spread / s.notional * 1e4 : null;
+    const mk: Row[] = MARKOUTS.map((h, j) => [`MKOUT ${h}s bp`, bp(x.mk[j]), tone(x.mk[j]), `Average price move ${h} s after our fills, in basis points of what we traded. Negative = the price moved against us (adverse selection).`]);
+    const common: Row[] = [
+      ["FILLS", s.fills.toLocaleString()],
+      ["FILLS / S", x.fps.toFixed(1)],
+      ["NOTIONAL", big(s.notional), "", "Dollar value we traded as the maker."],
+      ["SPREAD CAPT bp", bp(capt), tone(capt), "Edge at the moment of each fill vs the mid price, in basis points (1bp = 0.01%)."],
+      ...mk,
+    ];
+    if (k === "cit") {
+      const c = s.cit!;
+      return [
+        ["ORDERS RECV", c.orders.toLocaleString(), "", "Customer orders sent to us by brokers."],
+        ["INTERNALIZED", pct(c.internal, c.orders), "", "Share we filled ourselves; the rest went to the exchange."],
+        ["ROUTED OUT", c.routed.toLocaleString(), "", "Orders our toxicity model sent to the exchange instead of filling them."],
+        ["SHARP CAUGHT", `${c.sharpCaught} / ${c.sharpCaught + c.sharpSlipped}`, "", "Informed orders routed away vs all informed orders (the simulator knows which were informed; the model doesn't)."],
+        ...common,
+        ["NETTED BTC", c.netted.toFixed(3), "", "Customer buys offset against customer sells: inventory that never had to be hedged."],
+        ["HEDGED BTC", c.hedgeVol.toFixed(3)],
+        ["PFOF PAID", money(-c.pfof), "down", "Payment for order flow: paid to brokers for every order they send."],
+        ["PX IMPROVEMENT", money(-c.given), "", "Given back to customers: how much better than the reference best price they got."],
+        ["HEDGE COST", money(-c.hedgeCost), "down", "Crossing the spread on the exchange to lay off inventory, plus the taker fee."],
+        ["INV MTM", money(c.mtm), tone(c.mtm), "Gain or loss from price moves on the inventory we held."],
+        ["LOST TO SHARP", money(c.lostSharp), tone(c.lostSharp), "What informed orders that slipped through cost us."],
+        ["WIN RATE 10s", s.resolved ? Math.round(s.wins / s.resolved * 100) + "%" : "—"],
+      ];
+    }
+    return [
+      ...common,
+      [k === "fan" ? "REBATES" : "FEES", money(s.fees), tone(s.fees)],
+      ["PICKED OFF", s.adverse ? money(s.adverse) : "$0.00", s.adverse ? "down" : "", "Fills at a worse price than the mid: our quote was stale when the price ran through it."],
+      ["GROSS P&L", money(s.pnl - s.fees), tone(s.pnl - s.fees), "P&L before fees and rebates."],
+      ["WIN RATE 30s", s.resolved ? Math.round(s.wins / s.resolved * 100) + "%" : "—"],
+    ];
+  }
+
+  // P&L line on a canvas: green above zero, red below.
   function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number }) {
     const draw = (a: typeof arg) => {
       const d = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
@@ -143,52 +211,60 @@
       const last = h[h.length - 1];
       g.beginPath(); h.forEach((val, i) => i ? g.lineTo(x(i), y(val)) : g.moveTo(x(i), y(val)));
       g.strokeStyle = last >= 0 ? "#1dc46e" : "#ff4646"; g.lineWidth = 1.5; g.stroke();
-      g.lineTo(W, y(0)); g.lineTo(0, y(0)); g.closePath(); g.fillStyle = last >= 0 ? "rgba(29,196,110,.12)" : "rgba(255,70,70,.12)"; g.fill();
+      g.lineTo(W, y(0)); g.lineTo(0, y(0)); g.closePath(); g.fillStyle = last >= 0 ? "rgba(29,196,110,.10)" : "rgba(255,70,70,.10)"; g.fill();
     };
     draw(arg);
     const ro = new ResizeObserver(() => draw(arg)); ro.observe(cv);
     return { update(a: typeof arg) { arg = a; draw(a); }, destroy() { ro.disconnect(); } };
   }
+
+  const LAT_TIP = "Reaction time: how long it takes to see a price change and update our offers. 40 ms ≈ us (a server in Virginia talking to Kraken over the internet); µs ≈ firms with computers inside the exchange. Slower = our old offers get traded against at stale prices (picked off). Affects REALISTIC fully, CITADEL mildly (staler fair value, hedge slippage).";
+  const DIFF = ["Crypto on one exchange, vs US stocks and options across 60+ venues", "Customer orders are synthetic (real wholesalers receive millions of real retail orders a day)",
+    "Scale: real wholesalers trade billions of shares a day; tiny edges add up", "Infrastructure: microsecond systems, colocation, custom hardware, microwave links",
+    "Regulation: best-execution rules, order-handling and execution-quality disclosures, capital requirements", "The toxicity and fair-value models here are simple hand-set formulas, not trained models"];
 </script>
 
 <div class="mm-head">
   <div class="name">TRADING LAB</div>
-  <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">CITADEL</b></div>
-  <div><span>MARKET</span><b>BTC-USD · KRAKEN BOOK</b></div>
-  <div><b class="mm-sim">SIMULATION · {source === "live" ? "LIVE BOOK" : source === "demo" ? "DEMO DATA" : "CONNECTING"}</b></div>
-  <div class="mm-lat" title="How long it takes us to see the market and move our quote. Slower quotes get traded against when the price moves."><span>OUR SPEED</span>
-    <input type="range" min="0" max="5" step="0.01" bind:value={latX} oninput={applySpeed}><span class="val">{latText(lat)} {whoAt(lat)}</span></div>
-  <div title="REALISTIC's maker fee per fill. Fast firms trade huge volume and sit in the exchange's lowest fee tiers; AUTO assumes your tier improves with your speed."><span>FEE TIER</span>
-    <select bind:value={feeSel} onchange={changeFee}>{#each FEES as [k, label]}<option value={k}>{label}</option>{/each}</select><b>{makerBp === 0 ? "0%" : (makerBp / 100).toFixed(2) + "%"}</b></div>
+  <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
+  <div><span>BTC-USD</span><b>KRAKEN</b></div>
+  <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>{source === "live" ? "LIVE BOOK" : source === "demo" ? "DEMO FEED" : "CONNECTING"}</span></div>
+  <div class="mm-lat" title={LAT_TIP}><span>LATENCY</span>
+    <input type="range" min="0" max="5" step="0.01" bind:value={latX} oninput={applySpeed}><b class="val">{latText(lat)}</b><span>{whoAt(lat).replace("≈ ", "")}</span></div>
+  <div title="REALISTIC's maker fee per fill. AUTO assumes the fee tier improves with speed, since fast firms trade huge volume."><span>FEE</span>
+    <select bind:value={feeSel} onchange={changeFee}>{#each FEES as [k, label]}<option value={k}>{label}</option>{/each}</select><b>{makerBp}bp</b></div>
+  <div title="CITADEL's reference price: the best price customers are protected against. STOCK-LIKE widens Kraken's $0.10 spread to a typical US stock's ~3bp; VENUE BEST uses Kraken's real best bid/ask (very tight, so a wholesaler earns almost nothing)."><span>REF</span>
+    <select bind:value={refSel} onchange={changeRef}>{#each REFS as [k, label]}<option value={k}>{label}</option>{/each}</select></div>
+  <div title="Coinbase's live ticker, used by CITADEL as a lead signal for fair value (fast firms watch other venues). Only with the live Kraken book."><span>2ND VENUE</span><b class={venue === "live" ? "up" : "dim"}>{venue === "live" ? "CB ●" : venue === "connecting" ? "CB …" : "OFF"}</b></div>
   <div><button class="reset" onclick={reset}>RESET</button></div>
   <div class="grow"></div>
-  <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"} ET</b></div>
+  <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"}</b></div>
 </div>
 {#if source === "demo"}
-  <div class="mm-banner"><b>LIVE BOOK FEED NOT DEPLOYED YET</b> — showing replay demo (made-up prices shaped like the real feed). It switches to the real Kraken book by itself once the server has it. {#if feedErr}<span class="dim">({feedErr})</span>{/if}</div>
+  <div class="mm-banner" title={feedErr}><b>DEMO FEED</b> live book not deployed · synthetic prices · switches to Kraken automatically</div>
 {:else if source === "live" && stale}
-  <div class="mm-banner"><b>BOOK FEED STALE</b> — the recorder hasn't updated the book in the last few seconds; the simulators pause until it does.</div>
+  <div class="mm-banner"><b>BOOK STALE</b> no update in the last few seconds · simulators paused</div>
 {/if}
 
 <div class="mm-main">
   <section class="mm-p">
-    <h2 class="mm-h2">ORDER BOOK<span class="r">our quotes tagged</span></h2>
+    <h2 class="mm-h2">BOOK<span class="r">BTC-USD · 25 LVL</span></h2>
     <div class="mm-ladder" bind:clientHeight={ladderH}>
       {#if ladder}
         {#each ladder.asks as l}
           <div class="mm-row ask" class:stale={l.stale}><span class="tags">{#each l.tags as [k, c]}<i style="background:{c}">{k}</i>{/each}</span><span></span>
             <span class="px">{usd(l.px)}</span><span class="sz r"><b style="width:{l.w}%"></b><span>{l.sz ? l.sz.toFixed(4) : l.stale ? "stale" : ""}</span></span></div>
         {/each}
-        <div class="mm-mid">{usd(view.mid ?? 0, 2)} <span>mid · spread ${usd(ladder.spread, 2)}</span></div>
+        <div class="mm-mid">{usd(view.mid ?? 0, 2)} <span>MID · SPRD ${usd(ladder.spread, 2)} · {bp(view.mid ? ladder.spread / view.mid * 1e4 : null, 3)}bp</span></div>
         {#each ladder.bids as l}
           <div class="mm-row bid" class:stale={l.stale}><span class="tags">{#each l.tags as [k, c]}<i style="background:{c}">{k}</i>{/each}</span>
             <span class="sz l"><b style="width:{l.w}%"></b><span>{l.sz ? l.sz.toFixed(4) : l.stale ? "stale" : ""}</span></span><span class="px">{usd(l.px)}</span><span></span></div>
         {/each}
       {:else}
-        <div class="mm-row"><span></span><span class="dim">waiting for the book…</span></div>
+        <div class="mm-row"><span></span><span class="dim">waiting for book…</span></div>
       {/if}
     </div>
-    <h2 class="mm-h2">MARKET TRADES<span class="r">everyone · taker side</span></h2>
+    <h2 class="mm-h2">TAPE<span class="r">TAKER SIDE</span></h2>
     <div class="mm-tape">
       {#each view.tape as t (t.seq)}
         <div><span class="dim">{hms(t.t)}</span><span class={t.side === "buy" ? "up" : "down"}>{usd(t.px)}</span><span style="text-align:right">{t.qty.toFixed(4)}</span></div>
@@ -197,30 +273,26 @@
   </section>
 
   <div class="mm-modes">
-    {#each MODES as m, i (m.key)}{@const x = view.modes[i]}{@const s = x.s}{@const bf = s.pnl - s.fees}
-      {@const w = Math.min(50, Math.abs(s.inv) / m.cap * 50)}
+    {#each MODES as m, i (m.key)}{@const x = view.modes[i]}{@const s = x.s}
+      {@const util = Math.min(1, Math.abs(s.inv) / m.limit)}
       <section class="mm-mode">
-        <h2 class="mm-h2"><i style="background:{m.color}"></i>{m.name}<span class="r">{m.sub}</span></h2>
-        <div class="mm-explain">{m.explain}</div>
-        <div class="mm-pnl"><b class={s.pnl >= 0 ? "up" : "down"}>{money(s.pnl)}</b><span>P&amp;L this session</span></div>
+        <h2 class="mm-h2" title={m.tip}><i style="background:{m.color}"></i>{m.name}<span class="r">{m.sub}{#if m.key === "cit" && view.citLag != null} · T−{Math.round(view.citLag)}s{/if}</span></h2>
+        <div class="mm-pnl"><b class={s.pnl >= 0 ? "up" : "down"}>{money(s.pnl)}</b><span>SESSION P&amp;L</span>
+          <span class="pace" title="P&L pace per hour since this book started">{x.pace ? money(x.pace) + "/H" : ""}</span></div>
         <div class="mm-chart"><canvas use:chart={{ hist: s.hist, v }}></canvas></div>
         <div class="mm-stats">
-          <div><span>FILLS / SEC</span><b>{x.fps.toFixed(1)}</b></div>
-          <div><span>TOTAL FILLS</span><b>{s.fills.toLocaleString()}</b></div>
-          <div><span>SPREAD EARNED</span><b class="up">{money(s.spread)}</b></div>
-          <div><span>PICKED OFF</span><b class={s.adverse ? "down" : ""}>{s.adverse ? money(s.adverse) : "$0.00"}</b></div>
-          <div><span>{m.key === "fan" ? "REBATES" : m.key === "cit" ? "HEDGING" : "FEES"}</span><b class={tone(s.fees)}>{money(s.fees)}</b></div>
-          <div><span>WIN RATE</span><b>{s.fills ? Math.round(s.wins / s.fills * 100) + "%" : "—"}</b></div>
-          <div><span>BEFORE FEES</span><b class={tone(bf)}>{money(bf)}</b></div>
-          <div><span>PACE / HOUR</span><b class={tone(x.pace)}>{x.pace ? money(x.pace) : "—"}</b></div>
+          {#each rows(m.key, x) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}
         </div>
-        <div class="mm-inv"><div class="l"><span>INVENTORY (BTC held)</span><span class="hi">{s.inv.toFixed(4)}</span></div>
-          <div class="g"><em></em><b style="left:{s.inv >= 0 ? 50 : 50 - w}%;width:{w}%;background:{Math.abs(s.inv) > m.cap * .8 ? 'var(--down)' : m.color}"></b></div>
-          <div class="l"><span>short</span><span>flat = safe</span><span>long</span></div></div>
-        <h2 class="mm-h2" style="color:var(--dim)">OUR FILLS<span class="r">newest first</span></h2>
-        <div class="mm-feed">
+        <div class="mm-inv">
+          <div class="l"><span>INV</span><b class="hi">{s.inv >= 0 ? "+" : "−"}{Math.abs(s.inv).toFixed(4)} BTC</b><b>{x.mid ? big(s.inv * x.mid) : "—"}</b>
+            <span title="Inventory as a share of this book's limit">LIMIT {Math.round(util * 100)}%</span></div>
+          <div class="g" title="Limit utilization: |inventory| ÷ {m.limit} BTC"><b style="width:{util * 100}%;background:{util > .8 ? 'var(--down)' : util > .5 ? 'var(--label)' : m.color}"></b></div>
+        </div>
+        <div class="mm-blot">
+          <div class="hd"><span>TIME</span><span>SIDE</span><span>QTY</span><span>PX</span><span>VS MID bp</span><span>TAG</span></div>
           {#each s.feed as f}
-            <div><span class="dim">{hms(f.t)}</span><span class={f.side === "BUY" ? "up" : "down"}>{f.side}</span><span class={/picked|hedge/.test(f.note) ? "down" : "dim"}>{f.note}</span><span style="text-align:right" class="hi">{usd(f.px)}</span></div>
+            <div title={f.note}><span class="dim">{hms(f.t)}</span><span class={f.side === "BUY" ? "up" : "down"}>{f.side}</span><span>{f.qty.toFixed(4)}</span>
+              <span class="hi">{usd(f.px)}</span><span class={f.tag === "ROUTED" ? "dim" : tone(f.vsMidBp)}>{f.tag === "ROUTED" ? "—" : bp(f.vsMidBp)}</span><span style="color:{TAG_COLOR[f.tag]}">{f.tag}</span></div>
           {/each}
         </div>
       </section>
@@ -229,8 +301,11 @@
 </div>
 
 <div class="mm-status">
-  <div>F = FANTASY quote · C = CITADEL-STYLE quote · R = REALISTIC quote</div>
-  <div>SPREAD = gap between the best buy and sell offers; market makers earn it</div>
-  <div>Book updates ~1/s, trades carry exchange timestamps; sub-second speeds are approximate</div>
+  <div>F FANTASY · R REALISTIC quote · CITADEL fills off-exchange</div>
+  <div>1bp = 0.01%</div>
+  <div title="Book snapshots arrive about once a second; trades carry exchange timestamps. Sub-second latencies are approximate.">BOOK ~1/s · TRADES EXCH-TS</div>
+  <div class="info"><button onclick={() => (info = !info)} title="What's still different from real Citadel">ⓘ vs real Citadel</button>
+    {#if info}<div class="pop"><b>STILL DIFFERENT FROM REAL CITADEL</b>{#each DIFF as d}<span>· {d}</span>{/each}</div>{/if}</div>
+  <div class="grow"></div>
   <div>SIMULATED ONLY · NO ORDERS</div>
 </div>

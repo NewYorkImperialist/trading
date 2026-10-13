@@ -1,6 +1,6 @@
 // Unit tests for src/mm-sim.ts. Run: node --experimental-strip-types tests/mm-sim.test.ts
 import assert from "node:assert/strict";
-import { MarketSim, RetailFlow, DemoFeed, parseBook, latencyAt, type Book, type Trade } from "../src/mm-sim.ts";
+import { MarketSim, OrderFlow, DemoFeed, parseBook, latencyAt, citFeatures, refQuotes, DEFAULTS, BROKERS, type Book, type Trade, type Order } from "../src/mm-sim.ts";
 
 const book = (t: number, bid: number, ask: number, bidSz = 1, askSz = 1): Book =>
   ({ t, bids: [[bid, bidSz], [bid - .1, 1], [bid - .2, 1]], asks: [[ask, askSz], [ask + .1, 1], [ask + .2, 1]] });
@@ -24,20 +24,85 @@ test("fantasy fills are capped at our size and at the trade's size", () => {
   assert.ok(f.pnl > f.spread, "rebate adds to the spread");
 });
 
-test("citadel retail flow doesn't depend on prices (same seed → same orders on different markets)", () => {
+test("citadel order flow: times, sizes and accounts never depend on prices", () => {
   const run = (drift: number) => {
-    const s = new MarketSim({ seed: 3, hedgeAt: 1e9 });
-    for (let t = 0; t <= 30000; t += 1000) s.feed(book(t, 100 + drift * t / 1000, 100.2 + drift * t / 1000), []);
-    return s.modes.cit.feed.filter(f => f.note === "retail order").map(f => [f.t, f.side, f.qty]);
+    const s = new MarketSim({ seed: 3 }); s.log = [];
+    for (let t = 0; t <= 60000; t += 1000) s.feed(book(t, 100 + drift * t / 1000, 100.2 + drift * t / 1000), []);
+    return s.log.map(o => [o.t, o.qty, o.acct, o.broker]);
   };
   const up = run(+.5), down = run(-.5);
-  assert.ok(up.length > 30, `expected ~90 orders, got ${up.length}`);
+  assert.ok(up.length > 60, `expected ~150 orders, got ${up.length}`);
   assert.deepEqual(up, down);
-  const a = new RetailFlow({ retailRate: 3, retailMedian: .01, retailSigma: 1 }, 9).between(0, 10000);
-  const b = new RetailFlow({ retailRate: 3, retailMedian: .01, retailSigma: 1 }, 9).between(0, 10000);
-  assert.deepEqual(a, b);
-  const buys = a.filter(o => o.side === "buy").length;
-  assert.ok(buys > 0 && buys < a.length);
+  const f = () => new OrderFlow(DEFAULTS, 9).between(0, 20000, () => 0, () => null);
+  assert.deepEqual(f(), f());
+});
+
+// A long demo run: 40 minutes of the synthetic feed, with CITADEL's orders logged.
+const demoRun = (cfg: Partial<typeof DEFAULTS> = {}, minutes = 40) => {
+  seq = 0;
+  const s = new MarketSim({ seed: 5, ...cfg }); s.log = [];
+  const d = new DemoFeed(21, 0);
+  for (let t = 1000; t <= minutes * 60000; t += 1000) { const p = d.poll(t); s.feed(p.book, p.trades); }
+  return s;
+};
+const base = demoRun({ refSpreadBp: 0 });
+
+test("informed orders lean the right way on the NEXT move; retail orders don't", () => {
+  const agree = (xs: { side: string; future: number | null }[]) => { const v = xs.filter(o => o.future); return v.filter(o => (o.future! > 0) === (o.side === "buy")).length / v.length; };
+  const inf = base.log!.filter(o => o.informed), ret = base.log!.filter(o => !o.informed);
+  assert.ok(inf.length > 100, `informed orders: ${inf.length}`);
+  const share = inf.length / base.log!.length;
+  assert.ok(share > .04 && share < .1, `informed share ${share}`);
+  assert.ok(agree(inf) > .75, `informed agree ${agree(inf)}`);
+  assert.ok(Math.abs(agree(ret) - .5) < .08, `retail agree ${agree(ret)}`);
+});
+
+test("decisions only use the past: the same features with the future cut off", () => {
+  // Feed a second simulator only up to asOf; features computed at asOf must be identical.
+  seq = 0;
+  const full = new MarketSim({ seed: 5 }), cut = new MarketSim({ seed: 5 }), d1 = new DemoFeed(21, 0), d2 = new DemoFeed(21, 0), asOf = 300000;
+  for (let t = 1000; t <= 600000; t += 1000) { const p = d1.poll(t); full.feed(p.book, p.trades); }
+  seq = 0;
+  for (let t = 1000; t <= asOf; t += 1000) { const p = d2.poll(t); cut.feed(p.book, p.trades); }
+  const o: Order = { t: asOf, side: "buy", qty: .03, broker: 2, acct: 20001, sharp: true, informed: true };
+  const a = citFeatures(o, full.pastView(asOf), DEFAULTS, new Map(), BROKERS.map(() => ({ n: 0, bad: 0 })), 1);
+  const b = citFeatures(o, cut.pastView(asOf), DEFAULTS, new Map(), BROKERS.map(() => ({ n: 0, bad: 0 })), 1);
+  assert.ok(a && b); assert.deepEqual(a, b);
+});
+
+test("the toxicity model routes away more informed orders than retail ones", () => {
+  const st = base.modes.cit.cit!;
+  const inf = base.log!.filter(o => o.informed), ret = base.log!.filter(o => !o.informed);
+  const routedInf = inf.filter(o => !o.internal).length / inf.length, routedRet = ret.filter(o => !o.internal).length / ret.length;
+  assert.ok(routedInf > routedRet + .1, `routed informed ${routedInf} vs retail ${routedRet}`);
+  assert.equal(st.sharpCaught + st.sharpSlipped, inf.length);
+  assert.equal(st.routed, st.sharpCaught + st.retailRouted);
+});
+
+test("netting buyers against sellers needs far less hedging than hedging every order", () => {
+  const net = base.modes.cit.cit!, each = demoRun({ refSpreadBp: 0, netting: false }).modes.cit.cit!;
+  assert.ok(net.hedgeVol < each.hedgeVol * .5, `hedged ${net.hedgeVol} BTC with netting vs ${each.hedgeVol} without`);
+  assert.ok(net.netted > 0);
+});
+
+test("customers never get a worse price than the reference best, and the P&L sums reconcile", () => {
+  for (const cfg of [{ refSpreadBp: 0 }, { refSpreadBp: 3 }]) {
+    const s = cfg.refSpreadBp ? demoRun(cfg, 15) : base, c = s.modes.cit, st = c.cit!;
+    assert.ok(st.given >= -1e-9, "price improvement is never negative");
+    close(st.gross, st.kept + st.given, 1e-6);
+    const mid = s.markMid("cit")!;
+    close(c.cash + c.inv * mid, st.kept - st.pfof - st.hedgeCost + st.mtm, 1e-6);
+    close(c.pnl, c.cash + c.inv * mid, 1e-6);
+    for (const f of c.feed.filter(f => f.tag === "RETAIL" || f.tag === "SHARP")) assert.ok(f.vsMidBp <= cfg.refSpreadBp / 2 + 1e-6 || cfg.refSpreadBp === 0);
+  }
+  // Price check on its own: buy at or below the reference ask, sell at or above the reference bid.
+  const ref = refQuotes(100, 100.1, { ...DEFAULTS, refSpreadBp: 3 });
+  assert.ok(ref.ask >= 100.1 && ref.bid <= 100);
+});
+
+test("payment for order flow is paid on every order received, per broker", () => {
+  const st = base.modes.cit.cit!;
+  assert.ok(st.pfof > 0 && st.orders === base.log!.length);
 });
 
 test("realistic waits behind the queue shown at its price before it fills", () => {
@@ -51,7 +116,7 @@ test("realistic waits behind the queue shown at its price before it fills", () =
   s.feed(null, [tr(200, "sell", 100, .52)]);
   assert.equal(s.modes.real.fills, 1);
   close(s.modes.real.feed[0].qty, .02);
-  assert.equal(s.modes.real.feed[0].note, "our turn in line");
+  assert.equal(s.modes.real.feed[0].note, "queue filled");
 });
 
 test("a slow market maker gets picked off when the price moves before it can re-quote", () => {

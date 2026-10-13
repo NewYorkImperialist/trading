@@ -1,51 +1,117 @@
-// Market-making simulator for the MARKET MAKING screen. Plain TS, no DOM: it runs in the browser on the real
-// Kraken book/trade feed (/api/mm/book) or on the synthetic demo feed below. Three simulated market makers:
-//   FANTASY       first in line at the best prices, filled by every trade on its side, never picked off.
-//   CITADEL-STYLE fills a stream of made-up retail orders (uninformed: they never see future prices) at the
-//                 exchange's best price, keeps the gap, and hedges leftover inventory on the real book.
-//   REALISTIC     quotes on the real book from a delayed view (our speed), waits behind the size already
-//                 shown at its price, and gets swept when the price moves through a quote it hasn't moved yet.
-// Nothing here places orders. Everything is simulated.
+// Market-making simulator for the MARKET MAKING screen. Plain TS, no DOM, no clock and no Math.random: every
+// step is driven by book/trade/venue events with exchange timestamps (ms) and a seeded generator, so the same
+// event stream always gives the same numbers. Nothing here places orders. Everything is simulated.
+//
+// PORTING SPEC (the contract for a server-side port). Inputs: book snapshots {t, bids, asks}, trades
+// {seq, t, px, qty, aggressor side}, optional 2nd-venue quotes {t, bid, ask}. All three books mark to the
+// mid; P&L = cash + inventory × mid.
+//   FANTASY   lot 0.05 BTC at the touch, first in queue: every trade on our side fills min(lot, trade qty) at the
+//             best price, plus rebateBp 0.2; inventory flattened at mid instantly. No adverse selection.
+//   CITADEL   retail internalizer, runs `horizon` (10 s) behind the market clock (only to generate informed
+//             orders; decisions use data as of t − latency):
+//             flow     Poisson, rate retailRate 3/s × (1 + 0.5·sin(2πt/15 min)) by thinning; 3 brokers
+//                      (BROKERS: flow share, PFOF bp, sharp share); 4 sharp accounts + 600 retail accounts each;
+//                      retail size lognormal(retailMedian 0.01, retailSigma 1.1), sharp sharpMedian 0.04;
+//                      retail side herds: P(buy) = 0.5 + 0.12·tanh(3-min move bp / 5); sharp orders are
+//                      informed with p informedRate 0.8 and pick the right side of the next-horizon move with
+//                      p accuracy 0.85. A fixed number of draws per order, so times/sizes/accounts never
+//                      depend on prices.
+//             value    fair = microprice + wImb 0.3·trade imbalance(2 s)·σ1s + wMom 0.2·1 s mid change
+//                      + wLead 0.5·(2nd-venue mid − mid − EMA basis); skewed by skewBp 2 per BTC held.
+//             toxicity tox = wSize 0.8·ln(q/median)/σ + wAcct 3·acct + wBroker 2·broker + wVol 0.3·volZ;
+//                      pSharp = logistic(tox − toxBias 2.5); acct/broker = shrunk mean of past
+//                      customer-was-right markouts (horizon, normalised by mean |move|), known only once the
+//                      markout window has passed.
+//             price    reference best = venue best widened to ±refSpreadBp/2 (3 = stock-like, 0 = the venue's
+//                      real best); customer buy pays refAsk − improve 0.3·(refAsk − fair)+, never above refAsk
+//                      (sell symmetric, never below refBid).
+//             route    internalize if q·(edge vs fair − pSharp·sharpLoss 0.7·mean|move|)
+//                      − invPenaltyBp 2·mid·(inv_after² − inv²)/1e4 > 0 and |inv_after| ≤ invHard 0.6 (or it
+//                      reduces |inv|); otherwise route to the exchange (no P&L). PFOF paid on every order
+//                      received (bp of notional, per broker).
+//             hedge    after internal netting, if |inv| > hedgeAt 0.4: cross the venue for |inv| − hedgeAt/2
+//                      at bid/ask ∓ volBpSqrtS 0.85bp·√latency, plus takerBp 1. netting=false hedges every fill.
+//   REALISTIC quotes lot 0.05 at the best bid/ask seen as of t − latency, behind the shown queue (queue depletes
+//             with traded volume at our price; a trade through our price sweeps us = picked off); a filled side
+//             can't re-post until t_fill + latency; skew 1 tick per invLimit/3 held, invLimit 0.25; burst guard
+//             guardMs 60; maker fee makerBp (16 retail tier). Server port: latencies 40 ms, 1 ms, 1 µs.
+// Markouts for every book: signed (mid(t+h) − mid at fill) per fill, at 1 s / 5 s / 30 s.
 
 export type Level = [number, number];
 export type Book = { t: number; bids: Level[]; asks: Level[] };
 export type Trade = { seq: number; t: number; px: number; qty: number; side: "buy" | "sell" }; // side = aggressor
 export type ModeKey = "fan" | "cit" | "real";
-export type Fill = { t: number; side: "BUY" | "SELL"; px: number; qty: number; note: string; edge: number };
+export type Tag = "MAKER" | "PICKED" | "RETAIL" | "SHARP" | "ROUTED" | "HEDGE";
+export type Fill = { t: number; side: "BUY" | "SELL"; px: number; qty: number; note: string; edge: number; tag: Tag; vsMidBp: number };
 export type Quote = { bid: number | null; ask: number | null; qBid: number; qAsk: number; remBid: number; remAsk: number; bidFree: number; askFree: number }; // *Free: when we learn of a fill and may re-post
+export const MARKOUTS = [1, 5, 30]; // seconds
 export type ModeState = {
-  cash: number; inv: number; pnl: number; fills: number; wins: number;
+  cash: number; inv: number; pnl: number; fills: number; wins: number; resolved: number;
   spread: number; adverse: number; fees: number; // fees: rebates (+), fees and hedging costs (−)
+  notional: number;                              // $ traded as maker (for bp figures)
+  mk: number[]; mkN: number[];                   // markout sums ($, positive = good for us) and $ notional resolved, per MARKOUTS
   fillTimes: number[]; hist: { t: number; v: number }[]; feed: Fill[]; start: number | null;
-  quote?: Quote; // REALISTIC only
+  quote?: Quote;  // REALISTIC only
+  cit?: CitStats; // CITADEL only
+};
+export type CitStats = {
+  orders: number; internal: number; routed: number; sharpCaught: number; sharpSlipped: number; retailRouted: number;
+  internalQty: number; netted: number; hedgeVol: number;
+  pfof: number; given: number; gross: number; kept: number; hedgeCost: number; mtm: number; lostSharp: number;
 };
 
 export type Config = {
   lot: number;            // BTC per quote (FANTASY and REALISTIC)
   rebateBp: number;       // FANTASY maker rebate, basis points of notional
-  retailRate: number;     // CITADEL retail orders per second (Poisson)
+  // CITADEL flow
+  retailRate: number;     // orders per second (Poisson, time-varying)
   retailMedian: number;   // median retail order size, BTC (lognormal)
-  retailSigma: number;    // lognormal sigma of retail sizes
-  retailMarkupBp: number; // retail price vs the exchange's best price (like an app's quoted price); 0 = pure NBBO
-  improve: number;        // share of our edge handed back as price improvement (0..1)
-  hedgeAt: number;        // CITADEL hedges when |inventory| exceeds this, BTC
-  takerBp: number;        // fee when crossing the spread to hedge
-  makerBp: number;        // REALISTIC maker fee (Kraken retail tier: 16bp)
-  invLimit: number;       // REALISTIC inventory limit, BTC (quotes skew away as it fills up)
-  volBpSqrtS: number;     // price noise per sqrt(second), bp: slippage while a slow hedge is in flight
-  latency: number;        // our speed, seconds (REALISTIC quotes act on the market as of t − latency)
-  guardMs: number;        // REALISTIC pulls the side being run over for this long after a price-moving trade
+  retailSigma: number;    // lognormal sigma of order sizes
+  sharpMedian: number;    // median size from sharp accounts
+  informedRate: number;   // share of sharp-account orders that are informed
+  accuracy: number;       // how often an informed order picks the right side of the next move
+  horizon: number;        // seconds: the move informed orders know about, and CITADEL's delay behind the market
+  // CITADEL pricing, routing and hedging
+  refSpreadBp: number;    // spread customers are protected against: max(venue spread, this); 0 = the venue's real best
+  improve: number;        // share of (reference − fair) handed back to the customer as price improvement
+  skewBp: number;         // fair value shift per BTC held, bp (pushes inventory back toward flat)
+  invPenaltyBp: number;   // inventory cost per BTC², bp of mid, in the routing decision
+  invHard: number;        // never internalize past this inventory, BTC
+  hedgeAt: number;        // hedge when |inventory| exceeds this, BTC (down to half of it)
+  takerBp: number;        // fee when crossing the spread to hedge (large-firm tier)
+  netting: boolean;       // false: hedge every internalized order in full (for comparison)
+  wSize: number; wAcct: number; wBroker: number; wVol: number; toxBias: number; sharpLoss: number;
+  wImb: number; wMom: number; wLead: number;
+  // REALISTIC
+  makerBp: number;        // maker fee (Kraken retail tier: 16bp)
+  invLimit: number;       // inventory limit, BTC (quotes skew away as it fills up)
+  guardMs: number;        // pulls the side being run over for this long after a price-moving trade
+  // shared
+  volBpSqrtS: number;     // price noise per sqrt(second), bp: slippage while a slow order is in flight
+  latency: number;        // reaction time, seconds
   tick: number;
   seed: number;
 };
 
 export const DEFAULTS: Config = {
-  lot: 0.05, rebateBp: 0.2, retailRate: 3, retailMedian: 0.01, retailSigma: 1, retailMarkupBp: 3, improve: 0.1,
-  hedgeAt: 0.5, takerBp: 2.5, makerBp: 16, invLimit: 0.25, volBpSqrtS: 0.85, latency: 0.05, guardMs: 60, tick: 0.1, seed: 7,
+  lot: 0.05, rebateBp: 0.2,
+  retailRate: 3, retailMedian: 0.01, retailSigma: 1.1, sharpMedian: 0.04, informedRate: 0.8, accuracy: 0.85, horizon: 10,
+  refSpreadBp: 3, improve: 0.3, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 1, netting: true,
+  wSize: 0.8, wAcct: 3, wBroker: 2, wVol: 0.3, toxBias: 2.5, sharpLoss: 0.7, wImb: 0.3, wMom: 0.2, wLead: 0.5,
+  makerBp: 16, invLimit: 0.25, guardMs: 60,
+  volBpSqrtS: 0.85, latency: 0.04, tick: 0.1, seed: 7,
 };
 
+/** Brokers sending orders to CITADEL: share of flow, payment for order flow (bp of notional), share from sharp accounts. */
+export const BROKERS = [
+  { name: "APP-A", share: 0.55, pfofBp: 0.15, sharp: 0.03 },
+  { name: "APP-B", share: 0.35, pfofBp: 0.12, sharp: 0.06 },
+  { name: "PRO-X", share: 0.10, pfofBp: 0.05, sharp: 0.40 },
+];
+const SHARP_ACCTS = 4, RETAIL_ACCTS = 600;
+
 export const MODE_KEYS: ModeKey[] = ["fan", "cit", "real"];
-const FEED_MAX = 60, HIST_MAX = 3600;
+const FEED_MAX = 60, HIST_MAX = 3600, KEEP_MS = 20 * 60000;
 
 /** Small deterministic generator (mulberry32) so runs and tests are reproducible. */
 export function rng(seed: number) {
@@ -58,59 +124,189 @@ export const best = (b: Book | null) => b && b.bids.length && b.asks.length ? { 
 export const midOf = (b: Book | null) => { const x = best(b); return x ? (x.bid + x.ask) / 2 : null; };
 const same = (a: number, b: number, tick: number) => Math.abs(a - b) < tick * 1e-3;
 const sizeAt = (levels: Level[], px: number, tick: number) => levels.find(l => same(l[0], px, tick))?.[1] ?? 0;
+const lastAtOrBefore = (ts: number[], t: number) => { let lo = 0, hi = ts.length - 1, k = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (ts[m] <= t) { k = m; lo = m + 1; } else hi = m - 1; } return k; };
+
+/** Top of book over time (every snapshot and every trade that moved it), for looking things up "as of" a time. */
+export class TopHistory {
+  t: number[] = []; bid: number[] = []; ask: number[] = []; bSz: number[] = []; aSz: number[] = [];
+  push(t: number, bid: number, ask: number, bSz: number, aSz: number) {
+    const n = this.t.length;
+    if (n && t < this.t[n - 1]) t = this.t[n - 1];
+    this.t.push(t); this.bid.push(bid); this.ask.push(ask); this.bSz.push(bSz); this.aSz.push(aSz);
+    if (n > 4000 && this.t[0] < t - KEEP_MS) { const k = lastAtOrBefore(this.t, t - KEEP_MS) + 1; for (const a of [this.t, this.bid, this.ask, this.bSz, this.aSz]) a.splice(0, k); }
+  }
+  at(t: number) { const k = lastAtOrBefore(this.t, t); return k < 0 ? null : { t: this.t[k], bid: this.bid[k], ask: this.ask[k], bSz: this.bSz[k], aSz: this.aSz[k] }; }
+  midAt(t: number) { const k = lastAtOrBefore(this.t, t); return k < 0 ? null : (this.bid[k] + this.ask[k]) / 2; }
+  get first() { return this.t.length ? this.t[0] : null; }
+}
+
+/** Second venue (e.g. Coinbase) mids over time. */
+export class VenueHistory {
+  t: number[] = []; mid: number[] = [];
+  push(t: number, bid: number, ask: number) {
+    if (!(bid > 0 && ask > 0)) return;
+    const n = this.t.length; if (n && t < this.t[n - 1]) t = this.t[n - 1];
+    this.t.push(t); this.mid.push((bid + ask) / 2);
+    if (n > 4000 && this.t[0] < t - KEEP_MS) { const k = lastAtOrBefore(this.t, t - KEEP_MS) + 1; this.t.splice(0, k); this.mid.splice(0, k); }
+  }
+  at(t: number, maxAge: number) { const k = lastAtOrBefore(this.t, t); return k < 0 || t - this.t[k] > maxAge ? null : this.mid[k]; }
+}
 
 /**
- * Retail order stream for CITADEL-STYLE: arrival times and sizes come only from the seeded generator, never from
- * prices, so the flow can't know where the market goes next (that's what "uninformed" means).
+ * Everything CITADEL may know when it decides at `asOf`: every lookup is clamped to times ≤ asOf, so a decision
+ * can't see the future even though the simulator holds it (it runs `horizon` behind the market).
  */
-export class RetailFlow {
-  private r: () => number; private next: number | null = null; private cfg: Pick<Config, "retailRate" | "retailMedian" | "retailSigma">;
-  constructor(cfg: Pick<Config, "retailRate" | "retailMedian" | "retailSigma">, seed: number) { this.cfg = cfg; this.r = rng(seed); }
-  /** Orders arriving in (from, to], in time order. */
-  between(from: number, to: number) {
-    const out: { t: number; side: "buy" | "sell"; qty: number }[] = [];
-    if (this.next == null) this.next = from + this.gap();
+export class PastView {
+  private top: TopHistory; private trades: Trade[]; private venue: VenueHistory; private cache: Map<string, number>; readonly asOf: number;
+  constructor(top: TopHistory, trades: Trade[], venue: VenueHistory, asOf: number, cache: Map<string, number>) { this.top = top; this.trades = trades; this.venue = venue; this.asOf = asOf; this.cache = cache; }
+  private c(t: number) { return Math.min(t, this.asOf); }
+  state(t = this.asOf) { return this.top.at(this.c(t)); }
+  mid(t = this.asOf) { return this.top.midAt(this.c(t)); }
+  venueMid(maxAge = 5000) { return this.venue.at(this.asOf, maxAge); }
+  /** Net aggressor volume over the last `ms`, −1 (all selling) … +1 (all buying). */
+  imbalance(ms: number) {
+    let b = 0, s = 0;
+    for (let i = this.trades.length - 1; i >= 0; i--) { const x = this.trades[i]; if (x.t > this.asOf) continue; if (x.t <= this.asOf - ms) break; if (x.side === "buy") b += x.qty; else s += x.qty; }
+    return b + s > 0 ? (b - s) / (b + s) : 0;
+  }
+  /** Mean |mid move| over `h` seconds, sampled each second over the last `window` ms (cached per second). */
+  avgMove(h: number, window = 600000) {
+    const key = `${h}:${window}:${Math.floor(this.asOf / 1000)}`, hit = this.cache.get(key); if (hit != null) return hit;
+    const end = Math.floor(this.asOf / 1000) * 1000, first = this.top.first;
+    let sum = 0, n = 0;
+    for (let t = end - h * 1000; first != null && t >= end - window && t >= first; t -= 1000) { const a = this.top.midAt(t), b = this.top.midAt(t + h * 1000); if (a != null && b != null) { sum += Math.abs(b - a); n++; } }
+    const v = n >= 5 ? sum / n : 0; if (this.cache.size > 400) this.cache.clear(); this.cache.set(key, v);
+    return v;
+  }
+  /** Last 30 seconds' 1-second moves against the 10-minute norm, minus one (0 = normal, +1 = twice as jumpy). */
+  volZ() { const short = this.avgMove(1, 30000), long = this.avgMove(1); return long > 0 ? Math.max(-1, Math.min(3, short / long - 1)) : 0; }
+  /** Mid move over the last `ms`, bp. */
+  moveBp(ms: number) { const a = this.mid(this.asOf - ms), b = this.mid(); return a && b ? (b / a - 1) * 1e4 : 0; }
+}
+
+export type Order = { t: number; side: "buy" | "sell"; qty: number; broker: number; acct: number; sharp: boolean; informed: boolean };
+
+/**
+ * Order stream for CITADEL. Arrival times, brokers, accounts and sizes come only from the seeded generator, a
+ * fixed number of draws per order: never from prices. Retail sides lean with the PAST few minutes (herding);
+ * informed sides use the move over the next `horizon` seconds (the only use of future data in the simulator).
+ */
+export class OrderFlow {
+  private r: () => number; private next: number | null = null; private cfg: Config;
+  constructor(cfg: Config, seed: number) { this.cfg = cfg; this.r = rng(seed); }
+  rate(t: number) { return this.cfg.retailRate * (1 + 0.5 * Math.sin(2 * Math.PI * t / 900000)); }
+  between(from: number, to: number, past3mBp: (t: number) => number, futureMove: (t: number) => number | null) {
+    const out: Order[] = [], max = this.cfg.retailRate * 1.5;
+    if (this.next == null) this.next = from + this.gap(max);
     while (this.next <= to) {
-      const side = this.r() < .5 ? "buy" : "sell", qty = this.cfg.retailMedian * Math.exp(this.cfg.retailSigma * normal(this.r));
-      out.push({ t: this.next, side, qty: +qty.toFixed(6) });
-      this.next += this.gap();
+      const t = this.next; this.next += this.gap(max);
+      if (this.r() >= this.rate(t) / max) continue; // thinning: keeps the Poisson rate time-varying
+      const ub = this.r(), us = this.r(), ua = this.r(), uside = this.r(), uinf = this.r(), uacc = this.r(), z = normal(this.r);
+      let b = 0, acc = BROKERS[0].share; while (ub > acc && b < BROKERS.length - 1) acc += BROKERS[++b].share;
+      const sharp = us < BROKERS[b].sharp, acct = b * 10000 + (sharp ? Math.floor(ua * SHARP_ACCTS) : 100 + Math.floor(ua * RETAIL_ACCTS));
+      let side: "buy" | "sell" = uside < 0.5 + 0.12 * Math.tanh(past3mBp(t) / 5) ? "buy" : "sell", informed = false;
+      if (sharp && uinf < this.cfg.informedRate) {
+        const m = futureMove(t);
+        if (m != null && m !== 0) { informed = true; side = (m > 0) === (uacc < this.cfg.accuracy) ? "buy" : "sell"; }
+      }
+      const qty = +((sharp ? this.cfg.sharpMedian : this.cfg.retailMedian) * Math.exp(this.cfg.retailSigma * z)).toFixed(6);
+      out.push({ t, side, qty, broker: b, acct, sharp, informed });
     }
     return out;
   }
-  private gap() { return -Math.log(1 - this.r()) / this.cfg.retailRate * 1000; }
+  private gap(rate: number) { return -Math.log(1 - this.r()) / rate * 1000; }
 }
 
+type Score = { n: number; bad: number };
+export type CitFeatures = { sizeZ: number; acct: number; broker: number; volZ: number; avgMove: number; fair: number; lead: number; state: { bid: number; ask: number; bSz: number; aSz: number } };
+
+/** Fair value as of the view: microprice, plus trade imbalance, momentum and the 2nd venue's lead. */
+export function fairValue(v: PastView, c: Config, basis: number | null) {
+  const s = v.state(); if (!s) return null;
+  const mid = (s.bid + s.ask) / 2, w = s.bSz + s.aSz;
+  const micro = w > 0 ? (s.bid * s.aSz + s.ask * s.bSz) / w : mid;
+  const sig = v.avgMove(1), prev = v.mid(v.asOf - 1000) ?? mid, vm = v.venueMid();
+  const lead = vm != null && basis != null ? vm - mid - basis : 0;
+  return { fair: micro + c.wImb * v.imbalance(2000) * sig + c.wMom * (mid - prev) + c.wLead * lead, lead, venue: vm, mid };
+}
+
+/** What CITADEL knows about one order at decision time: only past data (via the PastView) and past markouts. */
+export function citFeatures(o: Order, v: PastView, c: Config, acct: Map<number, Score>, broker: Score[], basis: number | null): CitFeatures | null {
+  const f = fairValue(v, c, basis), s = v.state(); if (!f || !s) return null;
+  const a = acct.get(o.acct), b = broker[o.broker];
+  return { sizeZ: Math.log(o.qty / c.retailMedian) / c.retailSigma, acct: a ? a.bad / (a.n + 4) : 0, broker: b ? b.bad / (b.n + 20) : 0,
+    volZ: v.volZ(), avgMove: v.avgMove(c.horizon), fair: f.fair, lead: f.lead, state: { bid: s.bid, ask: s.ask, bSz: s.bSz, aSz: s.aSz } };
+}
+
+/** Reference best prices the customer is protected against: the venue's best, widened to at least refSpreadBp. */
+export function refQuotes(bid: number, ask: number, c: Config) {
+  const mid = (bid + ask) / 2, h = mid * c.refSpreadBp / 2e4;
+  return { bid: Math.min(bid, mid - h), ask: Math.max(ask, mid + h), mid };
+}
+
+/** Internalize or route, and at what price. Pure: uses only the features, current inventory and the actual market's reference prices. */
+export function citDecide(o: Order, f: CitFeatures, ref: { bid: number; ask: number; mid: number }, inv: number, c: Config) {
+  const tox = c.wSize * f.sizeZ + c.wAcct * f.acct + c.wBroker * f.broker + c.wVol * f.volZ;
+  const pSharp = 1 / (1 + Math.exp(-(tox - c.toxBias)));
+  const fair = f.fair - c.skewBp / 1e4 * ref.mid * inv;
+  const buy = o.side === "buy"; // the customer buys, we sell
+  const px = buy ? ref.ask - c.improve * Math.max(0, ref.ask - fair) : ref.bid + c.improve * Math.max(0, fair - ref.bid);
+  const edge = buy ? px - fair : fair - px, after = inv + (buy ? -o.qty : o.qty);
+  const pen = c.invPenaltyBp / 1e4 * ref.mid * (after * after - inv * inv);
+  const exp = o.qty * (edge - pSharp * c.sharpLoss * f.avgMove) - pen;
+  const reduces = Math.abs(after) < Math.abs(inv);
+  return { internalize: exp > 0 && (Math.abs(after) <= c.invHard || reduces), px, pSharp, exp, tox };
+}
+
+type Pending = { t: number; due: number[]; side: "BUY" | "SELL"; q: number; mid0: number; kept: number; acct?: number; broker?: number; informed?: boolean; internal: boolean };
+
 const noQuote = (): Quote => ({ bid: null, ask: null, qBid: 0, qAsk: 0, remBid: 0, remAsk: 0, bidFree: -Infinity, askFree: -Infinity });
-const fresh = (): ModeState => ({ cash: 0, inv: 0, pnl: 0, fills: 0, wins: 0, spread: 0, adverse: 0, fees: 0, fillTimes: [], hist: [], feed: [], start: null });
+const freshCit = (): CitStats => ({ orders: 0, internal: 0, routed: 0, sharpCaught: 0, sharpSlipped: 0, retailRouted: 0, internalQty: 0, netted: 0, hedgeVol: 0,
+  pfof: 0, given: 0, gross: 0, kept: 0, hedgeCost: 0, mtm: 0, lostSharp: 0 });
+const fresh = (k: ModeKey): ModeState => ({ cash: 0, inv: 0, pnl: 0, fills: 0, wins: 0, resolved: 0, spread: 0, adverse: 0, fees: 0, notional: 0,
+  mk: MARKOUTS.map(() => 0), mkN: MARKOUTS.map(() => 0), fillTimes: [], hist: [], feed: [], start: null,
+  ...(k === "real" ? { quote: noQuote() } : {}), ...(k === "cit" ? { cit: freshCit() } : {}) });
 
 export class MarketSim {
   cfg: Config;
   modes: Record<ModeKey, ModeState>;
   book: Book | null = null;          // the market right now (latest snapshot, updated by trades since)
-  private books: Book[] = [];        // recent snapshots, for the delayed view
-  private trades: Trade[] = [];      // recent trades, for the delayed view
+  top = new TopHistory();            // top of book over time
+  venue = new VenueHistory();        // 2nd venue mids over time
+  private books: Book[] = [];        // recent snapshots, for REALISTIC's delayed view
+  private trades: Trade[] = [];      // recent trades
   private lastSeq = -1;
   private clock: number | null = null;
-  private flow: RetailFlow;
+  // CITADEL state
+  citClock: number | null = null;
+  private flow: OrderFlow;
+  private acct = new Map<number, Score>();
+  private broker: Score[] = BROKERS.map(() => ({ n: 0, bad: 0 }));
+  private basis: number | null = null;
+  private citMid: number | null = null;
+  private cache = new Map<string, number>();
+  private pending: Record<ModeKey, Pending[]> = { fan: [], cit: [], real: [] };
+  log: (Order & { internal: boolean; future: number | null })[] | null = null; // set to [] to record CITADEL's orders (tests)
 
   constructor(cfg: Partial<Config> = {}) {
     this.cfg = { ...DEFAULTS, ...cfg };
-    this.modes = { fan: fresh(), cit: fresh(), real: fresh() };
-    this.modes.real.quote = noQuote();
-    this.flow = new RetailFlow(this.cfg, this.cfg.seed);
+    this.modes = { fan: fresh("fan"), cit: fresh("cit"), real: fresh("real") };
+    this.flow = new OrderFlow(this.cfg, this.cfg.seed);
   }
 
   reset(keys: ModeKey[] = MODE_KEYS) {
-    for (const k of keys) { this.modes[k] = fresh(); if (k === "real") this.modes.real.quote = noQuote(); }
-    if (keys.includes("cit")) this.flow = new RetailFlow(this.cfg, this.cfg.seed);
+    for (const k of keys) { this.modes[k] = fresh(k); this.pending[k] = []; }
+    if (keys.includes("cit")) { this.flow = new OrderFlow(this.cfg, this.cfg.seed); this.acct.clear(); this.broker = BROKERS.map(() => ({ n: 0, bad: 0 })); this.citClock = null; this.citMid = null; }
   }
 
   setLatency(s: number) { if (s !== this.cfg.latency) { this.cfg.latency = s; this.reset(["real"]); } }
 
+  /** A quote from a second venue (e.g. Coinbase), with its exchange timestamp. */
+  feedVenue(t: number, bid: number, ask: number) { this.venue.push(t, bid, ask); }
+
   /**
    * Feed one poll's worth of data: new trades (any order, duplicates ignored by seq) and the latest snapshot.
-   * Events are processed in time order; retail orders arriving between them are filled on the market as it was
-   * at that moment.
+   * Events are processed in time order.
    */
   feed(book: Book | null, trades: Trade[]) {
     const incoming = trades.filter(t => t.seq > this.lastSeq).sort((a, b) => a.t - b.t || a.seq - b.seq);
@@ -120,20 +316,24 @@ export class MarketSim {
       const copy = (): Book => ({ t: book.t, bids: book.bids.map(l => [l[0], l[1]]), asks: book.asks.map(l => [l[0], l[1]]) });
       this.book = copy(); // the live book, moved by trades until the next snapshot
       this.books.push(copy()); if (this.books.length > 30) this.books.shift(); // snapshots as they were, for the delayed view
+      this.record(this.clock ?? book.t);
       this.requote(this.clock ?? book.t);
     }
+    if (this.clock != null) this.citAdvance(this.clock - this.cfg.horizon * 1000);
     this.mark();
   }
 
   /** The cursor seq was reset (server restart): accept lower sequence numbers again. */
   resync() { this.lastSeq = -1; }
 
-  // Advance the clock to t: fill retail orders that arrived since, then let REALISTIC re-quote.
+  private record(t: number) { const b = best(this.book); if (b) this.top.push(t, b.bid, b.ask, b.bidSz, b.askSz); }
+
+  // Advance the market clock to t and let REALISTIC re-quote.
   private until(t: number) {
     if (this.clock == null) { this.clock = t; return; }
     if (t <= this.clock) return;
-    if (this.book) for (const o of this.flow.between(this.clock, t)) this.retail(o);
     this.clock = t;
+    this.resolve("fan", t); this.resolve("real", t);
     this.requote(t);
   }
 
@@ -157,17 +357,18 @@ export class MarketSim {
 
   private onTrade(tr: Trade) {
     const b = best(this.book);
-    this.trades.push(tr); if (this.trades.length > 2000) this.trades.splice(0, 500);
+    this.trades.push(tr); if (this.trades.length > 4000) this.trades.splice(0, 1000);
     if (!b || !this.book) return;
     const c = this.cfg, f = this.modes.fan;
     // FANTASY: first in line at the touch; the whole trade (up to our size) is ours, at our quote, plus a rebate.
     {
       const q = Math.min(c.lot, tr.qty), px = tr.side === "buy" ? b.ask : b.bid, mid = (b.bid + b.ask) / 2;
       const rebate = c.rebateBp / 1e4 * px * q;
-      this.fill(f, "fan", tr.t, tr.side === "buy" ? "SELL" : "BUY", px, q, mid, "first in line", rebate);
+      this.fill(f, "fan", tr.t, tr.side === "buy" ? "SELL" : "BUY", px, q, mid, "first in queue", rebate, "MAKER");
       f.cash += f.inv * mid; f.inv = 0; // flattened at mid instantly
     }
     this.moveBook(tr);
+    this.record(tr.t);
     this.realisticTrade(tr);
   }
 
@@ -196,7 +397,8 @@ export class MarketSim {
       if (tr.px < q.bid - eps) n = Math.min(q.remBid, tr.qty);
       else if (tr.px <= q.bid + eps) { n = Math.min(q.remBid, Math.max(0, tr.qty - q.qBid)); q.qBid = Math.max(0, q.qBid - tr.qty); }
       if (n > 0) {
-        this.realFill("BUY", q.bid, n, tr.t, mid, tr.px < q.bid - eps ? "picked off: price ran through our quote" : "our turn in line");
+        const swept = tr.px < q.bid - eps;
+        this.fill(this.modes.real, "real", tr.t, "BUY", q.bid, n, mid, swept ? "picked off" : "queue filled", -c.makerBp / 1e4 * q.bid * n, swept ? "PICKED" : "MAKER");
         q.remBid -= n; if (q.remBid <= 1e-12) { q.bid = null; q.bidFree = tr.t + c.latency * 1000; }
       }
     }
@@ -205,13 +407,11 @@ export class MarketSim {
       if (tr.px > q.ask + eps) n = Math.min(q.remAsk, tr.qty);
       else if (tr.px >= q.ask - eps) { n = Math.min(q.remAsk, Math.max(0, tr.qty - q.qAsk)); q.qAsk = Math.max(0, q.qAsk - tr.qty); }
       if (n > 0) {
-        this.realFill("SELL", q.ask, n, tr.t, mid, tr.px > q.ask + eps ? "picked off: price ran through our quote" : "our turn in line");
+        const swept = tr.px > q.ask + eps;
+        this.fill(this.modes.real, "real", tr.t, "SELL", q.ask, n, mid, swept ? "picked off" : "queue filled", -c.makerBp / 1e4 * q.ask * n, swept ? "PICKED" : "MAKER");
         q.remAsk -= n; if (q.remAsk <= 1e-12) { q.ask = null; q.askFree = tr.t + c.latency * 1000; }
       }
     }
-  }
-  private realFill(side: "BUY" | "SELL", px: number, n: number, t: number, mid: number, note: string) {
-    this.fill(this.modes.real, "real", t, side, px, n, mid, note, -this.cfg.makerBp / 1e4 * px * n);
   }
 
   // REALISTIC re-quotes from its delayed view: best bid/ask, skewed away from the side it already holds too much of.
@@ -230,53 +430,143 @@ export class MarketSim {
     if (ask == null) q.ask = null; else if (t < q.askFree) { /* waiting */ } else if (q.ask == null || !same(ask, q.ask, c.tick)) { q.ask = ask; q.qAsk = sizeAt(v.asks, ask, c.tick); q.remAsk = c.lot; }
   }
 
-  // CITADEL-STYLE: fill one retail order at the exchange's best price (plus the app's markup, minus improvement).
-  private retail(o: { t: number; side: "buy" | "sell"; qty: number }) {
-    const b = best(this.book); if (!b) return;
-    const c = this.cfg, s = this.modes.cit, mid = (b.bid + b.ask) / 2;
-    const base = o.side === "buy" ? b.ask + mid * c.retailMarkupBp / 1e4 : b.bid - mid * c.retailMarkupBp / 1e4;
-    const px = base - c.improve * (base - mid);
-    this.fill(s, "cit", o.t, o.side === "buy" ? "SELL" : "BUY", px, o.qty, mid, "retail order", 0);
-    if (Math.abs(s.inv) > c.hedgeAt) {
-      // Hedge on the exchange: cross the spread, pay the taker fee, and slip a little while a slow order travels.
-      const q = Math.abs(s.inv), sell = s.inv > 0, slip = mid * c.volBpSqrtS / 1e4 * Math.sqrt(c.latency);
-      const hpx = sell ? b.bid - slip : b.ask + slip, fee = c.takerBp / 1e4 * hpx * q;
-      s.cash += sell ? hpx * q : -hpx * q; s.cash -= fee; s.inv = 0;
-      const cost = (sell ? mid - hpx : hpx - mid) * q + fee;
-      s.fees -= cost; s.fills++; s.fillTimes.push(o.t);
-      this.push(s, { t: o.t, side: sell ? "SELL" : "BUY", px: hpx, qty: q, note: "hedge on exchange", edge: -cost });
-    }
+  // ---- CITADEL ------------------------------------------------------------------------------------------------
+
+  /** Process CITADEL's orders up to `to` (the market clock minus the horizon, so informed orders can be generated). */
+  private citAdvance(to: number) {
+    const first = this.top.first;
+    if (first == null) return;
+    if (this.citClock == null) { if (to <= first) return; this.citClock = to; this.citMid = this.top.midAt(to); return; }
+    if (to <= this.citClock) return;
+    const H = this.cfg.horizon * 1000;
+    const past = (t: number) => { const a = this.top.midAt(t - 180000), b = this.top.midAt(t); return a && b ? (b / a - 1) * 1e4 : 0; };
+    const fut = (t: number) => { const a = this.top.midAt(t), b = this.top.midAt(t + H); return a != null && b != null ? b - a : null; };
+    for (const o of this.flow.between(this.citClock, to, past, fut)) this.citOrder(o);
+    this.citClock = to;
+    this.resolve("cit", to);
   }
 
-  private fill(s: ModeState, _k: ModeKey, t: number, side: "BUY" | "SELL", px: number, qty: number, mid: number, note: string, fee: number) {
+  /** What CITADEL can see at `asOf` (public for tests). */
+  pastView(asOf: number) { return this.citView(asOf); }
+  private citView(asOf: number) { return new PastView(this.top, this.trades, this.venue, asOf, this.cache); }
+
+  /** CITADEL's mark: inventory revalued as the mid moves (kept separately so the P&L sums reconcile). */
+  private citMark(t: number) {
+    const mid = this.top.midAt(t); if (mid == null) return null;
+    const s = this.modes.cit;
+    if (this.citMid != null) s.cit!.mtm += s.inv * (mid - this.citMid);
+    this.citMid = mid;
+    return mid;
+  }
+
+  private citOrder(o: Order) {
+    const c = this.cfg, s = this.modes.cit, st = s.cit!;
+    this.resolve("cit", o.t);
+    const now = this.top.at(o.t); if (!now) return;
+    const mid = this.citMark(o.t)!;
+    const view = this.citView(o.t - c.latency * 1000);
+    // 2nd-venue basis (its usual gap to Kraken), learned slowly; the lead is today's gap minus that.
+    const vm = view.venueMid(), km = view.mid();
+    if (vm != null && km != null) this.basis = this.basis == null ? vm - km : this.basis + 0.01 * (vm - km - this.basis);
+    const f = citFeatures(o, view, c, this.acct, this.broker, this.basis); if (!f) return;
+    const ref = refQuotes(now.bid, now.ask, c);
+    // Payment for order flow: owed to the broker for every order it sends us, kept or routed.
+    const pfof = BROKERS[o.broker].pfofBp / 1e4 * mid * o.qty;
+    st.orders++; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof;
+    const d = citDecide(o, f, ref, s.inv, c);
+    this.log?.push({ ...o, internal: d.internalize, future: (() => { const b = this.top.midAt(o.t + c.horizon * 1000); return b == null ? null : b - mid; })() });
+    const us: "BUY" | "SELL" = o.side === "buy" ? "SELL" : "BUY";
+    if (!d.internalize) {
+      st.routed++; if (o.informed) st.sharpCaught++; else st.retailRouted++;
+      this.push(s, { t: o.t, side: us, px: o.side === "buy" ? ref.ask : ref.bid, qty: o.qty, note: `${BROKERS[o.broker].name} p${Math.round(d.pSharp * 100)}`, edge: 0, tag: "ROUTED", vsMidBp: 0 });
+      this.pending.cit.push({ t: o.t, due: [c.horizon], side: us, q: o.qty, mid0: mid, kept: 0, acct: o.acct, broker: o.broker, informed: o.informed, internal: false });
+      return;
+    }
+    const px = d.px, q = o.qty, before = s.inv;
+    const gross = (o.side === "buy" ? ref.ask - mid : mid - ref.bid) * q, given = (o.side === "buy" ? ref.ask - px : px - ref.bid) * q, kept = gross - given;
+    s.cash += us === "BUY" ? -px * q : px * q; s.inv += us === "BUY" ? q : -q;
+    st.gross += gross; st.given += given; st.kept += kept; st.internal++; st.internalQty += q;
+    if (Math.sign(before) && Math.sign(before) !== Math.sign(s.inv - before)) st.netted += Math.min(q, Math.abs(before));
+    if (o.informed) st.sharpSlipped++;
+    s.spread += kept; s.notional += mid * q; s.fills++; s.fillTimes.push(o.t); if (s.start == null) s.start = o.t;
+    this.push(s, { t: o.t, side: us, px, qty: q, note: `${BROKERS[o.broker].name} p${Math.round(d.pSharp * 100)}`, edge: kept, tag: o.informed ? "SHARP" : "RETAIL", vsMidBp: (us === "BUY" ? mid - px : px - mid) / mid * 1e4 });
+    this.pending.cit.push({ t: o.t, due: [...MARKOUTS, c.horizon], side: us, q, mid0: mid, kept, acct: o.acct, broker: o.broker, informed: o.informed, internal: true });
+    if (!c.netting) this.hedge(q, us === "BUY", o.t, now, mid);
+    else if (Math.abs(s.inv) > c.hedgeAt) this.hedge(Math.abs(s.inv) - c.hedgeAt / 2, s.inv > 0, o.t, now, mid);
+  }
+
+  // Cross the venue to lay off inventory: half the spread, the taker fee, and slippage while the order travels.
+  private hedge(q: number, sell: boolean, t: number, now: { bid: number; ask: number }, mid: number) {
+    const c = this.cfg, s = this.modes.cit, st = s.cit!, slip = mid * c.volBpSqrtS / 1e4 * Math.sqrt(c.latency);
+    const hpx = sell ? now.bid - slip : now.ask + slip, fee = c.takerBp / 1e4 * hpx * q;
+    s.cash += sell ? hpx * q : -hpx * q; s.cash -= fee; s.inv += sell ? -q : q;
+    const cost = (sell ? mid - hpx : hpx - mid) * q + fee;
+    st.hedgeCost += cost; st.hedgeVol += q; s.fees -= cost;
+    this.push(s, { t, side: sell ? "SELL" : "BUY", px: hpx, qty: q, note: "lay off on venue", edge: -cost, tag: "HEDGE", vsMidBp: -cost / (mid * q) * 1e4 });
+  }
+
+  // ---- shared ---------------------------------------------------------------------------------------------------
+
+  // Markouts: once a fill is h seconds old, score (mid then − mid at fill) for us. CITADEL also learns which accounts
+  // and brokers were right, from its horizon markout (kept or routed), only once that window has passed.
+  private resolve(k: ModeKey, now: number) {
+    const list = this.pending[k]; if (!list.length) return;
+    const s = this.modes[k], H = this.cfg.horizon;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      p.due = p.due.filter(h => {
+        if (p.t + h * 1000 > now) return true;
+        const m1 = this.top.midAt(p.t + h * 1000); if (m1 == null) return false;
+        const mk = (m1 - p.mid0) * (p.side === "BUY" ? 1 : -1);
+        const j = MARKOUTS.indexOf(h);
+        if (j >= 0 && p.internal) { s.mk[j] += mk * p.q; s.mkN[j] += p.mid0 * p.q; }
+        if (k === "cit" && h === H) {
+          const avg = this.citView(now).avgMove(H) || 1, bad = -mk / avg;
+          if (p.acct != null) { const a = this.acct.get(p.acct) ?? { n: 0, bad: 0 }; a.n++; a.bad += bad; this.acct.set(p.acct, a); }
+          if (p.broker != null) { this.broker[p.broker].n++; this.broker[p.broker].bad += bad; }
+          if (p.internal) { s.resolved++; if (p.kept + mk * p.q > 0) s.wins++; if (p.informed && mk < 0) s.cit!.lostSharp += mk * p.q; }
+        } else if (k !== "cit" && j === MARKOUTS.length - 1) { s.resolved++; if (p.kept + mk * p.q > 0) s.wins++; }
+        return false;
+      });
+    }
+    this.pending[k] = list.filter(p => p.due.length);
+  }
+
+  private fill(s: ModeState, k: ModeKey, t: number, side: "BUY" | "SELL", px: number, qty: number, mid: number, note: string, fee: number, tag: Tag) {
     if (!(qty > 0)) return;
     s.cash += side === "BUY" ? -px * qty : px * qty; s.inv += side === "BUY" ? qty : -qty; s.cash += fee;
     const edge = (side === "BUY" ? mid - px : px - mid) * qty;
     if (edge >= 0) s.spread += edge; else s.adverse += edge;
-    s.fees += fee; s.fills++; s.fillTimes.push(t);
-    if (edge + fee > 0) s.wins++;
+    s.fees += fee; s.fills++; s.fillTimes.push(t); s.notional += mid * qty;
     if (s.start == null) s.start = t;
-    this.push(s, { t, side, px, qty, note, edge: edge + fee });
+    this.pending[k].push({ t, due: [...MARKOUTS], side, q: qty, mid0: mid, kept: edge + fee, internal: true });
+    this.push(s, { t, side, px, qty, note, edge: edge + fee, tag, vsMidBp: edge / (mid * qty) * 1e4 });
   }
   private push(s: ModeState, f: Fill) { s.feed.unshift(f); if (s.feed.length > FEED_MAX) s.feed.pop(); }
 
-  // Mark every inventory at the current mid and record a P&L point.
+  // Mark every inventory and record a P&L point. CITADEL marks at its own (delayed) clock.
   private mark() {
     const mid = midOf(this.book), t = this.clock;
     if (mid == null || t == null) return;
     for (const k of MODE_KEYS) {
-      const s = this.modes[k];
-      s.pnl = s.cash + s.inv * mid;
-      if (s.start == null) s.start = t;
-      s.hist.push({ t, v: s.pnl }); if (s.hist.length > HIST_MAX) s.hist.shift();
-      const cut = t - 10000; while (s.fillTimes.length && s.fillTimes[0] < cut) s.fillTimes.shift();
+      const s = this.modes[k], at = k === "cit" ? this.citClock : t;
+      if (at == null) continue;
+      const m = k === "cit" ? this.citMark(at) : mid; if (m == null) continue;
+      s.pnl = s.cash + s.inv * m;
+      if (s.start == null) s.start = at;
+      s.hist.push({ t: at, v: s.pnl }); if (s.hist.length > HIST_MAX) s.hist.shift();
+      const cut = at - 10000; while (s.fillTimes.length && s.fillTimes[0] < cut) s.fillTimes.shift();
     }
   }
 
+  /** The mid each book is marked at (CITADEL's is `horizon` behind). */
+  markMid(k: ModeKey) { return k === "cit" ? (this.citClock != null ? this.top.midAt(this.citClock) : null) : midOf(this.book); }
   /** Fills per second over the last 10 seconds of data. */
   fps(k: ModeKey) { return this.modes[k].fillTimes.length / 10; }
   /** P&L pace per hour since the mode started. */
-  pace(k: ModeKey) { const s = this.modes[k], h = (this.clock ?? 0) - (s.start ?? this.clock ?? 0); return h > 5000 ? s.pnl / (h / 36e5) : 0; }
+  pace(k: ModeKey) { const s = this.modes[k], now = (k === "cit" ? this.citClock : this.clock) ?? 0, h = now - (s.start ?? now); return h > 5000 ? s.pnl / (h / 36e5) : 0; }
+  /** Markout at MARKOUTS[j] in bp of notional (positive = the price moved our way after we traded). */
+  markoutBp(k: ModeKey, j: number) { const s = this.modes[k]; return s.mkN[j] > 0 ? s.mk[j] / s.mkN[j] * 1e4 : null; }
 }
 
 /**
