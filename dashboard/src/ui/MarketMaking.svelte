@@ -65,6 +65,16 @@
   });
   let histSince = $derived($sumStore.data?.since ? new Date($sumStore.data.since) : null);
 
+  // Desk: the crypto screen (three simulators on Kraken BTC-USD) or the US-stock wholesaler (server only, on the
+  // stock bot's IEX quotes; wholesale.rs). ?desk=us|crypto overrides the remembered choice.
+  const DESK_KEY = "tl-mm-desk";
+  const qd = new URLSearchParams(location.search).get("desk");
+  let desk: "crypto" | "us" = $state(qd === "us" || qd === "crypto" ? qd : (() => { try { return localStorage.getItem(DESK_KEY) === "us" ? "us" : "crypto"; } catch { return "crypto"; } })());
+  function pickDesk(x: "crypto" | "us") { desk = x; try { localStorage.setItem(DESK_KEY, x); } catch { /* private window */ } }
+  let hUs = $derived(histSrc("citadel_us", range).store);
+  let us = $derived(($sumStore.data?.books?.citadel_us ?? null) as any);
+  let usHist = $derived(desk === "us" ? (($hUs.data?.points || []) as [number, number][]).map(([t, v]) => ({ t, v })) : []);
+
   const q = new URLSearchParams(location.search).get("lat");
   const initX = q != null && isFinite(+q) ? Math.max(0, Math.min(5, +q)) : 0.4; // ≈40 ms: about our real speed
   let latX = $state(initX), feeSel = $state("auto"), refSel = $state("3"), info = $state(false);
@@ -241,6 +251,45 @@
     ];
   }
 
+  const cents = (x: number | null | undefined, d = 2, signed = false) => x == null || !isFinite(x) ? "—" : (signed ? (x > 0 ? "+" : x < 0 ? "−" : "") : x < 0 ? "−" : "") + Math.abs(x).toFixed(d);
+  const share = (x: number | null | undefined) => x == null ? "—" : (x * 100).toFixed(1) + "%";
+  const n0 = (x: number) => Math.round(x).toLocaleString("en-US");
+  // The stock wholesaler's Rule 605/606-style figures (all-time sums from the server).
+  function usRows(a: any): Row[] {
+    const mk: Row[] = (a.markout_bp as (number | null)[]).map((x, j) => [`MKOUT ${[1, 5, 30, 60][j]}s bp`, bp(x), tone(x),
+      `Average price move ${[1, 5, 30, 60][j]} s after our fills, in basis points of the fill price. Negative = adverse selection.`]);
+    return [
+      ["ORDERS RECV", n0(a.orders), "", "Customer orders brokers sent us."],
+      ["INTERNALIZED", share(a.int_pct), "", "Orders we filled ourselves (share of orders received); the rest went to an exchange."],
+      ["SHARES EXEC", n0(a.shares), "", "Shares we executed as principal."],
+      ["SHARE INT %", share(a.int_share_pct), "", "Shares internalized ÷ shares received (big sharp orders are routed, so this is lower)."],
+      ["ROUTED OUT", n0(a.routed), "", "Orders the toxicity model sent to an exchange."],
+      ["SHARP CAUGHT", `${n0(a.sharp_caught)} / ${n0(a.sharp_caught + a.sharp_slipped)}`, "", "Informed orders routed away vs all informed orders (the simulator knows which were informed; the model doesn't)."],
+      ["PI ¢/SH", cents(a.pi_c_sh, 3), "", "Price improvement per share executed: how much better than the quote customers got."],
+      ["PI $/ORDER", a.pi_per_order == null ? "—" : "$" + a.pi_per_order.toFixed(3), "", "Average price improvement per internalized order."],
+      ["PI bp", bp(a.pi_bp, 3), "", "Price improvement as basis points of the dollars traded."],
+      ["E/Q", a.eq == null ? "—" : a.eq.toFixed(3), "", "Effective spread ÷ quoted spread (Rule 605). Below 1 = customers paid less than the quoted spread."],
+      ["PFOF ¢/SH", cents(a.pfof_c_sh, 3), "", "Payment for order flow per share received."],
+      ["PFOF PAID", money(-a.pfof), "down", "Paid to brokers for every share they send, filled here or not."],
+      ["CAPTURE ¢/SH", cents(a.capture_c_sh, 3, true), tone(a.capture_c_sh), "Edge vs the mid at each fill, per share (after price improvement)."],
+      ["NET ¢/SH", cents(a.net_c_sh, 3, true), tone(a.net_c_sh), "Net P&L per share executed, after PFOF, hedging and inventory moves."],
+      ["HEDGE COST", money(-a.hedge_cost), "down", "Crossing spreads to trim names and hedge beta with SPY, plus 0.3¢/share taker fees, plus the close-out."],
+      ["HEDGED SH", n0(a.hedge_vol), "", "Shares traded on exchanges to lay off risk."],
+      ["NETTED SH", n0(a.netted), "", "Customer buys offset against customer sells in the same name: risk that never needed a hedge."],
+      ["INV MTM", money(a.mtm), tone(a.mtm), "Gain or loss from price moves on the inventory we held."],
+      ["LOST TO SHARP", money(a.lost_sharp), tone(a.lost_sharp), "What informed orders that slipped through cost us."],
+      ["WIN RATE 30s", share(a.win_rate)],
+      ...mk,
+      ["ODD LOTS", share(a.odd_lot_pct), "", "Orders under 100 shares (most retail orders today)."],
+      ["LIMIT ORDERS", share(a.limit_pct), "", "Marketable limit orders; the rest are market orders."],
+    ];
+  }
+  const DIFF_US = ["Customer orders are synthetic (real wholesalers receive millions of real retail orders a day)",
+    "Quotes are IEX only (~3% of volume), not the full NBBO: the reference spread is capped at max(1¢, 2bp) around IEX's latest print",
+    "No options, a large part of real retail wholesaling", "30 names, not ~8,000; real scale is billions of shares a day",
+    "Infrastructure: microsecond systems, colocation, custom hardware", "Toxicity and fair-value models are simple hand-set formulas; hedges use rough fixed betas",
+    "Regulation (best execution, Rule 605/606, capital) appears only as the reporting format"];
+
   // P&L line on a canvas: green above zero, red below.
   function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number }) {
     const draw = (a: typeof arg) => {
@@ -271,6 +320,16 @@
 <div class="mm-head">
   <div class="name">TRADING LAB</div>
   <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
+  <div class="mm-span" title="Which desk: the crypto book (Kraken BTC-USD) or the simulated US-stock wholesaler (IEX quotes)">
+    <button class:on={desk === "crypto"} onclick={() => pickDesk("crypto")}>CRYPTO · BTC-USD</button><button class:on={desk === "us"} onclick={() => pickDesk("us")}>US STOCKS</button></div>
+  {#if desk === "us"}
+    <div class="mm-rng" title="P&L chart range"><span>RANGE</span>{#each RANGES as r}<button class:on={range === r} onclick={() => (range = r)}>{r}</button>{/each}</div>
+    <div title="When the stock wholesaler started keeping history"><span>SINCE</span><b>{us?.since ? `${et(new Date(us.since)).date.slice(5)} ${et(new Date(us.since)).hm}` : "—"}</b></div>
+    <div title="US market session"><span>MKT</span><b class={us?.live?.market_open ? "up" : "dim"}>{us ? (us.live.market_open ? "OPEN" : "CLOSED") : "—"}</b></div>
+    <div title="The stock bot's IEX websocket (trades and quotes for 30 names)"><span>FEED</span><b class={us?.live?.stream_live ? "up" : "dim"}>{us?.live?.stream_live ? "IEX ●" : "OFF"}</b></div>
+    <div title="The desk runs this far behind live so the simulator can create informed orders; decisions never see ahead"><span>LAG</span><b>T−{us?.live?.lag_s ?? 12}s</b></div>
+    <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>US WHOLESALER</span></div>
+  {:else}
   <div><span>BTC-USD</span><b>KRAKEN</b></div>
   <div class="mm-span" title={simApi === "ok" ? "LIVE SESSION: this window's own run (resets on reload). ALL TIME: the same simulators running 24/7 on the server with fixed settings." : "ALL TIME needs the server simulators (not deployed yet)."}>
     <button class:on={span === "session"} onclick={() => pickSpan("session")}>LIVE SESSION</button><button class:on={span === "all"} disabled={simApi !== "ok"} onclick={() => pickSpan("all")}>ALL TIME</button></div>
@@ -290,15 +349,79 @@
   <div title="Coinbase's live ticker, used by CITADEL as a lead signal for fair value (fast firms watch other venues). Only with the live Kraken book."><span>2ND VENUE</span><b class={venue === "live" ? "up" : "dim"}>{venue === "live" ? "CB ●" : venue === "connecting" ? "CB …" : "OFF"}</b></div>
   <div><button class="reset" onclick={reset}>RESET</button></div>
   {/if}
+  {/if}
   <div class="grow"></div>
-  <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"}</b></div>
+  {#if desk === "us"}
+    <div title="The desk's simulated clock (now: {et($now).hms} ET)"><span>DESK</span><b>{us?.live?.clock ? et(new Date(us.live.clock)).hms : "—"}</b></div>
+  {:else}
+    <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"}</b></div>
+  {/if}
 </div>
-{#if source === "demo"}
+{#if desk === "us"}
+  {#if !us}
+    <div class="mm-banner"><b>US WHOLESALER NOT DEPLOYED YET</b> this release has no stock wholesaler · switch to CRYPTO · BTC-USD</div>
+  {:else if !us.live.market_open}
+    <div class="mm-banner"><b>MARKET CLOSED</b> desk flat · resumes at the open · all-time history below</div>
+  {:else if !us.live.stream_live}
+    <div class="mm-banner"><b>FEED DOWN</b> IEX stream quiet · desk paused</div>
+  {/if}
+{:else if source === "demo"}
   <div class="mm-banner" title={feedErr}><b>DEMO FEED</b> live book not deployed · synthetic prices · switches to Kraken automatically</div>
 {:else if source === "live" && stale}
   <div class="mm-banner"><b>BOOK STALE</b> no update in the last few seconds · simulators paused</div>
 {/if}
 
+{#if desk === "us"}
+<div class="mm-main mm-us">
+  <section class="mm-p">
+    <h2 class="mm-h2" title="All-time per name, most shares first">BY SYMBOL<span class="r">ALL TIME · {us?.symbols?.length ?? 0} NAMES</span></h2>
+    <div class="mm-sym">
+      <div class="hd"><span>SYM</span><span title="Shares executed">SHARES</span><span title="Orders internalized ÷ received">INT%</span><span title="Price improvement, cents per share">PI ¢/SH</span>
+        <span title="Effective ÷ quoted spread">E/Q</span><span title="Net P&L per share, cents (excludes the portfolio's SPY hedge)">NET ¢/SH</span><span>P&L</span><span title="Live inventory, shares">INV</span></div>
+      {#each us?.symbols ?? [] as r (r.sym)}
+        <div><span class="hi">{r.sym}</span><span>{n0(r.shares)}</span><span>{share(r.int_pct)}</span><span>{cents(r.pi_c_sh, 3)}</span><span>{r.eq == null ? "—" : r.eq.toFixed(2)}</span>
+          <span class={tone(r.net_c_sh)}>{cents(r.net_c_sh, 2, true)}</span><span class={tone(r.pnl)}>{money(r.pnl)}</span><span title={r.inv ? big(r.inv_usd) : ""}>{r.inv ? (r.inv > 0 ? "+" : "−") + n0(Math.abs(r.inv)) : "0"}</span></div>
+      {:else}
+        <div><span class="dim">no customer orders yet</span></div>
+      {/each}
+    </div>
+  </section>
+  {#if us}{@const a = us.all}{@const L = us.live}
+  <section class="mm-mode">
+    <h2 class="mm-h2" title="A retail wholesaler on US stocks: pay brokers for their customers' orders, fill them at the quote or better in $0.0001 steps, route the sharp ones to an exchange, net buyers against sellers, hedge the rest with SPY, go home flat. Quotes are real (IEX); customer orders are simulated."><i style="background:var(--cit)"></i>CITADEL<span class="r">WHOLESALER · US EQUITIES · IEX</span></h2>
+    <div class="mm-pnl"><b class={a.pnl >= 0 ? "up" : "down"}>{money(a.pnl)}</b><span>ALL-TIME P&L</span>
+      <span class="pace" title="Today (since midnight ET) and the average P&L per day since history began"><span>TODAY</span> <b class={tone(us.today.pnl)}>{money(us.today.pnl)}</b> · {us.pace_day != null ? money(us.pace_day) : "—"}/DAY</span></div>
+    <div class="mm-chart"><canvas use:chart={{ hist: usHist, v: $sumStore.at }}></canvas></div>
+    <div class="mm-stats">
+      {#each usRows(a) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}
+    </div>
+    <div class="mm-inv">
+      <div class="l"><span>GROSS INV</span><b class="hi">{big(L.inv_usd)}</b><span title="Beta-weighted dollar delta, in SPY-equivalent dollars">β-Δ</span><b>{(L.beta_delta < 0 ? "−" : "") + big(L.beta_delta)}</b>
+        <span title="SPY shares held as the portfolio hedge">SPY HEDGE</span><b>{(L.hedge_spy > 0 ? "+" : L.hedge_spy < 0 ? "−" : "") + n0(Math.abs(L.hedge_spy))}</b><span title="|β-Δ| ÷ {big(L.port_limit)}">PORT {Math.round(L.port_util * 100)}%</span></div>
+      <div class="g"><b style="width:{L.port_util * 100}%;background:{L.port_util > .8 ? 'var(--down)' : L.port_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></div>
+      <div class="l" style="margin-top:4px"><span>ORDERS / S</span><b>{L.orders_per_s.toFixed(1)}</b><span>SESSION</span><b class={tone(L.session_pnl)}>{money(L.session_pnl)}</b><span title="Largest single-name position ÷ {big(L.sym_limit)}">NAME {Math.round(L.name_util * 100)}%</span></div>
+      <div class="g"><b style="width:{L.name_util * 100}%;background:{L.name_util > .8 ? 'var(--down)' : L.name_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></div>
+    </div>
+  </section>
+  <section class="mm-mode">
+    <h2 class="mm-h2 dimh" title="FANTASY and REALISTIC quote on an exchange's order book; they run on the crypto desk">FANTASY · REALISTIC<span class="r">CRYPTO DESK ONLY</span></h2>
+    <h2 class="mm-h2">BROKERS<span class="r">PFOF · PI TARGET</span></h2>
+    <div class="mm-brk">{#each us.brokers as b}<div><span>{b.name}</span><span title="Payment for order flow per share">{(b.pfof * 100).toFixed(2)}¢/SH</span><span title="Price improvement target, share of the quoted spread">{Math.round(b.pi_frac * 100)}% SPRD</span></div>{/each}</div>
+    <h2 class="mm-h2">BLOTTER<span class="r">NEWEST FIRST · OUR SIDE</span></h2>
+    <div class="mm-blot mm-ublot">
+      <div class="hd"><span>TIME</span><span>SYM</span><span>SIDE</span><span>QTY</span><span>PX</span><span title="Price improvement, cents per share">PI ¢</span><span>TAG</span></div>
+      {#each us.feed as f}
+        <div title={f.broker ? `${f.broker}${f.vs_mid_bp != null ? ` · ${bp(f.vs_mid_bp)}bp vs mid` : ""}` : "exchange hedge"}><span class="dim">{hms(f.t)}</span><span class="hi">{f.sym}</span><span class={f.side === "BUY" ? "up" : "down"}>{f.side}</span>
+          <span>{n0(f.qty)}</span><span class="hi">{f.px.toFixed(4)}</span><span>{f.pi == null ? "—" : f.pi.toFixed(2)}</span><span style="color:{TAG_COLOR[f.tag as Tag] ?? 'var(--dim)'}">{f.tag}</span></div>
+      {/each}
+    </div>
+  </section>
+  {:else}
+  <section class="mm-mode"><div class="mm-pnl"><span>waiting for the server wholesaler…</span></div></section>
+  <section class="mm-mode"></section>
+  {/if}
+</div>
+{:else}
 <div class="mm-main">
   <section class="mm-p">
     <h2 class="mm-h2">BOOK<span class="r">BTC-USD · 25 LVL</span></h2>
@@ -354,13 +477,16 @@
     {/each}
   </div>
 </div>
+{/if}
 
 <div class="mm-status">
-  <div>F FANTASY · R REALISTIC quote · CITADEL fills off-exchange</div>
+  {#if desk === "us"}<div>PI = price improvement · E/Q = effective ÷ quoted spread · CITADEL fills off-exchange</div>
+  {:else}<div>F FANTASY · R REALISTIC quote · CITADEL fills off-exchange</div>{/if}
   <div>1bp = 0.01%</div>
-  <div title="Book snapshots arrive about once a second; trades carry exchange timestamps. Sub-second latencies are approximate.">BOOK ~1/s · TRADES EXCH-TS</div>
+  {#if desk === "us"}<div title="Real IEX quotes and prints; the NBBO is approximated (IEX only)">QUOTES IEX · NBBO PROXY</div>
+  {:else}<div title="Book snapshots arrive about once a second; trades carry exchange timestamps. Sub-second latencies are approximate.">BOOK ~1/s · TRADES EXCH-TS</div>{/if}
   <div class="info"><button onclick={() => (info = !info)} title="What's still different from real Citadel">ⓘ vs real Citadel</button>
-    {#if info}<div class="pop"><b>STILL DIFFERENT FROM REAL CITADEL</b>{#each DIFF as d}<span>· {d}</span>{/each}</div>{/if}</div>
+    {#if info}<div class="pop"><b>STILL DIFFERENT FROM REAL CITADEL{desk === "us" ? " · US STOCKS" : " · CRYPTO"}</b>{#each desk === "us" ? DIFF_US : DIFF as d}<span>· {d}</span>{/each}</div>{/if}</div>
   <div class="grow"></div>
   <div>SIMULATED ONLY · NO ORDERS</div>
 </div>

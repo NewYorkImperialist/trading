@@ -98,3 +98,19 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
 .mm-speed button:first-child { border-left: 0; }
 .mm-pnl .pace span { color: var(--dim); }
 .mm-pnl .pace b { font-size: 1em; }
+
+/* US STOCKS desk: per-symbol table · wholesaler column · brokers + blotter */
+.mm-main.mm-us { grid-template-columns: clamp(460px, 31vw, 600px) minmax(0, 1fr) minmax(0, 1fr); }
+.mm-sym { flex: 1; overflow: auto; min-height: 0; }
+.mm-sym div { display: grid; grid-template-columns: 6ch 1fr 7ch 8ch 6ch 9ch 1fr 7ch; gap: 6px; padding: 0 10px; height: 17px; align-items: center; white-space: nowrap; }
+.mm-sym div span:nth-child(n+2) { text-align: right; }
+.mm-sym .hd { color: var(--dim); border-bottom: 1px solid var(--rule); background: var(--bar); height: 18px; position: sticky; top: 0; }
+.mm-sym div:not(.hd):hover { background: #111; }
+.mm-h2.dimh { color: var(--dim); }
+.mm-brk { flex: none; padding: 2px 0 4px; border-bottom: 1px solid var(--grid); }
+.mm-brk div { display: grid; grid-template-columns: 1fr 10ch 9ch; padding: 0 10px; height: 17px; }
+.mm-brk div span:nth-child(n+2) { text-align: right; }
+.mm-blot.mm-ublot div { grid-template-columns: 11ch 5ch 4.5ch 1fr 10ch 6ch 7ch; }
+.mm-blot.mm-ublot div span:nth-child(n+4):nth-child(-n+6) { text-align: right; }
+.mm-blot.mm-ublot div span:nth-child(3) { text-align: left; }
+@media (max-width: 1100px) { .mm-main.mm-us { grid-template-columns: 1fr; } .mm-sym { height: 360px; flex: none; } }

@@ -25,6 +25,7 @@ mod intraday;
 mod mm;
 mod mmsim;
 mod stream;
+mod wholesale;
 const PAPER: &str = "https://paper-api.alpaca.markets";
 const DATA: &str = "https://data.alpaca.markets";
 struct PidGuard(String);
@@ -1246,6 +1247,8 @@ async fn main() -> Result<()> {
     if mode == "day" {
         if let (Ok(k), Ok(sec)) = (std::env::var("APCA_API_KEY_ID"), std::env::var("APCA_API_SECRET_KEY")) {
             stream::spawn(a.feed.clone(), a.cfg.universe.clone(), (k, sec));
+            // Simulated retail wholesaler (MARKET MAKING → US STOCKS) on the same stream's ticks; no orders.
+            wholesale::start(a.feed.clone(), a.cfg.universe.iter().take(stream::MAX_SYMBOLS).cloned().collect());
         }
     }
     let worker = a.clone();

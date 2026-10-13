@@ -1546,6 +1546,10 @@ fn summary(rt: &Shared, db_path: &str) -> Value {
             "feed": feed,
         }));
     }
+    // The simulated US-stock wholesaler (wholesale.rs), when the day service runs it.
+    if let Some(us) = crate::wholesale::summary(db.as_ref()) {
+        books.insert(crate::wholesale::KEY.to_string(), us);
+    }
     json!({
         "product": PRODUCT, "simulated": true, "since": iso(first), "started": r.started.to_rfc3339(),
         "updated": r.last_feed.and_then(iso), "book_live": r.book_live,
@@ -1575,7 +1579,8 @@ pub fn downsample(pts: Vec<(i64, f64)>, max: usize) -> Vec<(i64, f64)> {
 
 fn history(rt: &Shared, db_path: &str, q: HistQuery) -> axum::response::Response {
     let book = q.book.unwrap_or_else(|| "citadel".into());
-    if !BOOKS.iter().any(|b| b.0 == book) {
+    let us = book == crate::wholesale::KEY;
+    if !us && !BOOKS.iter().any(|b| b.0 == book) {
         return (axum::http::StatusCode::NOT_FOUND, Json(json!({"error": format!("unknown book {book}")}))).into_response();
     }
     let range = q.range.unwrap_or_else(|| "1D".into()).to_uppercase();
@@ -1607,9 +1612,10 @@ fn history(rt: &Shared, db_path: &str, q: HistQuery) -> axum::response::Response
         }
     }
     // The live value as the last point.
-    if let Some((_, tot)) = cumulative(&rt.lock().unwrap()).into_iter().find(|x| x.0 == book) {
+    let live = if us { crate::wholesale::live_pnl() } else { cumulative(&rt.lock().unwrap()).into_iter().find(|x| x.0 == book).map(|x| x.1.pnl) };
+    if let Some(pnl) = live {
         if pts.last().is_none_or(|p| p.0 < now) {
-            pts.push((now, tot.pnl));
+            pts.push((now, pnl));
         }
     }
     let pts = downsample(pts, MAX_POINTS);

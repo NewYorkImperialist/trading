@@ -17,8 +17,18 @@ pub const MAX_SYMBOLS: usize = 30;
 const QUOTE_SECONDS: i64 = 15;
 const MAX_SPREAD: f64 = 0.005;
 
+/// Raw trade/quote ticks with sizes, kept only when a consumer turned the tap on (the simulated stock wholesaler in
+/// wholesale.rs). Bounded; the consumer drains it about once a second.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tick {
+    Trade { sym: String, t: f64, px: f64, size: f64 },
+    Quote { sym: String, t: f64, bid: f64, ask: f64, bid_size: f64, ask_size: f64 },
+}
+const TAP_MAX: usize = 50_000;
+
 #[derive(Default)]
 struct State {
+    tap: Option<std::collections::VecDeque<Tick>>,
     trades: HashMap<String, (f64, DateTime<Utc>)>,
     quotes: HashMap<String, (f64, f64, DateTime<Utc>)>,
     bars: HashMap<String, Value>,
@@ -34,8 +44,8 @@ pub struct Feed(Mutex<State>);
 /// One parsed stream message. Alpaca sends JSON arrays of these objects.
 #[derive(Debug, PartialEq)]
 pub enum Msg {
-    Trade { sym: String, price: f64, time: DateTime<Utc> },
-    Quote { sym: String, bid: f64, ask: f64, time: DateTime<Utc> },
+    Trade { sym: String, price: f64, size: f64, time: DateTime<Utc> },
+    Quote { sym: String, bid: f64, ask: f64, bid_size: f64, ask_size: f64, time: DateTime<Utc> },
     Bar { sym: String, bar: Value },
     Connected,
     Authenticated,
@@ -50,11 +60,11 @@ pub fn parse(text: &str) -> Vec<Msg> {
         let time = || m["t"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
         match m["T"].as_str() {
             Some("t") => match (m["p"].as_f64(), time()) {
-                (Some(price), Some(time)) if price > 0. => Msg::Trade { sym: sym(), price, time },
+                (Some(price), Some(time)) if price > 0. => Msg::Trade { sym: sym(), price, size: m["s"].as_f64().unwrap_or(0.), time },
                 _ => Msg::Other,
             },
             Some("q") => match (m["bp"].as_f64(), m["ap"].as_f64(), time()) {
-                (Some(bid), Some(ask), Some(time)) => Msg::Quote { sym: sym(), bid, ask, time },
+                (Some(bid), Some(ask), Some(time)) => Msg::Quote { sym: sym(), bid, ask, bid_size: m["bs"].as_f64().unwrap_or(0.), ask_size: m["as"].as_f64().unwrap_or(0.), time },
                 _ => Msg::Other,
             },
             Some("b") => Msg::Bar { sym: sym(), bar: json!({"t":m["t"],"o":m["o"],"h":m["h"],"l":m["l"],"c":m["c"],"v":m["v"]}) },
@@ -81,19 +91,44 @@ impl Feed {
         let mut s = self.0.lock().unwrap();
         s.last_message = Some(now);
         for m in msgs {
+            if let Some(tap) = s.tap.as_mut() {
+                let ms = |t: &DateTime<Utc>| t.timestamp_micros() as f64 / 1000.;
+                let tick = match &m {
+                    Msg::Trade { sym, price, size, time } => Some(Tick::Trade { sym: sym.clone(), t: ms(time), px: *price, size: *size }),
+                    Msg::Quote { sym, bid, ask, bid_size, ask_size, time } =>
+                        Some(Tick::Quote { sym: sym.clone(), t: ms(time), bid: *bid, ask: *ask, bid_size: *bid_size, ask_size: *ask_size }),
+                    _ => None,
+                };
+                if let Some(x) = tick {
+                    if tap.len() >= TAP_MAX { tap.pop_front(); }
+                    tap.push_back(x);
+                }
+            }
             match m {
-                Msg::Trade { sym, price, time } => {
+                Msg::Trade { sym, price, time, .. } => {
                     // Out-of-order prints never move the latest price backwards in time.
                     if s.trades.get(&sym).is_none_or(|(_, t)| *t <= time) {
                         s.trades.insert(sym, (price, time));
                     }
                 }
-                Msg::Quote { sym, bid, ask, time } => { s.quotes.insert(sym, (bid, ask, time)); }
+                Msg::Quote { sym, bid, ask, time, .. } => { s.quotes.insert(sym, (bid, ask, time)); }
                 Msg::Bar { sym, bar } => { s.bars.insert(sym, bar); }
                 Msg::Error { code, msg } => s.error = Some(format!("{code} {msg}")),
                 _ => {}
             }
         }
+    }
+
+    /// Start keeping raw ticks for `take_ticks` (off by default, so the trading path pays nothing for it).
+    pub fn enable_tap(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.tap.get_or_insert_with(Default::default);
+    }
+
+    /// Drain the raw ticks collected since the last call (empty unless the tap is on).
+    pub fn take_ticks(&self) -> Vec<Tick> {
+        let mut s = self.0.lock().unwrap();
+        s.tap.as_mut().map(|t| t.drain(..).collect()).unwrap_or_default()
     }
 
     fn set_connected(&self, on: bool) {
@@ -229,8 +264,8 @@ mod tests {
             {"T":"q","S":"AAPL","bx":"V","bp":126.5,"bs":2,"ax":"V","ap":126.6,"as":3,"t":"2026-10-13T15:51:44.3Z","c":["R"],"z":"C"},
             {"T":"b","S":"SPY","o":580.1,"h":580.4,"l":580.0,"c":580.3,"v":1200,"t":"2026-10-13T15:51:00Z","n":40,"vw":580.2},
             {"T":"subscription","trades":["AAPL"]},{"T":"t","S":"BAD","p":0,"t":"2026-10-13T15:51:44Z"}]"#);
-        assert_eq!(m[0], Msg::Trade { sym: "AAPL".into(), price: 126.55, time: t("2026-10-13T15:51:44.208123456Z") });
-        assert_eq!(m[1], Msg::Quote { sym: "AAPL".into(), bid: 126.5, ask: 126.6, time: t("2026-10-13T15:51:44.3Z") });
+        assert_eq!(m[0], Msg::Trade { sym: "AAPL".into(), price: 126.55, size: 1., time: t("2026-10-13T15:51:44.208123456Z") });
+        assert_eq!(m[1], Msg::Quote { sym: "AAPL".into(), bid: 126.5, ask: 126.6, bid_size: 2., ask_size: 3., time: t("2026-10-13T15:51:44.3Z") });
         assert!(matches!(&m[2], Msg::Bar { sym, bar } if sym == "SPY" && bar["c"] == 580.3));
         assert_eq!(m[3], Msg::Other);
         assert_eq!(m[4], Msg::Other);
@@ -269,6 +304,21 @@ mod tests {
         feed.set_connected(true);
         feed.apply(parse(r#"[{"T":"t","S":"X","p":10.0,"t":"2026-10-13T14:59:59Z"},{"T":"t","S":"X","p":9.0,"t":"2026-10-13T14:59:58Z"}]"#), now);
         assert_eq!(feed.trades(&["X".into()], now)["X"]["p"], 10.0);
+    }
+    #[test]
+    fn tap_keeps_sizes_only_when_enabled() {
+        let feed = Feed::default();
+        let now = t("2026-10-13T15:00:00Z");
+        let m = || parse(r#"[{"T":"t","S":"X","p":10.0,"s":250,"t":"2026-10-13T14:59:59Z"},{"T":"q","S":"X","bp":9.99,"bs":3,"ap":10.01,"as":5,"t":"2026-10-13T14:59:59.5Z"}]"#);
+        feed.apply(m(), now);
+        assert!(feed.take_ticks().is_empty(), "tap off by default");
+        feed.enable_tap();
+        feed.apply(m(), now);
+        let ticks = feed.take_ticks();
+        assert_eq!(ticks.len(), 2);
+        assert!(matches!(&ticks[0], Tick::Trade { size, .. } if *size == 250.));
+        assert!(matches!(&ticks[1], Tick::Quote { bid_size, ask_size, .. } if *bid_size == 3. && *ask_size == 5.));
+        assert!(feed.take_ticks().is_empty(), "drained");
     }
     #[test]
     fn quote_must_be_fresh_and_tight() {
