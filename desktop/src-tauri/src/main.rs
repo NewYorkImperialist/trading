@@ -1,6 +1,7 @@
 // Trading Lab: two native windows (Terminal, Aux) around the Paper Lab dashboards served from Fly
 // through `fly proxy`. The app reuses an existing tunnel on 127.0.0.1:8080 or starts one, shows a
-// local status page while the dashboard is unreachable, and remembers each window's place.
+// local status page while the dashboard is unreachable, and remembers each window's place. A menu-bar
+// readout and the Dock badge show today's P&L (stock bot, crypto Slow breakout); there are no notifications.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 const HOST: &str = "127.0.0.1:8080";
@@ -95,6 +97,148 @@ fn stop_own_proxy() {
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+// ---------- P&L readout (menu bar + Dock badge) ----------
+
+/// GET a JSON path over the tunnel (plain HTTP/1.0, the server closes the connection when done).
+fn get_json(path: &str) -> Result<serde_json::Value, String> {
+    let addr: SocketAddr = HOST.parse().unwrap();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(8))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(2))).ok();
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut buf = vec![];
+    s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("bad response")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(head.lines().next().unwrap_or("").into());
+    }
+    serde_json::from_str(body).map_err(|e| e.to_string())
+}
+
+fn num(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).filter(|x| x.is_finite())
+}
+
+/// "+$123 +0.12%" style change, or None when either number is missing.
+fn change_text(now: Option<f64>, start: Option<f64>) -> Option<(String, f64)> {
+    let (n, s) = (now?, start.filter(|s| *s > 0.)?);
+    let (d, pct) = (n - s, (n / s - 1.) * 100.);
+    let sign = if d > 0.005 { "+" } else if d < -0.005 { "−" } else { "" };
+    let psign = if pct > 0.0049 { "+" } else if pct < -0.0049 { "−" } else { "" };
+    Some((format!("{sign}${} {psign}{:.2}%", group(d.abs()), pct.abs()), pct))
+}
+
+fn group(x: f64) -> String {
+    let s = format!("{:.0}", x);
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Stock bot today: equity vs the broker's previous-close equity (as the dashboard header does).
+fn stock_today(st: &serde_json::Value) -> Option<(String, f64)> {
+    let ml = &st["portfolios"]["ml"];
+    change_text(num(&ml["equity"]), num(&ml["last_equity"]))
+}
+
+/// Crypto Slow breakout, last 24 h (crypto never closes): equity vs the last point at least 24 h old, else the first.
+fn crypto_today(st: &serde_json::Value, eq: &serde_json::Value, now_ms: i64) -> Option<(String, f64)> {
+    let pts: Vec<&serde_json::Value> = eq["points"].as_array()?.iter().filter(|p| p["s"] == "slow").collect();
+    let ms = |p: &serde_json::Value| p["t"].as_str().and_then(|t| chrono_ms(t));
+    let ago = pts.iter().rev().find(|p| ms(p).is_some_and(|t| now_ms - t >= 86_400_000)).or(pts.first())?;
+    change_text(num(&st["books"]["slow"]["equity"]), num(&ago["e"]))
+}
+
+/// RFC 3339 → epoch ms, enough for the server's own timestamps (UTC, "+00:00" or "Z").
+fn chrono_ms(t: &str) -> Option<i64> {
+    let (date, rest) = t.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let time = rest.trim_end_matches('Z');
+    let time = time.split('+').next()?;
+    let mut hms = time.split(':');
+    let (h, mi) = (hms.next()?.parse::<i64>().ok()?, hms.next()?.parse::<i64>().ok()?);
+    let sec: f64 = hms.next()?.parse().ok()?;
+    // Days since the epoch (civil-from-days inverse, proleptic Gregorian).
+    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + h * 3600 + mi * 60) as f64 * 1000. + sec * 1000.) as i64)
+}
+
+struct Readout {
+    title: String,
+    stock: String,
+    crypto: String,
+    badge: Option<String>,
+}
+
+fn readout() -> Readout {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let stock = get_json("/api/status").ok().and_then(|s| stock_today(&s));
+    let crypto = match (get_json("/api/crypto/status"), get_json("/api/crypto/equity?days=2")) {
+        (Ok(s), Ok(e)) => crypto_today(&s, &e, now_ms),
+        _ => None,
+    };
+    let txt = |x: &Option<(String, f64)>| x.as_ref().map(|v| v.0.clone()).unwrap_or_else(|| "—".into());
+    Readout {
+        title: format!("STK {}  ·  CRY {}", txt(&stock), txt(&crypto)),
+        stock: format!("Stock bot today: {}", txt(&stock)),
+        crypto: format!("Crypto Slow breakout, 24h: {}", txt(&crypto)),
+        // The Dock badge only has room for one short number: the stock bot's percent today.
+        badge: stock.map(|(_, pct)| format!("{}{:.2}%", if pct > 0.0049 { "+" } else if pct < -0.0049 { "−" } else { "" }, pct.abs())),
+    }
+}
+
+fn start_readout(app: &AppHandle) -> tauri::Result<()> {
+    let stock = MenuItem::with_id(app, "info-stock", "Stock bot today: —", false, None::<&str>)?;
+    let crypto = MenuItem::with_id(app, "info-crypto", "Crypto Slow breakout, 24h: —", false, None::<&str>)?;
+    let menu = Menu::with_items(app, &[
+        &stock,
+        &crypto,
+        &PredefinedMenuItem::separator(app)?,
+        &MenuItem::with_id(app, "show-terminal", "Open Terminal", true, None::<&str>)?,
+        &MenuItem::with_id(app, "show-aux", "Open Aux", true, None::<&str>)?,
+        &PredefinedMenuItem::separator(app)?,
+        &MenuItem::with_id(app, "quit", "Quit Trading Lab", true, None::<&str>)?,
+    ])?;
+    let tray: TrayIcon = TrayIconBuilder::with_id("pnl")
+        .title("STK —  ·  CRY —")
+        .tooltip("Trading Lab · paper money")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, ev| match ev.id().as_ref() {
+            "quit" => app.exit(0),
+            id => on_menu(app, id),
+        })
+        .build(app)?;
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        let r = readout();
+        let (t, a) = (tray.clone(), app.clone());
+        let (s, c) = (stock.clone(), crypto.clone());
+        let _ = app.run_on_main_thread(move || {
+            let _ = t.set_title(Some(&r.title));
+            let _ = s.set_text(&r.stock);
+            let _ = c.set_text(&r.crypto);
+            if let Some(w) = a.get_webview_window("terminal").or_else(|| a.get_webview_window("aux")) {
+                let _ = w.set_badge_label(r.badge.clone());
+            }
+        });
+        std::thread::sleep(Duration::from_secs(60));
+    });
+    Ok(())
 }
 
 // ---------- URLs ----------
@@ -354,6 +498,16 @@ fn selftest() -> i32 {
         Err(e) => check("dashboard reachable", true, format!("not reachable: {e} (offline page would show)")),
     }
     check("fly binary", true, fly_binary());
+    let st = serde_json::json!({"portfolios": {"ml": {"equity": 99771.96, "last_equity": 100000.0}}});
+    check("stock today", stock_today(&st).map(|x| x.0) == Some("−$228 −0.23%".into()), format!("{:?}", stock_today(&st)));
+    check("rfc3339", chrono_ms("2026-10-12T19:11:45.193316943+00:00") == Some(1_791_832_305_193), format!("{:?}", chrono_ms("2026-10-12T19:11:45.193316943+00:00")));
+    let eq = serde_json::json!({"points": [{"s": "slow", "t": "2026-10-11T00:00:00Z", "e": 1000000.0}, {"s": "slow", "t": "2026-10-12T12:00:00Z", "e": 1010000.0}, {"s": "fast", "t": "2026-10-12T12:00:00Z", "e": 1.0}]});
+    let cs = serde_json::json!({"books": {"slow": {"equity": 1012345.0}}});
+    let now = chrono_ms("2026-10-12T13:00:00Z").unwrap();
+    check("crypto 24h", crypto_today(&cs, &eq, now).map(|x| x.0) == Some("+$12,345 +1.23%".into()), format!("{:?}", crypto_today(&cs, &eq, now)));
+    check("flat", change_text(Some(1e6), Some(1e6)).map(|x| x.0) == Some("$0 0.00%".into()), format!("{:?}", change_text(Some(1e6), Some(1e6))));
+    let r = readout();
+    check("live readout", true, format!("{} | badge {:?}", r.title, r.badge));
     if ok { 0 } else { 1 }
 }
 
@@ -374,6 +528,7 @@ fn main() {
             }
             open_window(&handle, 0)?;
             open_window(&handle, 1)?;
+            start_readout(&handle)?;
             watchdog(handle);
             Ok(())
         })
