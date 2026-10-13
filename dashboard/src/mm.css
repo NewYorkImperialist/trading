@@ -108,9 +108,13 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
 .mm-sym div:not(.hd):hover { background: #111; }
 .mm-h2.dimh { color: var(--dim); }
 .mm-brk { flex: none; padding: 2px 0 4px; border-bottom: 1px solid var(--grid); }
-.mm-brk div { display: grid; grid-template-columns: 1fr 10ch 9ch; padding: 0 10px; height: 17px; }
+.mm-brk div { display: grid; grid-template-columns: 1fr 12ch 7ch 7ch 5ch 7ch; padding: 0 10px; height: 17px; white-space: nowrap; }
 .mm-brk div span:nth-child(n+2) { text-align: right; }
 .mm-blot.mm-ublot div { grid-template-columns: 11ch 5ch 4.5ch 1fr 10ch 6ch 7ch; }
 .mm-blot.mm-ublot div span:nth-child(n+4):nth-child(-n+6) { text-align: right; }
 .mm-blot.mm-ublot div span:nth-child(3) { text-align: left; }
+/* REAL 605 / REAL SCALE: the published figure beside ours (source in its tooltip). */
+.mm-stats b .mm-ref { font-style: normal; font-weight: 400; color: var(--dim); cursor: help; }
+.mm-stats.mm-scale { border-top: 1px solid var(--label); }
+.mm-stats.mm-scale span { color: var(--label); }
 @media (max-width: 1100px) { .mm-main.mm-us { grid-template-columns: 1fr; } .mm-sym { height: 360px; flex: none; } }

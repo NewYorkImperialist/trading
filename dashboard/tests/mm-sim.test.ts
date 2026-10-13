@@ -71,8 +71,9 @@ test("decisions only use the past: the same features with the future cut off", (
 });
 
 test("the toxicity model routes away more informed orders than retail ones", () => {
-  const st = base.modes.cit.cit!;
-  const inf = base.log!.filter(o => o.informed), ret = base.log!.filter(o => !o.informed);
+  // On the stock-like reference: at the venue's own best there's almost no spread to earn, so nearly everything routes.
+  const run = demoRun(), st = run.modes.cit.cit!;
+  const inf = run.log!.filter(o => o.informed), ret = run.log!.filter(o => !o.informed);
   const routedInf = inf.filter(o => !o.internal).length / inf.length, routedRet = ret.filter(o => !o.internal).length / ret.length;
   assert.ok(routedInf > routedRet + .1, `routed informed ${routedInf} vs retail ${routedRet}`);
   assert.equal(st.sharpCaught + st.sharpSlipped, inf.length);

@@ -72,6 +72,8 @@
   let desk: "crypto" | "us" = $state(qd === "us" || qd === "crypto" ? qd : (() => { try { return localStorage.getItem(DESK_KEY) === "us" ? "us" : "crypto"; } catch { return "crypto"; } })());
   function pickDesk(x: "crypto" | "us") { desk = x; try { localStorage.setItem(DESK_KEY, x); } catch { /* private window */ } }
   let hUs = $derived(histSrc("citadel_us", range).store);
+  // REAL SCALE: our results multiplied up to Citadel's size (shares per day), next to Citadel's published figures.
+  let usScale = $state(new URLSearchParams(location.search).get("scale") === "real");
   let us = $derived(($sumStore.data?.books?.citadel_us ?? null) as any);
   let usHist = $derived(desk === "us" ? (($hUs.data?.points || []) as [number, number][]).map(([t, v]) => ({ t, v })) : []);
 
@@ -254,26 +256,35 @@
   const cents = (x: number | null | undefined, d = 2, signed = false) => x == null || !isFinite(x) ? "—" : (signed ? (x > 0 ? "+" : x < 0 ? "−" : "") : x < 0 ? "−" : "") + Math.abs(x).toFixed(d);
   const share = (x: number | null | undefined) => x == null ? "—" : (x * 100).toFixed(1) + "%";
   const n0 = (x: number) => Math.round(x).toLocaleString("en-US");
-  // The stock wholesaler's Rule 605/606-style figures (all-time sums from the server).
-  function usRows(a: any): Row[] {
-    const mk: Row[] = (a.markout_bp as (number | null)[]).map((x, j) => [`MKOUT ${[1, 5, 30, 60][j]}s bp`, bp(x), tone(x),
-      `Average price move ${[1, 5, 30, 60][j]} s after our fills, in basis points of the fill price. Negative = adverse selection.`]);
+  // The stock wholesaler's Rule 605/606-style figures (all-time sums from the server), each with the published
+  // real-world figure beside it where one exists (REAL 605; source in the tooltip).
+  type URow = [string, string, string?, string?, string?, string?]; // + real reference value, its source
+  function usRows(a: any, refs: Record<string, { v: number; src: string }>): URow[] {
+    const r = (k: string, f: (v: number) => string): [string?, string?] => refs?.[k] ? [f(refs[k].v), refs[k].src] : [undefined, undefined];
+    const mk: URow[] = (a.markout_bp as (number | null)[]).map((x, j) => [`MKOUT ${[1, 5, 30, 60][j]}s bp`, bp(x), tone(x),
+      `Average price move ${[1, 5, 30, 60][j]} s after our fills, in basis points of the fill price (realized half-spread). Negative = adverse selection.`]);
     return [
       ["ORDERS RECV", n0(a.orders), "", "Customer orders brokers sent us."],
-      ["INTERNALIZED", share(a.int_pct), "", "Orders we filled ourselves (share of orders received); the rest went to an exchange."],
+      ["INTERNALIZED", share(a.int_pct), "", "Orders we filled ourselves (share of orders received); the rest went to an exchange.", ...r("int_pct", v => "~" + Math.round(v * 100) + "%")],
+      ["INT % $", share(a.int_notional_pct), "", "Dollars internalized ÷ dollars received.", ...r("int_notional_pct", v => "~" + Math.round(v * 100) + "%")],
       ["SHARES EXEC", n0(a.shares), "", "Shares we executed as principal."],
-      ["SHARE INT %", share(a.int_share_pct), "", "Shares internalized ÷ shares received (big sharp orders are routed, so this is lower)."],
+      ["SHARE INT %", share(a.int_share_pct), "", "Shares internalized ÷ shares received."],
       ["ROUTED OUT", n0(a.routed), "", "Orders the toxicity model sent to an exchange."],
       ["SHARP CAUGHT", `${n0(a.sharp_caught)} / ${n0(a.sharp_caught + a.sharp_slipped)}`, "", "Informed orders routed away vs all informed orders (the simulator knows which were informed; the model doesn't)."],
-      ["PI ¢/SH", cents(a.pi_c_sh, 3), "", "Price improvement per share executed: how much better than the quote customers got."],
+      ["PI ¢/SH", cents(a.pi_c_sh, 3), "", "Price improvement per share executed: how much better than the quote customers got.", ...r("pi_c_sh", v => "~" + v.toFixed(2))],
       ["PI $/ORDER", a.pi_per_order == null ? "—" : "$" + a.pi_per_order.toFixed(3), "", "Average price improvement per internalized order."],
       ["PI bp", bp(a.pi_bp, 3), "", "Price improvement as basis points of the dollars traded."],
-      ["E/Q", a.eq == null ? "—" : a.eq.toFixed(3), "", "Effective spread ÷ quoted spread (Rule 605). Below 1 = customers paid less than the quoted spread."],
-      ["PFOF ¢/SH", cents(a.pfof_c_sh, 3), "", "Payment for order flow per share received."],
+      ["E/Q", a.eq == null ? "—" : a.eq.toFixed(3), "", "Effective spread ÷ quoted spread (Rule 605). Below 1 = customers paid less than the quoted spread.", ...r("eq", v => "~" + v.toFixed(2))],
+      ["EFF ½SPRD bp", bp(a.eff_bp, 3), "", "Effective half-spread: customers' cost vs the mid, bp of dollars traded."],
+      ["REALIZED bp", bp(a.realized_bp, 3), tone(a.realized_bp), "Realized half-spread at 60 s: what we kept after the price moved (effective − price impact).", ...r("realized_bp", v => "~" + v.toFixed(2))],
+      ["REALIZED ÷ EFF", a.realized_share == null ? "—" : a.realized_share.toFixed(2), "", "Share of the effective spread kept after 60 s.", ...r("realized_share", v => "~" + v.toFixed(2))],
+      ["IMPACT bp", bp(a.impact_bp, 3), "", "Price impact: how far the price moved toward the customer within 60 s (adverse selection)."],
+      ["PFOF ¢/SH", cents(a.pfof_c_sh, 3), "", "Payment for order flow per share received.", ...r("pfof_c_sh", v => "~" + v.toFixed(2))],
       ["PFOF PAID", money(-a.pfof), "down", "Paid to brokers for every share they send, filled here or not."],
       ["CAPTURE ¢/SH", cents(a.capture_c_sh, 3, true), tone(a.capture_c_sh), "Edge vs the mid at each fill, per share (after price improvement)."],
-      ["NET ¢/SH", cents(a.net_c_sh, 3, true), tone(a.net_c_sh), "Net P&L per share executed, after PFOF, hedging and inventory moves."],
-      ["HEDGE COST", money(-a.hedge_cost), "down", "Crossing spreads to trim names and hedge beta with SPY, plus 0.3¢/share taker fees, plus the close-out."],
+      ["NET ¢/SH", cents(a.net_c_sh, 3, true), tone(a.net_c_sh), "Net P&L per share executed, after PFOF, fees, hedging and inventory moves."],
+      ["HEDGE COST", money(-a.hedge_cost), "down", "Crossing spreads to trim names and hedge beta with SPY, plus 0.3¢/share taker fees; the close-out goes through the closing auction."],
+      ["REG FEES", money(-(a.reg_fees ?? 0)), "down", "SEC Section 31 ($20.60 per $1M sold) and FINRA TAF ($0.000166/share sold) on our sales."],
       ["HEDGED SH", n0(a.hedge_vol), "", "Shares traded on exchanges to lay off risk."],
       ["NETTED SH", n0(a.netted), "", "Customer buys offset against customer sells in the same name: risk that never needed a hedge."],
       ["INV MTM", money(a.mtm), tone(a.mtm), "Gain or loss from price moves on the inventory we held."],
@@ -284,11 +295,47 @@
       ["LIMIT ORDERS", share(a.limit_pct), "", "Marketable limit orders; the rest are market orders."],
     ];
   }
+  // Compact money/count: $48.4M, 1.52B.
+  const abbr = (x: number | null | undefined, cur = true) => {
+    if (x == null || !isFinite(x)) return "—";
+    const a = Math.abs(x), [d, u] = a >= 1e9 ? [1e9, "B"] : a >= 1e6 ? [1e6, "M"] : a >= 1e3 ? [1e3, "K"] : [1, ""];
+    return (x < 0 ? "−" : "") + (cur ? "$" : "") + (a / d).toFixed(a >= 1e3 ? (a / d >= 100 ? 0 : 1) : cur ? 2 : 0) + u;
+  };
+  const sgn = (x: number | null | undefined) => x == null || !isFinite(x) ? "—" : (x > 0 ? "+" : "") + abbr(x);
+  // k = Citadel's real shares per day ÷ our simulated shares received per day; every scaled figure is ours × k.
+  function scaleView(u: any) {
+    const R = u?.real; if (!R?.refs || !R.per_day) return null;
+    const ref = R.refs, pd = R.per_day, days = R.days;
+    const k = pd.shares_recv ? ref.shares_day.v / pd.shares_recv : null;
+    const x = (v: number | null | undefined) => k == null || v == null ? null : v * k;
+    const revDay = ref.rev_2025.v / R.trading_days, revDay24 = ref.rev_2024.v / R.trading_days;
+    const kTip = k == null ? "No simulated volume yet" : `k = ${abbr(ref.shares_day.v, false)} real shares/day ÷ ${n0(pd.shares_recv)} simulated shares received/day (${days.sessions} sessions) = ×${abbr(k, false)} · REAL: ${ref.shares_day.src}`;
+    const revTip = `${ref.rev_2025.src} ÷ ${R.trading_days} trading days. 2024: ${abbr(revDay24)}/day (${ref.rev_2024.src})`;
+    const rows: URow[] = [
+      ["SCALE k", k == null ? "—" : "×" + abbr(k, false), "", kTip],
+      ["P&L / DAY", sgn(x(pd.pnl)), tone(pd.pnl), "Our average P&L per session × k", "≈" + abbr(revDay), revTip],
+      ["P&L / SEC", sgn(x(pd.pnl) == null ? null : x(pd.pnl)! / R.session_s), tone(pd.pnl), "P&L per day ÷ 23,400 s (6.5 h session)", "≈" + abbr(revDay / R.session_s), revTip + ` ÷ ${n0(R.session_s)} s`],
+      ["TODAY", sgn(x(u.today.pnl)), tone(u.today.pnl), "Today's P&L × k"],
+      ["SHARES INT / DAY", abbr(x(pd.shares), false), "", "Shares we internalize per session × k", "~" + abbr(ref.shares_day.v, false), "Shares executed: " + ref.shares_day.src],
+      ["PI / DAY", abbr(x(pd.pi)), "", "Price improvement given per session × k", "≈" + abbr(ref.pi_day.v), ref.pi_day.src],
+      ["PFOF / DAY", abbr(x(pd.pfof) == null ? null : -x(pd.pfof)!), "down", "PFOF paid per session × k (Citadel's total PFOF is not public)"],
+      ["LOSING DAYS", `${days.losing} / ${days.completed}`, days.losing ? "down" : "", "Completed sessions with a loss / all completed sessions", "VIRTU 1/1,238", ref.virtu_losing.src],
+      ["BEST DAY", days.completed ? sgn(x(days.best)) : "—", "up", "Best completed session × k"],
+      ["WORST DAY", days.completed ? sgn(x(days.worst)) : "—", tone(days.worst), "Worst completed session × k"],
+      ["RETAIL SHARE", "~" + Math.round(ref.retail_share.v * 100) + "%", "", ref.retail_share.src],
+    ];
+    return { k, rows, day: x(pd.pnl), revDay, revTip };
+  }
+  let usScaled = $derived(usScale && us ? scaleView(us) : null);
+
   const DIFF_US = ["Customer orders are synthetic (real wholesalers receive millions of real retail orders a day)",
     "Quotes are IEX only (~3% of volume), not the full NBBO: the reference spread is capped at max(1¢, 2bp) around IEX's latest print",
     "No options, a large part of real retail wholesaling", "30 names, not ~8,000; real scale is billions of shares a day",
     "Infrastructure: microsecond systems, colocation, custom hardware", "Toxicity and fair-value models are simple hand-set formulas; hedges use rough fixed betas",
-    "Regulation (best execution, Rule 605/606, capital) appears only as the reporting format"];
+    "Large caps quoting ~1¢ only: wholesalers earn far more in wider small caps (SEC 34-96495 Table 7: realized 2.00bp non-S&P vs 0.42bp S&P 500)",
+    "No non-marketable limit, fractional, extended-hours or options orders; hedges cross the spread instead of working passively",
+    "REAL revenue covers all of Citadel Securities (options, rates, FX, institutional), not just US equity wholesaling",
+    "Best execution, capital and inventory financing aren't modelled; SEC Section 31 and FINRA TAF fees are"];
 
   // P&L line on a canvas: green above zero, red below.
   function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number }) {
@@ -328,6 +375,8 @@
     <div title="US market session"><span>MKT</span><b class={us?.live?.market_open ? "up" : "dim"}>{us ? (us.live.market_open ? "OPEN" : "CLOSED") : "—"}</b></div>
     <div title="The stock bot's IEX websocket (trades and quotes for 30 names)"><span>FEED</span><b class={us?.live?.stream_live ? "up" : "dim"}>{us?.live?.stream_live ? "IEX ●" : "OFF"}</b></div>
     <div title="The desk runs this far behind live so the simulator can create informed orders; decisions never see ahead"><span>LAG</span><b>T−{us?.live?.lag_s ?? 12}s</b></div>
+    <div class="mm-span" title="OUR SIZE: the simulated desk as it runs. REAL SCALE: our results × k, where k = Citadel's real shares per day ÷ our simulated shares per day; Citadel's published figures beside them.">
+      <button class:on={!usScale} onclick={() => (usScale = false)}>OUR SIZE</button><button class:on={usScale} onclick={() => (usScale = true)}>REAL SCALE</button></div>
     <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>US WHOLESALER</span></div>
   {:else}
   <div><span>BTC-USD</span><b>KRAKEN</b></div>
@@ -389,11 +438,21 @@
   {#if us}{@const a = us.all}{@const L = us.live}
   <section class="mm-mode">
     <h2 class="mm-h2" title="A retail wholesaler on US stocks: pay brokers for their customers' orders, fill them at the quote or better in $0.0001 steps, route the sharp ones to an exchange, net buyers against sellers, hedge the rest with SPY, go home flat. Quotes are real (IEX); customer orders are simulated."><i style="background:var(--cit)"></i>CITADEL<span class="r">WHOLESALER · US EQUITIES · IEX</span></h2>
+    {#if usScaled}
+    <div class="mm-pnl"><b class={(usScaled.day ?? 0) >= 0 ? "up" : "down"} title="Our average P&L per session × k">{sgn(usScaled.day)}</b><span>P&L / DAY · REAL SCALE</span>
+      <span class="pace" title={usScaled.revTip}><span>REAL</span> <b>≈{abbr(usScaled.revDay)}</b>/DAY · ALL BUSINESSES</span></div>
+    {:else}
     <div class="mm-pnl"><b class={a.pnl >= 0 ? "up" : "down"}>{money(a.pnl)}</b><span>ALL-TIME P&L</span>
       <span class="pace" title="Today (since midnight ET) and the average P&L per day since history began"><span>TODAY</span> <b class={tone(us.today.pnl)}>{money(us.today.pnl)}</b> · {us.pace_day != null ? money(us.pace_day) : "—"}/DAY</span></div>
+    {/if}
     <div class="mm-chart"><canvas use:chart={{ hist: usHist, v: $sumStore.at }}></canvas></div>
+    {#if usScaled}
+    <div class="mm-stats mm-scale">
+      {#each usScaled.rows as [label, val, cls, tip, ref, refTip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}{#if ref}<i class="mm-ref" title={refTip}>&nbsp;· REAL {ref}</i>{/if}</b></div>{/each}
+    </div>
+    {/if}
     <div class="mm-stats">
-      {#each usRows(a) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}
+      {#each usRows(a, us.real?.refs) as [label, val, cls, tip, ref, refTip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}{#if ref}<i class="mm-ref" title={refTip}>&nbsp;· REAL {ref}</i>{/if}</b></div>{/each}
     </div>
     <div class="mm-inv">
       <div class="l"><span>GROSS INV</span><b class="hi">{big(L.inv_usd)}</b><span title="Beta-weighted dollar delta, in SPY-equivalent dollars">β-Δ</span><b>{(L.beta_delta < 0 ? "−" : "") + big(L.beta_delta)}</b>
@@ -405,8 +464,12 @@
   </section>
   <section class="mm-mode">
     <h2 class="mm-h2 dimh" title="FANTASY and REALISTIC quote on an exchange's order book; they run on the crypto desk">FANTASY · REALISTIC<span class="r">CRYPTO DESK ONLY</span></h2>
-    <h2 class="mm-h2">BROKERS<span class="r">PFOF · PI TARGET</span></h2>
-    <div class="mm-brk">{#each us.brokers as b}<div><span>{b.name}</span><span title="Payment for order flow per share">{(b.pfof * 100).toFixed(2)}¢/SH</span><span title="Price improvement target, share of the quoted spread">{Math.round(b.pi_frac * 100)}% SPRD</span></div>{/each}</div>
+    <h2 class="mm-h2">BROKERS<span class="r">PFOF · PI TARGET · INT% · E/Q · IMPACT</span></h2>
+    <div class="mm-brk">{#each us.brokers as b, i}{@const s = a.by_broker?.[i]}<div>
+      <span>{b.name}</span><span title={b.pfof_spread ? "Payment for order flow: a fixed share of the NBBO spread (like Robinhood 12.35%, Webull 13%, 606 Q4 2025)" : "Payment for order flow per share (like Schwab $0.001, 606 Q4 2025)"}>{b.pfof_spread ? (b.pfof_spread * 100).toFixed(2) + "% SPRD" : (b.pfof * 100).toFixed(2) + "¢/SH"}</span>
+      <span title="Price improvement target, share of the quoted spread">{Math.round(b.pi_frac * 100)}% PI</span>
+      <span title="Orders internalized ÷ received">{share(s?.int_pct)}</span><span title="Effective ÷ quoted spread for this broker's orders">{s?.eq == null ? "—" : s.eq.toFixed(2)}</span>
+      <span title="60 s price impact of this broker's orders, bp: how toxic its customers are (SEC 34-96495 Table 13: wholesalers give the most toxic broker quintile E/Q 0.88 and internalize 64%, vs 0.43–0.48 and 87–89%)" class={tone(-(s?.impact_bp ?? 0))}>{bp(s?.impact_bp ?? null)}</span></div>{/each}</div>
     <h2 class="mm-h2">BLOTTER<span class="r">NEWEST FIRST · OUR SIDE</span></h2>
     <div class="mm-blot mm-ublot">
       <div class="hd"><span>TIME</span><span>SYM</span><span>SIDE</span><span>QTY</span><span>PX</span><span title="Price improvement, cents per share">PI ¢</span><span>TAG</span></div>

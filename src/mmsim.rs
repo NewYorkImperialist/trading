@@ -219,7 +219,7 @@ impl Default for Config {
         Config {
             lot: 0.05, rebate_bp: 0.2,
             retail_rate: 3., retail_median: 0.01, retail_sigma: 1.1, sharp_median: 0.04, informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
-            ref_spread_bp: 3., improve: 0.3, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 1., netting: true,
+            ref_spread_bp: 3., improve: 0.6, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 5., netting: true,
             w_size: 0.8, w_acct: 3., w_broker: 2., w_vol: 0.3, tox_bias: 2.5, sharp_loss: 0.7, w_imb: 0.3, w_mom: 0.2, w_lead: 0.5,
             maker_bp: 16., inv_limit: 0.25, guard_ms: 60.,
             vol_bp_sqrt_s: 0.85, latency: 0.04, tick: 0.1, seed: 7,
@@ -227,16 +227,18 @@ impl Default for Config {
     }
 }
 
+// Sources and assumptions: see BROKERS in dashboard/src/mm-sim.ts (equity 606 contracts extrapolated to BTC).
 struct Broker {
     name: &'static str,
     share: f64,
     pfof_bp: f64,
+    pfof_spread: f64,
     sharp: f64,
 }
 const BROKERS: [Broker; 3] = [
-    Broker { name: "APP-A", share: 0.55, pfof_bp: 0.15, sharp: 0.03 },
-    Broker { name: "APP-B", share: 0.35, pfof_bp: 0.12, sharp: 0.06 },
-    Broker { name: "PRO-X", share: 0.10, pfof_bp: 0.05, sharp: 0.40 },
+    Broker { name: "APP-A", share: 0.30, pfof_bp: 0., pfof_spread: 0.1235, sharp: 0.03 },
+    Broker { name: "APP-B", share: 0.55, pfof_bp: 0.10, pfof_spread: 0., sharp: 0.06 },
+    Broker { name: "PRO-X", share: 0.15, pfof_bp: 0., pfof_spread: 0.13, sharp: 0.40 },
 ];
 const SHARP_ACCTS: f64 = 4.;
 const RETAIL_ACCTS: f64 = 600.;
@@ -978,7 +980,7 @@ impl MarketSim {
         }
         let Some(f) = cit_features(&o, &mut view, &c, &self.acct, &self.broker, self.basis) else { return };
         let r = ref_quotes(now.bid, now.ask, &c);
-        let pfof = BROKERS[o.broker].pfof_bp / 1e4 * mid * o.qty;
+        let pfof = (BROKERS[o.broker].pfof_bp / 1e4 * mid + BROKERS[o.broker].pfof_spread * (r.ask - r.bid)) * o.qty;
         let s = &mut self.modes[1];
         s.cit.orders += 1.;
         s.cit.pfof += pfof;

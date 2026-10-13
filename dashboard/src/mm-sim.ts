@@ -23,14 +23,14 @@
 //                      customer-was-right markouts (horizon, normalised by mean |move|), known only once the
 //                      markout window has passed.
 //             price    reference best = venue best widened to ±refSpreadBp/2 (3 = stock-like, 0 = the venue's
-//                      real best); customer buy pays refAsk − improve 0.3·(refAsk − fair)+, never above refAsk
+//                      real best); customer buy pays refAsk − improve 0.6·(refAsk − fair)+, never above refAsk
 //                      (sell symmetric, never below refBid).
 //             route    internalize if q·(edge vs fair − pSharp·sharpLoss 0.7·mean|move|)
 //                      − invPenaltyBp 2·mid·(inv_after² − inv²)/1e4 > 0 and |inv_after| ≤ invHard 0.6 (or it
 //                      reduces |inv|); otherwise route to the exchange (no P&L). PFOF paid on every order
-//                      received (bp of notional, per broker).
+//                      received (per broker: pfofBp of notional + pfofSpread × (refAsk − refBid) per unit).
 //             hedge    after internal netting, if |inv| > hedgeAt 0.4: cross the venue for |inv| − hedgeAt/2
-//                      at bid/ask ∓ volBpSqrtS 0.85bp·√latency, plus takerBp 1. netting=false hedges every fill.
+//                      at bid/ask ∓ volBpSqrtS 0.85bp·√latency, plus takerBp 5. netting=false hedges every fill.
 //   REALISTIC quotes lot 0.05 at the best bid/ask seen as of t − latency, behind the shown queue (queue depletes
 //             with traded volume at our price; a trade through our price sweeps us = picked off); a filled side
 //             can't re-post until t_fill + latency; skew 1 tick per invLimit/3 held, invLimit 0.25; burst guard
@@ -96,17 +96,32 @@ export type Config = {
 export const DEFAULTS: Config = {
   lot: 0.05, rebateBp: 0.2,
   retailRate: 3, retailMedian: 0.01, retailSigma: 1.1, sharpMedian: 0.04, informedRate: 0.8, accuracy: 0.85, horizon: 10,
-  refSpreadBp: 3, improve: 0.3, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 1, netting: true,
+  // improve 0.6: hands back ~30% of the spread when fair ≈ mid, an E/Q ≈ 0.4 like US wholesalers (SEC 34-96495 Table 6:
+  // S&P 500 0.35, ETFs 0.45; Citadel Oct 2025 median 0.445 per globaltrading.net/?p=40647); extrapolated to BTC.
+  // takerBp 5: Kraken Pro's top tier taker fee, 0.05% at $500M+ 30-day volume (kraken.com/features/fee-schedule, 2026-10-13).
+  // retailMedian 0.01 BTC ≈ $1,100: close to the SEC's median US retail order, $1,019 (34-96495 Table 23). assumption:
+  // retailSigma 1.1 (the equities fit is ≈2.5, but BTC limits here are sized to the narrower spread of sizes).
+  refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
   wSize: 0.8, wAcct: 3, wBroker: 2, wVol: 0.3, toxBias: 2.5, sharpLoss: 0.7, wImb: 0.3, wMom: 0.2, wLead: 0.5,
   makerBp: 16, invLimit: 0.25, guardMs: 60,
   volBpSqrtS: 0.85, latency: 0.04, tick: 0.1, seed: 7,
 };
 
-/** Brokers sending orders to CITADEL: share of flow, payment for order flow (bp of notional), share from sharp accounts. */
+/** Brokers sending orders to CITADEL: share of flow, payment for order flow (flat bp of notional plus a share of the
+ *  reference spread), share from sharp accounts. EXTRAPOLATED FROM US EQUITIES (no public BTC wholesaler contracts):
+ *  APP-A like Robinhood's stock contract, 12.35% of the NBBO spread (RHS 606 Q4 2025,
+ *  https://cdn.finra.org/606/2025/287900_606_NMS_2025_Q4_V1.pdf); APP-B like Schwab's flat $0.001/share
+ *  (606 Q4 2025, https://cdn.finra.org/606/2025/5393_606_NMS_2025_Q4_CHAS_V1.pdf), ≈0.1bp on a ~$100 share;
+ *  PRO-X like Webull's 13% of the spread (606 Q4 2025, https://cdn.finra.org/606/2025/289063_606_NMS_2025_Q4_WBUL_V1.pdf).
+ *  Real retail crypto is far richer: Robinhood Crypto receives $0.95 per $100 (95bp) from its market makers as of
+ *  2026-06-15 (https://robinhood.com/us/en/support/articles/360022216832/), paid out of a markup ~300× the
+ *  stock-like 3bp reference used here; that retail-crypto markup is not modelled.
+ *  assumption: flow shares (B largest, as Citadel takes ~31% of Schwab's S&P 500 orders vs ~10% of Robinhood's in
+ *  Oct 2025 per those 606s) and sharp shares (crypto app flow assumed sharper than stock flow). */
 export const BROKERS = [
-  { name: "APP-A", share: 0.55, pfofBp: 0.15, sharp: 0.03 },
-  { name: "APP-B", share: 0.35, pfofBp: 0.12, sharp: 0.06 },
-  { name: "PRO-X", share: 0.10, pfofBp: 0.05, sharp: 0.40 },
+  { name: "APP-A", share: 0.30, pfofBp: 0, pfofSpread: 0.1235, sharp: 0.03 },
+  { name: "APP-B", share: 0.55, pfofBp: 0.10, pfofSpread: 0, sharp: 0.06 },
+  { name: "PRO-X", share: 0.15, pfofBp: 0, pfofSpread: 0.13, sharp: 0.40 },
 ];
 const SHARP_ACCTS = 4, RETAIL_ACCTS = 600;
 
@@ -470,8 +485,9 @@ export class MarketSim {
     if (vm != null && km != null) this.basis = this.basis == null ? vm - km : this.basis + 0.01 * (vm - km - this.basis);
     const f = citFeatures(o, view, c, this.acct, this.broker, this.basis); if (!f) return;
     const ref = refQuotes(now.bid, now.ask, c);
-    // Payment for order flow: owed to the broker for every order it sends us, kept or routed.
-    const pfof = BROKERS[o.broker].pfofBp / 1e4 * mid * o.qty;
+    // Payment for order flow: owed to the broker for every order it sends us, kept or routed (flat bp + a share of
+    // the reference spread, like the stock contracts BROKERS cites).
+    const pfof = (BROKERS[o.broker].pfofBp / 1e4 * mid + BROKERS[o.broker].pfofSpread * (ref.ask - ref.bid)) * o.qty;
     st.orders++; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof;
     const d = citDecide(o, f, ref, s.inv, c);
     this.log?.push({ ...o, internal: d.internalize, future: (() => { const b = this.top.midAt(o.t + c.horizon * 1000); return b == null ? null : b - mid; })() });
