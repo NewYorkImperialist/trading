@@ -12,6 +12,9 @@ ET = ZoneInfo("America/New_York")
 UNIVERSE = ["SPY", "QQQ", "IWM", "DIA", "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE", "XLC",
             "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "JPM", "NFLX", "COST", "LLY", "UNH", "XOM"]
 FEATURES = ["ret_5m", "ret_15m", "ret_30m", "dist_vwap", "range_pos", "vol_ratio", "gap", "minutes_since_open", "spy_ret_30m", "rel_ret_30m"]
+# Optional calendar features (python/research_features.py "calendar" family), appended after FEATURES when a model's
+# "features" list includes them: Monday, Friday, bar starts in the first hour, bar starts in the last hour.
+CALENDAR = ["dow_mon", "dow_fri", "tod_open", "tod_close"]
 HORIZON = 6          # bars held: entry open of t+1 to open of t+7
 COST = 0.0005        # 5 bp each way
 SLOT = 15            # minutes between decisions
@@ -87,6 +90,22 @@ def features_for(sessions_today, sessions_prev):
     return {s: (m, add_market(m, F, sm, sr)) for s, (m, F) in base.items()}
 
 
+def calendar_features(minutes, session_date):
+    """Calendar columns for bars starting `minutes` after 09:30 ET in the session on `session_date` (ISO date)."""
+    dow = dt.date.fromisoformat(session_date).weekday()
+    m = np.asarray(minutes)
+    n = len(m)
+    return np.column_stack([np.full(n, dow == 0), np.full(n, dow == 4), m < 60, m >= 330]).astype(float)
+
+
+def model_features(model):
+    """FEATURES, or FEATURES + CALENDAR, per the model's "features" list (anything else is an error)."""
+    names = model.get("features", FEATURES)
+    if names not in (FEATURES, FEATURES + CALENDAR):
+        raise ValueError(f"Unsupported model features: {names}")
+    return names
+
+
 def score(model, F):
     z = (F - np.array(model["mean"])) / np.array(model["std"])
     return model["coef"][0] + z @ np.array(model["coef"][1:])
@@ -105,28 +124,36 @@ def protocol(req):
         return {"protocol": 1}
     if req["action"] == "infer":
         model = json.loads((ROOT / "models/day-active.json").read_text())
-        now = parse_t(req["now"])
-        today = now.astimezone(ET).date().isoformat()
-        cur, prev = {}, {}
-        for s, bars in req["bars"].items():
-            # Completed regular-session bars only (09:30-16:00 ET), matching what training saw.
-            done = [b for b in bars if parse_t(b["t"]) + dt.timedelta(minutes=5) <= now and regular_minute(parse_t(b["t"]))]
-            sess = by_session(done)
-            if len(sess.get(today, [])) < 3:
-                continue
-            cur[s] = sess[today]
-            before = [d for d in sess if d < today]
-            if before:
-                prev[s] = sess[max(before)]
-        feats = features_for(cur, prev)
-        out = {}
-        for s, (m, F) in feats.items():
-            x = F[-1:]
-            sc = float(score(model, x)[0])
-            if np.isfinite(sc):
-                out[s] = {"score": sc, "features": dict(zip(FEATURES, map(float, x[0]))), "bar_minute": int(m[-1])}
-        return {"protocol": 1, "model_version": model["version"], "threshold": model["threshold"], "signals": out}
+        return infer(model, req)
     raise ValueError("Unknown action")
+
+
+def infer(model, req):
+    """Scores the last completed bar of each symbol (the protocol's "infer" action, for any model file)."""
+    names = model_features(model)
+    now = parse_t(req["now"])
+    today = now.astimezone(ET).date().isoformat()
+    cur, prev = {}, {}
+    for s, bars in req["bars"].items():
+        # Completed regular-session bars only (09:30-16:00 ET), matching what training saw.
+        done = [b for b in bars if parse_t(b["t"]) + dt.timedelta(minutes=5) <= now and regular_minute(parse_t(b["t"]))]
+        sess = by_session(done)
+        if len(sess.get(today, [])) < 3:
+            continue
+        cur[s] = sess[today]
+        before = [d for d in sess if d < today]
+        if before:
+            prev[s] = sess[max(before)]
+    feats = features_for(cur, prev)
+    out = {}
+    for s, (m, F) in feats.items():
+        x = F[-1:]
+        if len(names) > len(FEATURES):
+            x = np.column_stack([x, calendar_features(m[-1:], today)])
+        sc = float(score(model, x)[0])
+        if np.isfinite(sc):
+            out[s] = {"score": sc, "features": dict(zip(names, map(float, x[0]))), "bar_minute": int(m[-1])}
+    return {"protocol": 1, "model_version": model["version"], "threshold": model["threshold"], "signals": out}
 
 
 # Data download

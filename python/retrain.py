@@ -1,18 +1,23 @@
 """Nightly challenger trainer for the stock day bot. Runs on the Fly machine after the close (spawned by the engine).
 
-Fetches about a year of 5-minute IEX bars for the live universe, trains the live recipe from python/intraday.py
-(ridge on the same 10 features, 60/20/20 chronological split, lambda picked on validation IC, threshold = 95th
-percentile of validation scores) and writes models/day-challenger.json in the day-active.json format, atomically.
-It never touches models/day-active.json: promotion is manual and user-confirmed (python/promotion.py).
+Fetches about a year of 5-minute IEX bars for the live universe once and trains two recipes from it, sequentially:
+- base: the live recipe from python/intraday.py (ridge on the same 10 features, 60/20/20 chronological split, lambda
+  picked on validation IC, threshold = 95th percentile of validation scores) -> models/day-challenger.json
+- calendar: the same plus intraday.CALENDAR (Monday, Friday, first hour, last hour) -> models/day-challenger-cal.json
+Both are written in the day-active.json format, atomically. It never touches models/day-active.json: promotion is
+manual and user-confirmed (python/promotion.py).
 
 Memory: numpy only (no pandas / exchange_calendars; sessions come from python/calendar_xnys.json). Bars live in flat
 arrays (highs/lows/volume as float32), features are computed from arrays (bit-identical to intraday.features_for on
-the same inputs), training rows are reduced to running moments, and only validation/test sessions are kept.
+the same inputs), training rows are reduced to running moments, and only validation/test sessions are kept. The
+calendar recipe adds a second 14-column moment matrix and one byte per held-out row (its calendar flags); its
+widened features are built per chunk / per session on demand, so the peak is the same as training the base alone.
 Measured on the Mac for 30 symbols x 1 year: peak RSS ~110-116 MB, ~160 s (almost all of it the data download).
-Output keys match day-active.json plus "role": "challenger", "trainer" and "champion" (the active version).
+Output keys match day-active.json plus "role": "challenger", "recipe", "trainer" and "champion" (the active version).
 
-Usage: .venv/bin/python python/retrain.py [--days 365] [--out models/day-challenger.json] [--cache file.npz] [--no-fetch]
-Prints one summary line (JSON) on stdout; progress goes to stderr. Exit 0 on success, 1 on failure.
+Usage: .venv/bin/python python/retrain.py [--days 365] [--out models/day-challenger.json]
+       [--out-cal models/day-challenger-cal.json] [--recipes base,calendar] [--cache file.npz] [--no-fetch]
+Prints one summary line (JSON) per trained model on stdout; progress goes to stderr. Exit 0 on success, 1 on failure.
 """
 import argparse, array, datetime as dt, hashlib, json, os, pathlib, sys, time, urllib.error, urllib.parse, urllib.request
 import numpy as np
@@ -198,9 +203,32 @@ def fit(M, lam):
     return {"mean": mean.tolist(), "std": std.tolist(), "coef": [M.sy / M.n, *w.tolist()], "ridge": lam}
 
 
+def pack_calendar(C):
+    """Calendar columns (n x 4 of 0/1) -> one byte per row."""
+    return (C @ np.array([1, 2, 4, 8])).astype(np.uint8)
+
+
+def unpack_calendar(bits):
+    """One byte per row -> calendar columns (n x 4 of 0.0/1.0), the inverse of pack_calendar."""
+    return ((bits[:, None] >> np.arange(4)) & 1).astype(float)
+
+
+class CalendarView:
+    """S with each session's features widened by the calendar columns, built per session on access (what
+    intraday.simulate reads for a 14-feature model), so the widened arrays never all exist at once."""
+    def __init__(self, S):
+        self.S = S
+
+    def __getitem__(self, x):
+        day = self.S[x]
+        return {"close": day["close"], "syms": {s: {**v, "F": np.column_stack([v["F"], I.calendar_features(v["m"], x)])}
+                                                for s, v in day["syms"].items()}}
+
+
 def build(bars):
-    """The compact equivalent of intraday.build. Returns (dates, S, moments, X, Y, di, a, b): training sessions (< a)
-    go into running moments; only validation/test sessions keep per-session arrays (S) and float32 feature rows (X)."""
+    """The compact equivalent of intraday.build. Returns (dates, S, moments, X, Y, di, a, b, cal_moments, cal_bits):
+    training sessions (< a) go into running moments (base 10 and base + calendar 14); only validation/test sessions
+    keep per-session arrays (S), float32 base feature rows (X) and their packed calendar flags."""
     t_all = np.concatenate([d["t"] for d in bars.values()])
     first = dt.datetime.fromtimestamp(t_all.min(), dt.timezone.utc).date().isoformat()
     last = dt.datetime.fromtimestamp(t_all.max(), dt.timezone.utc).date().isoformat()
@@ -224,8 +252,9 @@ def build(bars):
     # Held-out rows go into buffers sized by the bar count of the held-out sessions (an upper bound), not a list + concat.
     held = set(dates[a + 1:])
     cap = sum(hi - lo for s in idx for x, (lo, hi) in idx[s].items() if x in held)
-    S, M, k_out = {}, Moments(len(I.FEATURES)), 0
+    S, M, MC, k_out = {}, Moments(len(I.FEATURES)), Moments(len(I.FEATURES) + len(I.CALENDAR)), 0
     X, Y, DI = np.empty((cap, len(I.FEATURES)), np.float32), np.empty(cap), np.empty(cap, np.int32)
+    CB = np.empty(cap, np.uint8)
     for di, x in enumerate(dates):
         if di == a:
             continue  # purge session between train and validation
@@ -252,21 +281,29 @@ def build(bars):
                 rows.append(k); ys.append(d["o"][ex] / d["o"][e] - 1)
             if not rows:
                 continue
+            C = I.calendar_features(m[rows], x)
             if keep:
                 j = k_out + len(rows)
-                X[k_out:j] = F[rows]; Y[k_out:j] = ys; DI[k_out:j] = di; k_out = j
+                X[k_out:j] = F[rows]; Y[k_out:j] = ys; DI[k_out:j] = di; CB[k_out:j] = pack_calendar(C); k_out = j
             else:
-                M.add(F[rows], np.array(ys))
+                y = np.array(ys)
+                M.add(F[rows], y)
+                MC.add(np.column_stack([F[rows], C]), y)
         del feats
-    return dates, S, M, X[:k_out], Y[:k_out], DI[:k_out], a, b
+    return dates, S, M, X[:k_out], Y[:k_out], DI[:k_out], a, b, MC, CB[:k_out]
 
 
-def score(model, X, chunk=8192):
-    """intraday.score over float32 rows in chunks (einsum, no BLAS scratch)."""
+def score(model, X, chunk=8192, cal_bits=None):
+    """intraday.score over float32 rows in chunks (einsum, no BLAS scratch). A calendar model (14 features) gets
+    each chunk widened with its rows' calendar columns from `cal_bits`."""
     mean, std, coef = np.array(model["mean"]), np.array(model["std"]), np.array(model["coef"])
+    wide = len(mean) > X.shape[1]
     out = np.empty(len(X))
     for i in range(0, len(X), chunk):
-        z = (X[i:i + chunk].astype(np.float64) - mean) / std
+        x = X[i:i + chunk].astype(np.float64)
+        if wide:
+            x = np.column_stack([x, unpack_calendar(cal_bits[i:i + chunk])])
+        z = (x - mean) / std
         out[i:i + chunk] = coef[0] + np.einsum("ni,i->n", z, coef[1:])
     return out
 
@@ -283,8 +320,12 @@ def rank_ic(scores, y_ranks):
     return float(np.corrcoef(ranks(scores), y_ranks)[0, 1]) if len(scores) > 2 else float("nan")
 
 
-def train(bars, digest):
-    dates, S, M, X, Y, di, a, b = build(bars)
+RECIPES = {"base": I.FEATURES, "calendar": I.FEATURES + I.CALENDAR}
+
+
+def train(bars, digest, recipes=("base",)):
+    """Trains each recipe on one shared build, sequentially. Returns {recipe: model}."""
+    dates, S, M, X, Y, di, a, b, MC, CB = build(bars)
     n = len(dates)
     log(f"built {n} sessions, {M.n} training + {len(Y)} held-out samples, peak rss {peak_rss_mb()} MB")
     if n < 60:
@@ -294,30 +335,35 @@ def train(bars, digest):
     va, te = slice(0, cut(b)), slice(cut(b + 1), len(di))
     Xva, Yva = X[va], Y[va]
     rva = ranks(Yva)
-    best = None
-    for lam in [1, 10, 100, 1000]:
-        m = fit(M, lam)
-        ic = rank_ic(score(m, Xva), rva)
-        if best is None or ic > best[1]:
-            best = (lam, ic, m)
-    lam, val_ic, model = best
-    log(f"fit ridge={lam}, peak rss {peak_rss_mb()} MB")
-    thr = float(np.quantile(score(model, Xva), .95))
     val_dates, test_dates = dates[a + 1:b], dates[b + 1:]
-    results = {}
-    for name, ds, mask in [("validation", val_dates, va), ("test", test_dates, te)]:
-        daily, trades, picks = I.simulate(ds, S, model, thr)
-        rd, rt, _ = I.simulate(ds, S, model, thr, random_seed=7, counts=picks)
-        results[name] = {"model": I.summarize(daily, trades), "random": I.summarize(rd, rt), "spy_intraday": I.summarize(I.spy_intraday(ds, S)),
-                         "ic": rank_ic(score(model, X[mask]), ranks(Y[mask])), "samples": int(len(Y[mask]))}
     now = dt.datetime.now(dt.timezone.utc)
-    version = "day-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + digest[:8]
-    model.update(protocol=1, version=version, trained_at=now.isoformat(), features=I.FEATURES, threshold=thr, horizon_bars=I.HORIZON,
-                 slot_minutes=I.SLOT, positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=sorted(bars),
-                 dataset_sha256=digest, dataset_range=[dates[0], dates[-1]], train_range=[dates[0], dates[a - 1]],
-                 validation_range=[val_dates[0], val_dates[-1]], test_range=[test_dates[0], test_dates[-1]], validation_ic_for_lambda=val_ic,
-                 role="challenger", trainer="python/retrain.py", **results)
-    return model
+    models = {}
+    for recipe in recipes:
+        features = RECIPES[recipe]
+        moments, view = (M, S) if recipe == "base" else (MC, CalendarView(S))
+        best = None
+        for lam in [1, 10, 100, 1000]:
+            m = fit(moments, lam)
+            ic = rank_ic(score(m, Xva, cal_bits=CB[va]), rva)
+            if best is None or ic > best[1]:
+                best = (lam, ic, m)
+        lam, val_ic, model = best
+        log(f"{recipe}: fit ridge={lam}, peak rss {peak_rss_mb()} MB")
+        thr = float(np.quantile(score(model, Xva, cal_bits=CB[va]), .95))
+        results = {}
+        for name, ds, mask in [("validation", val_dates, va), ("test", test_dates, te)]:
+            daily, trades, picks = I.simulate(ds, view, model, thr)
+            rd, rt, _ = I.simulate(ds, view, model, thr, random_seed=7, counts=picks)
+            results[name] = {"model": I.summarize(daily, trades), "random": I.summarize(rd, rt), "spy_intraday": I.summarize(I.spy_intraday(ds, S)),
+                             "ic": rank_ic(score(model, X[mask], cal_bits=CB[mask]), ranks(Y[mask])), "samples": int(len(Y[mask]))}
+        version = "day-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + digest[:8] + ("" if recipe == "base" else "-cal")
+        model.update(protocol=1, version=version, trained_at=now.isoformat(), features=features, threshold=thr, horizon_bars=I.HORIZON,
+                     slot_minutes=I.SLOT, positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=sorted(bars),
+                     dataset_sha256=digest, dataset_range=[dates[0], dates[-1]], train_range=[dates[0], dates[a - 1]],
+                     validation_range=[val_dates[0], val_dates[-1]], test_range=[test_dates[0], test_dates[-1]], validation_ic_for_lambda=val_ic,
+                     role="challenger", recipe=recipe, trainer="python/retrain.py", **results)
+        models[recipe] = model
+    return models
 
 
 def digest_of(bars):
@@ -333,12 +379,17 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--out", default=str(ROOT / "models/day-challenger.json"))
+    p.add_argument("--out-cal", default=str(ROOT / "models/day-challenger-cal.json"))
+    p.add_argument("--recipes", default="base,calendar", help="comma-separated: base, calendar")
     p.add_argument("--cache", help="save fetched bars here (npz), or read them with --no-fetch")
     p.add_argument("--no-fetch", action="store_true")
     a = p.parse_args()
-    out = pathlib.Path(a.out)
-    if out.resolve().name == "day-active.json":
-        raise SystemExit("refusing to write day-active.json; promotion is manual")
+    recipes = [r.strip() for r in a.recipes.split(",") if r.strip()]
+    if not recipes or any(r not in RECIPES for r in recipes):
+        raise SystemExit(f"--recipes must be a subset of {','.join(RECIPES)}")
+    outs = {"base": pathlib.Path(a.out), "calendar": pathlib.Path(a.out_cal)}
+    if any(outs[r].resolve().name == "day-active.json" for r in recipes) or outs["base"].resolve() == outs["calendar"].resolve():
+        raise SystemExit("refusing to write day-active.json (promotion is manual) or both recipes to one file")
     t0 = time.time()
     active_path = ROOT / "models/day-active.json"
     active = json.loads(active_path.read_text()) if active_path.exists() else {}
@@ -351,18 +402,20 @@ def main():
             save_cache(a.cache, bars)
     t_fetch = time.time() - t0
     log(f"bars ready: {len(bars)} symbols, peak rss {peak_rss_mb()} MB")
-    model = train(bars, digest_of(bars))
-    model["champion"] = active.get("version")
-    tmp = out.with_suffix(out.suffix + ".tmp")
-    tmp.write_text(json.dumps(model, indent=2))
-    tmp.replace(out)
-    v, te = model["validation"], model["test"]
-    print(json.dumps({"ok": True, "challenger": model["version"], "champion": model["champion"], "out": str(out),
-                      "dataset_range": model["dataset_range"], "symbols": len(bars), "requests": requests,
-                      "ridge": model["ridge"], "threshold": model["threshold"],
-                      "test_bp_day": round(te["model"]["daily_mean_bp"], 2), "test_random_bp_day": round(te["random"]["daily_mean_bp"], 2),
-                      "val_bp_day": round(v["model"]["daily_mean_bp"], 2), "val_random_bp_day": round(v["random"]["daily_mean_bp"], 2),
-                      "fetch_s": round(t_fetch), "total_s": round(time.time() - t0), "peak_rss_mb": peak_rss_mb()}))
+    models = train(bars, digest_of(bars), recipes)
+    for recipe, model in models.items():
+        out = outs[recipe]
+        model["champion"] = active.get("version")
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(json.dumps(model, indent=2))
+        tmp.replace(out)
+        v, te = model["validation"], model["test"]
+        print(json.dumps({"ok": True, "recipe": recipe, "challenger": model["version"], "champion": model["champion"], "out": str(out),
+                          "dataset_range": model["dataset_range"], "symbols": len(bars), "requests": requests,
+                          "ridge": model["ridge"], "threshold": model["threshold"],
+                          "test_bp_day": round(te["model"]["daily_mean_bp"], 2), "test_random_bp_day": round(te["random"]["daily_mean_bp"], 2),
+                          "val_bp_day": round(v["model"]["daily_mean_bp"], 2), "val_random_bp_day": round(v["random"]["daily_mean_bp"], 2),
+                          "fetch_s": round(t_fetch), "total_s": round(time.time() - t0), "peak_rss_mb": peak_rss_mb()}), flush=True)
 
 
 if __name__ == "__main__":

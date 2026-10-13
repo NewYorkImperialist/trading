@@ -572,9 +572,15 @@ fn retrain(a: &App, script: String) {
             .output();
         let message = match tokio::time::timeout(std::time::Duration::from_secs(books::RETRAIN_TIMEOUT_SECS), run).await {
             Ok(Ok(out)) => {
+                // One summary line per trained model (python/retrain.py prints one per output file).
                 let text = String::from_utf8_lossy(&out.stdout);
-                let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim().to_string();
-                format!("Retrain {}: {}", if out.status.success() { "done" } else { "failed" }, last.chars().take(300).collect::<String>())
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                let status = if out.status.success() { "done" } else { "failed" };
+                let n = lines.len().min(3);
+                for l in &lines[lines.len() - n..lines.len().saturating_sub(1)] {
+                    event(&a, &format!("Retrain {status}: {}", l.chars().take(300).collect::<String>()));
+                }
+                format!("Retrain {status}: {}", lines.last().copied().unwrap_or("no output").chars().take(300).collect::<String>())
             }
             Ok(Err(e)) => format!("Retrain could not start: {e}"),
             Err(_) => "Retrain timed out after 20 minutes and was stopped".into(),
@@ -624,18 +630,18 @@ fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
     save_book(a, name, &mut book, prices)
 }
 
-pub const CHALLENGER_MODEL: &str = "models/day-challenger.json";
-
-/// Book names: "random" first, then one per challenger script (file stem), then the strategy books; the
-/// challenger-model book only while models/day-challenger.json exists.
+/// Book names: "random" first, then one per challenger script (file stem), then the strategy books; each
+/// challenger-model book (books::CHALLENGERS) only while its model file exists.
 pub fn shadow_names(a: &App) -> Vec<String> {
     let mut names = vec!["random".to_string()];
     for c in &a.cfg.challengers {
         names.push(std::path::Path::new(c).file_stem().and_then(|s| s.to_str()).unwrap_or("challenger").to_string());
     }
     names.extend(["dip", "top2", "yolo", "short", "pairs"].map(String::from));
-    if std::path::Path::new(CHALLENGER_MODEL).exists() {
-        names.push("challenger".into());
+    for (key, file) in books::CHALLENGERS {
+        if std::path::Path::new(file).exists() {
+            names.push(key.into());
+        }
     }
     names.push("scan".into());
     names
@@ -952,14 +958,15 @@ pub async fn tick(a: &App) -> Result<()> {
     if let Err(e) = pairs_step(a, &bars, &prices, &session, slot, minute, close_minute).await {
         event(a, &format!("Pairs book failed: {e}"));
     }
-    if let Some(model) = books::challenger_model(CHALLENGER_MODEL) {
+    for (key, file) in books::CHALLENGERS {
+        let Some(model) = books::challenger_model(file) else { continue };
         let result: Result<()> = super::intraday::infer(&model, now, &bars).map_err(|e| e.into()).and_then(|out| {
             let thr = out["threshold"].as_f64().ok_or("Challenger model threshold missing")?;
-            put(a, "signals:challenger", &out)?;
-            shadow_step(a, "challenger", &out["signals"], thr, &prices, &session, slot)
+            put(a, &format!("signals:{key}"), &out)?;
+            shadow_step(a, key, &out["signals"], thr, &prices, &session, slot)
         });
         if let Err(e) = result {
-            event(a, &format!("Challenger model failed: {e}"));
+            event(a, &format!("Challenger model {key} failed: {e}"));
         }
     }
     if let Err(e) = scan_step(a, &session, prev, slot, minute).await {

@@ -33,6 +33,9 @@ RULES = {
         "baselines": ["random", "benchmark", "rule"],   # never challengers
         "min_sessions": 20,                # complete trading days (09:30 → 15:50 ET)
         "complete_after": (15, 45),        # a session counts once it has a point at/after 15:45 ET
+        # Model challengers (nightly retrain, src/books.rs CHALLENGERS): the file a user-confirmed promotion would
+        # copy over models/day-active.json. Other non-baseline books are strategies (no model file to swap in).
+        "model_files": {"challenger": "models/day-challenger.json", "challenger_cal": "models/day-challenger-cal.json"},
     },
     "crypto": {
         "live": "slow",
@@ -204,6 +207,8 @@ def evaluate(kind, points, status, now=None):
         verdicts.append({"book": live, "role": "live", "vs_random": gap_stats(rets[live], rets[rnd])})
     for c in challengers:
         v = {"book": c, "role": "challenger"}
+        if c in cfg.get("model_files", {}):
+            v["model_file"] = cfg["model_files"][c]   # informational: this script never copies it
         v["vs_live"] = gap_stats(rets[c], rets.get(live, {}))
         v["vs_random"] = gap_stats(rets[c], rets.get(rnd, {}))
         v["verdict"], v["reasons"] = decide(kind, c, v, metrics)
@@ -286,6 +291,8 @@ def print_report(res):
             print(f"  {v['verdict']:<8}{v['book']}: {g('vs_live')} | {g('vs_random')}")
             for r in v["reasons"]:
                 print(f"           - {r}")
+            if v["verdict"] == "PROMOTE" and v.get("model_file"):
+                print(f"           → proposal only: copy {v['model_file']} over models/day-active.json after you confirm")
             if v.get("behaviour_check"):
                 print(f"           · behaviour {v['behaviour_check']}")
     if not any(v["role"] == "challenger" for v in res["verdicts"]):
@@ -314,10 +321,15 @@ def synthetic(n_days, books, seed=1):
 
 def selftest():
     books = {"ml": (0.0, 0.004), "random": (-0.0002, 0.004), "benchmark": (0.0002, 0.006),
-             "better": (0.0040, 0.003), "equal": (0.0, 0.004), "worse": (-0.0030, 0.004)}
+             "better": (0.0040, 0.003), "equal": (0.0, 0.004), "worse": (-0.0030, 0.004),
+             "challenger": (0.0, 0.004), "challenger_cal": (0.0040, 0.003)}
     res = evaluate("stocks", synthetic(40, books), {})
     v = {x["book"]: x for x in res["verdicts"] if x["role"] == "challenger"}
     checks = {
+        "both model challengers judged, with their files": v["challenger"].get("model_file") == "models/day-challenger.json"
+            and v["challenger_cal"].get("model_file") == "models/day-challenger-cal.json",
+        "calendar challenger clearly better → PROMOTE (proposal only)": v["challenger_cal"]["verdict"] == "PROMOTE",
+        "strategy books carry no model file": "model_file" not in v["better"],
         "clearly better → PROMOTE": v["better"]["verdict"] == "PROMOTE",
         "equal → KEEP": v["equal"]["verdict"] == "KEEP",
         "worse → KEEP, more data won't help": v["worse"]["verdict"] == "KEEP"

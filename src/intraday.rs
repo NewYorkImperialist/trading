@@ -1,7 +1,8 @@
 // Intraday stock model inference in Rust: a line-for-line port of python/intraday.py's "infer" action
 // (regular-session filter, the same 10 features, standardization, ridge score). Same request and response JSON.
-// The model weights still come from models/day-active.json, trained in Python.
-use chrono::{DateTime, Duration, Timelike, Utc};
+// The model weights still come from models/day-active.json, trained in Python. A model whose "features" list adds
+// the calendar columns (python/intraday.py CALENDAR) gets them appended after the 10 base features.
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
 use chrono_tz::America::New_York;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -9,6 +10,27 @@ use std::collections::BTreeMap;
 pub const FEATURES: [&str; 10] = [
     "ret_5m", "ret_15m", "ret_30m", "dist_vwap", "range_pos", "vol_ratio", "gap", "minutes_since_open", "spy_ret_30m", "rel_ret_30m",
 ];
+/// Optional calendar features, in this order after the base 10: Monday, Friday, the bar starts in the first hour,
+/// the bar starts in the last hour (python/intraday.py CALENDAR / calendar_features).
+pub const CALENDAR: [&str; 4] = ["dow_mon", "dow_fri", "tod_open", "tod_close"];
+
+/// The model's feature list: the base 10, optionally followed by all 4 calendar features. Models without a
+/// "features" key are the base 10. Anything else is rejected rather than scored wrongly.
+fn feature_list(model: &Value) -> Result<Vec<&'static str>, String> {
+    let all: Vec<&'static str> = FEATURES.iter().chain(CALENDAR.iter()).copied().collect();
+    let Some(list) = model["features"].as_array() else { return Ok(all[..FEATURES.len()].to_vec()) };
+    let names: Vec<&str> = list.iter().filter_map(|x| x.as_str()).collect();
+    if (names.len() != FEATURES.len() && names.len() != all.len()) || names.iter().zip(&all).any(|(a, b)| a != b) {
+        return Err(format!("Unsupported model features: {names:?}"));
+    }
+    Ok(all[..names.len()].to_vec())
+}
+
+/// Calendar columns for a bar starting `minute` minutes after 09:30 ET on a session falling on `day`.
+fn calendar_features(day: Weekday, minute: i64) -> [f64; 4] {
+    let b = |x: bool| if x { 1. } else { 0. };
+    [b(day == Weekday::Mon), b(day == Weekday::Fri), b(minute < 60), b(minute >= 330)]
+}
 
 #[derive(Clone, Debug)]
 struct Bar {
@@ -120,9 +142,12 @@ pub fn infer(model: &Value, now: DateTime<Utc>, bars: &Value) -> Result<Value, S
     let mean: Vec<f64> = model["mean"].as_array().ok_or("model.mean")?.iter().filter_map(|x| x.as_f64()).collect();
     let std: Vec<f64> = model["std"].as_array().ok_or("model.std")?.iter().filter_map(|x| x.as_f64()).collect();
     let coef: Vec<f64> = model["coef"].as_array().ok_or("model.coef")?.iter().filter_map(|x| x.as_f64()).collect();
-    if mean.len() != 10 || std.len() != 10 || coef.len() != 11 {
-        return Err("Model shape does not match the 10 intraday features".into());
+    let names = feature_list(model)?;
+    let p = names.len();
+    if mean.len() != p || std.len() != p || coef.len() != p + 1 {
+        return Err(format!("Model shape does not match its {p} intraday features"));
     }
+    let weekday = now.with_timezone(&New_York).weekday();
     let today = et_date(now);
     let mut cur: BTreeMap<String, Vec<Bar>> = BTreeMap::new();
     let mut prev: BTreeMap<String, Vec<Bar>> = BTreeMap::new();
@@ -155,20 +180,21 @@ pub fn infer(model: &Value, now: DateTime<Utc>, bars: &Value) -> Result<Value, S
             }
             _ => 0.,
         };
-        let mut x = [0.; 10];
+        let mut x = [0.; 14];
         x[..8].copy_from_slice(f8);
         x[8] = s;
         x[9] = f8[2] - s;
+        x[10..].copy_from_slice(&calendar_features(weekday, m));
         let mut score = coef[0];
-        let z: Vec<f64> = (0..10).map(|k| (x[k] - mean[k]) / std[k]).collect();
+        let z: Vec<f64> = (0..p).map(|k| (x[k] - mean[k]) / std[k]).collect();
         // numpy's `z @ coef[1:]` is a dot product; summation order matches a plain left-to-right loop closely.
         let mut dot = 0.;
-        for k in 0..10 {
+        for k in 0..p {
             dot += z[k] * coef[k + 1];
         }
         score += dot;
         if score.is_finite() {
-            let features: Map<String, Value> = FEATURES.iter().zip(x.iter()).map(|(k, v)| (k.to_string(), json!(v))).collect();
+            let features: Map<String, Value> = names.iter().zip(x.iter()).map(|(k, v)| (k.to_string(), json!(v))).collect();
             out.insert(sym.clone(), json!({"score":score,"features":features,"bar_minute":m}));
         }
     }
@@ -212,6 +238,91 @@ mod tests {
         }
         assert!(checked > 0);
         println!("intraday parity: {checked} symbol-scores, worst |Δ| = {worst:e}");
+    }
+
+    /// A 10-feature model scores exactly as before calendar support: the score is bit-for-bit the original
+    /// 10-term formula over the returned features, and only the 10 base features are returned.
+    #[test]
+    fn base_models_score_bit_identically() {
+        let Ok(f) = std::fs::File::open("tests/fixtures/intraday_cases.json.gz") else { return };
+        let model: Value = serde_json::from_str(&std::fs::read_to_string("tests/fixtures/intraday_model.json").unwrap()).unwrap();
+        let mut no_list = model.clone();
+        no_list.as_object_mut().unwrap().remove("features");
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(f).read_to_string(&mut text).unwrap();
+        let days: Vec<Value> = serde_json::from_str(&text).unwrap();
+        let v = |k: &str| model[k].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<f64>>();
+        let (mean, std, coef) = (v("mean"), v("std"), v("coef"));
+        let mut checked = 0;
+        for day in &days {
+            for case in day["cases"].as_array().unwrap() {
+                let now = DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap().with_timezone(&Utc);
+                let got = infer(&model, now, &day["bars"]).unwrap();
+                assert_eq!(got, infer(&no_list, now, &day["bars"]).unwrap(), "a missing features list means the base 10");
+                for (sym, g) in got["signals"].as_object().unwrap() {
+                    let feats = g["features"].as_object().unwrap();
+                    assert_eq!(feats.len(), 10, "{sym}");
+                    let x: Vec<f64> = FEATURES.iter().map(|k| feats[*k].as_f64().unwrap()).collect();
+                    let z: Vec<f64> = (0..10).map(|k| (x[k] - mean[k]) / std[k]).collect();
+                    let mut dot = 0.;
+                    for k in 0..10 {
+                        dot += z[k] * coef[k + 1];
+                    }
+                    assert_eq!(g["score"].as_f64().unwrap().to_bits(), (coef[0] + dot).to_bits(), "{sym} at {now}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    /// Fixture from python/gen_intraday_cal_fixture.py: a 14-feature model (base + calendar) on real bars,
+    /// including Monday, Friday, first-hour and last-hour bars.
+    #[test]
+    fn calendar_model_matches_python() {
+        let Ok(f) = std::fs::File::open("tests/fixtures/intraday_cal_cases.json.gz") else { return };
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(f).read_to_string(&mut text).unwrap();
+        let fix: Value = serde_json::from_str(&text).unwrap();
+        let model = &fix["model"];
+        let (mut checked, mut worst, mut seen) = (0, 0f64, [0usize; 4]);
+        for day in fix["days"].as_array().unwrap() {
+            for case in day["cases"].as_array().unwrap() {
+                let now = DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap().with_timezone(&Utc);
+                let got = infer(model, now, &day["bars"]).unwrap();
+                let want = &case["expected"]["signals"];
+                assert_eq!(got["signals"].as_object().unwrap().len(), want.as_object().unwrap().len(), "symbol count at {now}");
+                for (sym, w) in want.as_object().unwrap() {
+                    let g = &got["signals"][sym];
+                    let d = (g["score"].as_f64().unwrap() - w["score"].as_f64().unwrap()).abs();
+                    worst = worst.max(d);
+                    assert!(d < 1e-12, "{sym} at {now}: rust {} python {}", g["score"], w["score"]);
+                    for k in FEATURES.iter().chain(CALENDAR.iter()) {
+                        let fd = (g["features"][*k].as_f64().unwrap() - w["features"][*k].as_f64().unwrap()).abs();
+                        assert!(fd < 1e-12, "{sym} {k} at {now}: rust {} python {}", g["features"][*k], w["features"][*k]);
+                    }
+                    for (i, k) in CALENDAR.iter().enumerate() {
+                        seen[i] += (g["features"][*k].as_f64().unwrap() == 1.) as usize;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0 && seen.iter().all(|&n| n > 0), "every calendar flag must be exercised: {seen:?}");
+        println!("calendar parity: {checked} symbol-scores, worst |Δ| = {worst:e}, flags set {seen:?}");
+    }
+
+    #[test]
+    fn rejects_unknown_or_partial_feature_lists() {
+        let mut m = json!({"mean":vec![0.0;11],"std":vec![1.0;11],"coef":vec![0.0;12],"threshold":0.001,"version":"t"});
+        let mut names: Vec<&str> = FEATURES.to_vec();
+        names.push("dow_mon");
+        m["features"] = json!(names);
+        assert!(infer(&m, Utc::now(), &json!({})).is_err());
+        names.pop();
+        names.push("moon_phase");
+        m["features"] = json!(names);
+        assert!(infer(&m, Utc::now(), &json!({})).is_err());
     }
 
     #[test]

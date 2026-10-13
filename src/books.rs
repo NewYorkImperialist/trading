@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// Keys, plain names and descriptions of every simulated book, for the dashboard (`books_meta`).
-pub const META: [(&str, &str, &str); 9] = [
+pub const META: [(&str, &str, &str); 10] = [
     ("random", "Random picks", "The bot's own scores shuffled across symbols: same timing, same policy, no skill"),
     ("dip", "Buy the dip", "Holds the 5 worst trailing 60-minute performers, 10% each, re-picked every 15 minutes"),
     ("top2", "Top-2 momentum", "Holds the 2 best trailing 60-minute performers, 25% each, re-picked every 15 minutes"),
@@ -16,6 +16,7 @@ pub const META: [(&str, &str, &str); 9] = [
     ("short", "Shorts only", "Shorts the 5 lowest-scoring symbols, 10% each: the live forward test of short selling"),
     ("pairs", "Pairs", "10 correlated pairs, 20-day hedge; enters when the spread is 2.5 sigma stretched, exits when it closes"),
     ("challenger", "Challenger model", "models/day-challenger.json (nightly retrain) through the bot's exact policy"),
+    ("challenger_cal", "Challenger + calendar", "models/day-challenger-cal.json: the nightly retrain plus Monday/Friday and first/last-hour features, same policy"),
     ("scan", "Most-active scan", "The bot's model and policy on today's 40 most-active US stocks over $5"),
     ("benchmark", "SPY hold", "Starting capital held in SPY"),
 ];
@@ -37,6 +38,9 @@ pub const MAX_PAIRS: usize = 5;
 /// Nightly retrain time (ET minute of day) and timeout.
 pub const RETRAIN_MINUTE: u32 = 17 * 60 + 10;
 pub const RETRAIN_TIMEOUT_SECS: u64 = 20 * 60;
+/// Challenger-model books: (book key, model file written by the nightly retrain). Each runs through the bot's
+/// exact policy and is hidden until its file exists.
+pub const CHALLENGERS: [(&str, &str); 2] = [("challenger", "models/day-challenger.json"), ("challenger_cal", "models/day-challenger-cal.json")];
 
 pub fn pair_key(a: &str, b: &str) -> String {
     format!("{a}/{b}")
@@ -251,20 +255,23 @@ pub fn retrain_due(et: DateTime<Tz>, last: &Value) -> bool {
     weekday && et.hour() * 60 + et.minute() >= RETRAIN_MINUTE && last.as_str() != Some(et.date_naive().to_string().as_str())
 }
 
-static CHALLENGER: Mutex<Option<(String, SystemTime, Value)>> = Mutex::new(None);
+static CHALLENGER: Mutex<BTreeMap<String, (SystemTime, Value)>> = Mutex::new(BTreeMap::new());
 
-/// The challenger model at `path`, re-read only when the file's modification time changes. None when absent
-/// or unreadable (the book is then hidden).
+/// The challenger model at `path`, re-read only when the file's modification time changes (cached per path).
+/// None when absent or unreadable (the book is then hidden).
 pub fn challenger_model(path: &str) -> Option<Value> {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     let mut cache = CHALLENGER.lock().unwrap();
-    if let Some((p, t, v)) = cache.as_ref() {
-        if p == path && *t == mtime {
+    let Some(mtime) = std::fs::metadata(path).and_then(|m| m.modified()).ok() else {
+        cache.remove(path);
+        return None;
+    };
+    if let Some((t, v)) = cache.get(path) {
+        if *t == mtime {
             return Some(v.clone());
         }
     }
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    *cache = Some((path.to_string(), mtime, v.clone()));
+    cache.insert(path.to_string(), (mtime, v.clone()));
     Some(v)
 }
 
@@ -403,8 +410,25 @@ mod tests {
         assert_eq!(challenger_model(p).unwrap()["version"], "a");
         f.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000)).unwrap();
         assert_eq!(challenger_model(p).unwrap()["version"], "b");
+        // A second challenger file is cached separately: reading it never evicts or confuses the first.
+        let cal = dir.join("day-challenger-cal.json");
+        let c = cal.to_str().unwrap();
+        assert!(challenger_model(c).is_none());
+        std::fs::write(&cal, r#"{"version":"cal"}"#).unwrap();
+        assert_eq!(challenger_model(c).unwrap()["version"], "cal");
+        assert_eq!(challenger_model(p).unwrap()["version"], "b");
         std::fs::remove_file(&path).unwrap();
         assert!(challenger_model(p).is_none());
+        assert_eq!(challenger_model(c).unwrap()["version"], "cal");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_challenger_has_dashboard_metadata() {
+        let keys: Vec<String> = CHALLENGERS.iter().map(|(k, _)| k.to_string()).collect();
+        let m = meta(&keys);
+        assert_eq!(m[0]["name"], "Challenger model");
+        assert_eq!(m[1]["name"], "Challenger + calendar");
+        assert!(CHALLENGERS.iter().all(|(_, f)| f.starts_with("models/day-challenger") && f.ends_with(".json")));
     }
 }
