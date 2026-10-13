@@ -156,7 +156,7 @@
 
 <header class="top">
   <div class="brand"><i></i>TRADING LAB</div>
-  <span class="modes"><button data-mode="stocks">Stocks</button><button data-mode="crypto">Crypto</button><button data-mode="mm">Market making</button></span>
+  <span class="modes"><button data-mode="stocks">Stocks</button><button data-mode="crypto">Crypto</button><button data-mode="mm">Citadel</button></span>
   <div class="stat"><span class="l">Net value</span><span class="v">{topBar.nav ? money(topBar.nav) : "—"}</span></div>
   <div class="stat"><span class="l">Today</span><span class="v">{#if topBar.nav && topBar.last}<span class={cl(topBar.nav - topBar.last)}>{sg(topBar.nav - topBar.last)} ({sg((topBar.nav / topBar.last - 1) * 100)}%)</span>{:else}—{/if}</span></div>
   <div class="stat"><span class="l">Cash</span><span class="v">{topBar.ml.cash != null ? money(+topBar.ml.cash) : "—"}</span></div>

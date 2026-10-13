@@ -153,7 +153,7 @@
 
 <div class="mm-head">
   <div class="name">TRADING LAB</div>
-  <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
+  <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">CITADEL</b></div>
   <div><span>MARKET</span><b>BTC-USD · KRAKEN BOOK</b></div>
   <div><b class="mm-sim">SIMULATION · {source === "live" ? "LIVE BOOK" : source === "demo" ? "DEMO DATA" : "CONNECTING"}</b></div>
   <div class="mm-lat" title="How long it takes us to see the market and move our quote. Slower quotes get traded against when the price moves."><span>OUR SPEED</span>

@@ -138,7 +138,7 @@
 
 <div class="head">
   <div class="f name">TRADING LAB</div>
-  <div class="mode"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
+  <div class="mode"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">CITADEL</b></div>
   <div class="f"><span>ACCT</span>ALPACA PAPER · CRYPTO</div>
   <div class="f"><span>SLOW BOT</span><b class="hi">{nav.value}</b></div>
   <div class="f"><span>24H</span><b><span class={nav.tone}>{nav.day}</span></b></div>
