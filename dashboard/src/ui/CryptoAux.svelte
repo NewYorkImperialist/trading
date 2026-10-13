@@ -6,8 +6,8 @@
   import Hero from "./Hero.svelte";
   import type { Bar } from "../charts";
   import { et, fmtNum as f, signed as sg, money, tone as cl, poll, shortOrderId, type Obj } from "../live";
-  import { CRANGES, DEFAULT_PAIRS, COIN_NAMES, BOOKS, NotRunning, loadCView, applyCQuote, feedMarkers, cEquitySeries, feesOf, dpOf, base,
-    type CRange, type CView } from "../crypto-live";
+  import { CRANGES, DEFAULT_PAIRS, COIN_NAMES, cBooks, hiddenCBooks, saveHiddenCBooks, NotRunning, loadCView, applyCQuote, feedMarkers, cEquitySeries, feesOf, dpOf, base,
+    type CBook, type CRange, type CView } from "../crypto-live";
   import { cStatus, cQuotes, cEquity } from "../crypto-stores";
   import { now } from "../stores";
 
@@ -73,24 +73,35 @@
     colors: COLORS, font: "IBM Plex Mono", fontSize: fs() * .9, axisW: 64, base: 1e6, emptyText: "No history yet",
     percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; }, onPick: (k: string) => { focus = k; } };
   let eqHover = $state(-1), focus = $state("slow");
+  // Books from the server's books_meta; the dot in Standings hides or shows a line (shared with the main terminal).
+  let books: CBook[] = $derived(cBooks(st));
+  let hidden = $state(hiddenCBooks());
+  const toggle = (k: string) => {
+    if (k === "slow") return;
+    const h = new Set<string>(hidden); h.has(k) ? h.delete(k) : h.add(k); hidden = h; saveHiddenCBooks(h);
+    if (h.has(focus)) focus = "slow";
+  };
+  const bookOf = (k: string) => books.find(b => b.key === k);
   let race = $derived.by(() => {
     const { dates, series } = cEquitySeries(eqPoints, eqRange);
     eqOpts.base = st?.capital || 1e6; eqOpts.fontSize = fs() * .9;
-    const list = BOOKS.map(b => ({ key: b.key, values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length);
+    const list = books.filter(b => b.key === "slow" || !hidden.has(b.key))
+      .map(b => ({ key: b.key, values: series[b.key] || [], color: v(b.color), name: b.name + (b.sim ? " (sim)" : ""), width: b.key === "slow" ? 1.4 : 1, opacity: .8 }))
+      .filter(s => s.key === "slow" || s.values.length);
     const fi = list.findIndex(x => x.key === focus);
     if (fi > 0) list.unshift(...list.splice(fi, 1));
     return { dates, series: list };
   });
   let hero = $derived.by(() => {
-    const meta = BOOKS.find(b => b.key === focus) || BOOKS[0], bk = st?.books?.[meta.key], live = bk?.equity != null ? +bk.equity : null;
+    const meta = bookOf(focus) || books[0], bk = st?.books?.[meta.key], live = bk?.equity != null ? +bk.equity : null;
     const s = race.series.find(x => x.key === meta.key)?.values || [], i = eqHover;
     const hovering = i >= 0 && i < s.length - 1;
-    return { name: meta.id + (meta.key === "slow" ? "" : " (SIM)"), color: v(meta.color), value: hovering ? s[i] : live, start: s[0] ?? live,
+    return { name: meta.id + (meta.sim ? " (SIM)" : ""), color: v(meta.color), value: hovering ? s[i] : live, start: s[0] ?? live,
       at: hovering ? `${et(race.dates[i]).date.slice(5)} ${et(race.dates[i]).hm}` : null, cash: !hovering && bk?.cash != null ? +bk.cash : null };
   });
   let standings = $derived.by(() => {
     const cap = st?.capital || 1e6;
-    return BOOKS.map(b => { const bk = st?.books?.[b.key] || {}, e = bk.equity != null ? +bk.equity : null; return { ...b, e, fees: feesOf(bk), t: e == null ? null : e / cap - 1 }; })
+    return books.map(b => { const bk = st?.books?.[b.key] || {}, e = bk.equity != null ? +bk.equity : null; return { ...b, e, fees: feesOf(bk), t: e == null ? null : e / cap - 1 }; })
       .sort((a, b) => (b.e ?? -1) - (a.e ?? -1));
   });
   let top = $derived.by(() => {
@@ -183,9 +194,9 @@
           {#if !(st?.feed || []).length}<div class="muted" style="padding:14px 16px">{down || "No trades yet."}</div>
           {:else}
             <table class="afeed"><thead><tr><th>Time</th><th>Bot</th><th>Side</th><th>Coin</th><th>Qty</th><th>Price</th><th style="text-align:left">Reason</th></tr></thead><tbody>
-              {#each st?.feed.slice(0, 100) as r}
+              {#each st?.feed.filter((r: Obj) => !hidden.has(r.book)).slice(0, 100) as r}
                 <tr><td class="muted">{et(new Date(r.time)).md} {et(new Date(r.time)).hm}</td>
-                  <td style="color:var({r.book === 'slow' ? '--up' : '--fast'});font-weight:600">{r.book === "slow" ? "Slow breakout" : r.book === "fast" ? "Fast momentum" : r.book}</td>
+                  <td style="color:var({bookOf(r.book)?.color || '--fast'});font-weight:600">{bookOf(r.book)?.name || r.book}</td>
                   <td class={r.side === "buy" ? "up" : "down"} style="font-weight:600">{r.side === "buy" ? "Buy" : "Sell"}</td><td class="tsym">{base(r.symbol || "")}</td>
                   <td>{r.qty != null ? f(+r.qty, 4) : ""}</td><td>{r.price != null ? f(+r.price, dpOf(+r.price)) : ""}</td><td>{r.reason || ""}</td></tr>
               {/each}
@@ -221,12 +232,15 @@
       <div class="eqbox" style="height:clamp(160px, 22vh, 300px)"><Equity series={race.series} dates={race.dates} opts={eqOpts} /></div>
     </div>
     <div class="card">
-      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">click a book to see its numbers</span></div>
-      <div class="race" style="grid-template-columns:auto 1fr auto auto auto">
+      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">click a book to see its numbers · ● shows/hides</span></div>
+      <div class="race" style="grid-template-columns:auto 1fr auto auto auto auto">
         {#each standings as b, i (b.key)}
-          <span class="rank">{i + 1}</span><button class="nm" class:focus={b.key === focus} onclick={() => (focus = b.key)}><i style="background:var({b.color})"></i>{b.name}</button>
+          <span class="rank">{i + 1}</span><button class="nm" class:focus={b.key === focus} class:off={hidden.has(b.key)} title={b.desc || b.name}
+            onclick={() => { if (!hidden.has(b.key)) focus = b.key; }}><i style="background:var({b.color})"></i>{b.name}{#if b.sim && !b.key.startsWith("hold")}<em> sim</em>{/if}</button>
           <span class="hi">{b.e == null ? "—" : money(b.e, 0)}</span><span class={b.t == null ? "muted" : cl(b.t)} style="font-weight:600">{b.t == null ? "" : sg(b.t * 100) + "%"}</span>
           <span class="muted" title={b.fees.sim ? "simulated fees" : "fees paid"}>{b.fees.value ? "−" + money(b.fees.value, 0) + (b.fees.sim ? " sim" : "") : ""}</span>
+          <button class="eye" class:off={hidden.has(b.key)} disabled={b.key === "slow"} title={b.key === "slow" ? "The real bot always shows" : hidden.has(b.key) ? "Show on chart" : "Hide from chart"}
+            onclick={() => toggle(b.key)}>{hidden.has(b.key) ? "○" : "●"}</button>
         {/each}
       </div>
     </div>

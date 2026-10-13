@@ -1,5 +1,7 @@
 /* Crypto views: book colors plus the terminal grid. Loaded on top of terminal.css or aux.css. */
-:root { --fast: #f0a020; --rand: #b48cff; --btc: #8c8c8c; --all: #4fb3e8; }
+:root { --fast: #f0a020; --rand: #b48cff; --btc: #8c8c8c; --all: #4fb3e8;
+  /* Practice books: muted so the real bot and its benchmarks stay the loudest lines. */
+  --randf: #7d6fae; --dip: #e07a5f; --revert: #3fb8a0; --trend: #d77fb3; }
 
 main.crypto {
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) clamp(400px, 27vw, 600px);
@@ -33,5 +35,7 @@ main.crypto {
 .wl-radar .st { font-size: .78em; font-weight: 600; letter-spacing: .05em; min-width: 5.5em; text-align: right; }
 .st.in { color: var(--up); } .st.near { color: var(--sma); } .st.watch { color: var(--faint); }
 .afeed td:last-child { white-space: normal; text-align: left; }
+.race button.nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.race button.nm i { flex: none; }
 
 @media (max-width: 1280px) { .center { align-content: start; } }

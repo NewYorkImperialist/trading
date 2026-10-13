@@ -8,14 +8,30 @@ export const DEFAULT_PAIRS = ["BTC/USD", "ETH/USD", "XRP/USD", "SOL/USD", "UNI/U
 export const COIN_NAMES: Record<string, string> = { BTC: "Bitcoin", ETH: "Ethereum", XRP: "XRP", SOL: "Solana", UNI: "Uniswap", LINK: "Chainlink",
   AVAX: "Avalanche", LTC: "Litecoin", DOT: "Polkadot", AAVE: "Aave", ADA: "Cardano", DOGE: "Dogecoin", BCH: "Bitcoin Cash" };
 
-// Book order, names and colors (CSS variables) for the race.
-export const BOOKS = [
-  { key: "slow", id: "SLOW BREAKOUT", name: "Slow breakout", color: "--up" },
-  { key: "fast", id: "FAST MOMENTUM", name: "Fast momentum", color: "--fast" },
-  { key: "random", id: "RANDOM PICKS", name: "Random picks", color: "--rand" },
-  { key: "hold_btc", id: "HOLD BTC", name: "Hold BTC", color: "--btc" },
-  { key: "hold_all", id: "HOLD ALL 13", name: "Hold all 13", color: "--all" },
+// Book order, names and colors (CSS variables) for the race. The server's books_meta (when present) decides which
+// books exist and their names; this list is the fallback for older servers.
+export type CBook = { key: string; id: string; name: string; color: string; short: string; sim: boolean; desc?: string };
+const COLOR: Record<string, string> = { slow: "--up", fast: "--fast", random: "--rand", random_fast: "--randf", dip: "--dip", revert: "--revert",
+  trend: "--trend", hold_btc: "--btc", hold_all: "--all" };
+const SHORT: Record<string, string> = { slow: "SLOW", fast: "FAST", random: "RANDOM", random_fast: "RND FAST", dip: "DIP", revert: "REVERT",
+  trend: "TREND", hold_btc: "BTC", hold_all: "ALL 13" };
+const book = (key: string, name: string, sim = true, desc?: string): CBook =>
+  ({ key, id: name.toUpperCase(), name, color: COLOR[key] || "--label", short: SHORT[key] || name.split(" ")[0].toUpperCase(), sim, desc });
+export const BOOKS: CBook[] = [
+  book("slow", "Slow breakout", false), book("fast", "Fast momentum"), book("random", "Random picks"),
+  book("hold_btc", "Hold BTC"), book("hold_all", "Hold all 13"),
 ];
+/** Books to show for a crypto status payload: books_meta order and names, else the fixed fallback list. */
+export function cBooks(st: Obj | null): CBook[] {
+  const meta = st?.books_meta;
+  if (Array.isArray(meta) && meta.length) return meta.map((m: Obj) => book(m.key, m.name, !!m.simulated, m.description));
+  return BOOKS.filter(b => !st?.books || st.books[b.key]);
+}
+// Books hidden from the race chart (legend / standings toggles); remembered per browser. Slow breakout always shows.
+export function hiddenCBooks(): Set<string> {
+  try { return new Set<string>(JSON.parse(localStorage.getItem("tl-hidden-cbooks") || "[]")); } catch { return new Set<string>(); }
+}
+export function saveHiddenCBooks(h: Set<string>) { try { localStorage.setItem("tl-hidden-cbooks", JSON.stringify([...h])); } catch { /* optional */ } }
 
 export class NotRunning extends Error {}
 
@@ -104,7 +120,8 @@ export function cEquitySeries(points: Obj[], range: "1D" | "1W" | "1M" | "ALL") 
   const slow = by.slow || [];
   const n = slow.length;
   const out: Record<string, number[]> = {};
-  for (const b of BOOKS) { const s = by[b.key] || []; out[b.key] = s.length >= n ? s.slice(s.length - n).map(p => p.e) : []; }
+  // Books added later have shorter histories: they get no line until they cover the visible range.
+  for (const [k, s] of Object.entries(by)) out[k] = s.length >= n ? s.slice(s.length - n).map(p => p.e) : [];
   return { dates: slow.map(p => p.t), series: out };
 }
 
