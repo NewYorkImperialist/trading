@@ -201,7 +201,8 @@ def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="co
         w = mids[k:]
         rets = [math.log(w[i + 1] / w[i]) for i in range(len(w) - 1) if w[i] > 0]
         sigma = (sum(r * r for r in rets) / len(rets)) ** .5 if len(rets) > 5 else 0.0
-        qb, qa = strat.quotes(mid, inv, sigma)
+        # Strategies that need the clock (e.g. a fair-value model looked up as of t) implement quotes_at.
+        qb, qa = strat.quotes_at(t, mid, inv, sigma) if hasattr(strat, "quotes_at") else strat.quotes(mid, inv, sigma)
         want = {"bid": None if qb is None else min(rnd(qb, False), best_ask - tick),
                 "ask": None if qa is None else max(rnd(qa, True), best_bid + tick)}
         for side in ("bid", "ask"):
@@ -225,7 +226,7 @@ def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="co
     gross = pnl + fees
     spread = sum(q * (m - px) if s > 0 else q * (px - m) for _, s, px, q, m in fills)
     adv = {}
-    for d in (1, 10):
+    for d in (1, 5, 10, 30):
         tot = 0.0
         for tt, s, px, q, m in fills:
             m2 = mid_at(tt + d * 1000)
@@ -239,6 +240,8 @@ def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="co
         "fills": len(fills), "buys": sum(1 for f in fills if f[1] > 0), "sells": sum(1 for f in fills if f[1] < 0),
         "filled_notional": round(notional, 2), "spread_captured": round(spread, 4),
         "adverse_selection_1s": round(adv["1s"], 4), "adverse_selection_10s": round(adv["10s"], 4),
+        "adverse_selection_5s": round(adv["5s"], 4), "adverse_selection_30s": round(adv["30s"], 4),
+        "markout_bp": {k: round(v / notional * 1e4, 4) if notional else None for k, v in adv.items()},
         "fees": round(fees, 4), "gross_pnl": round(gross, 4), "net_pnl": round(pnl, 4),
         "break_even_fee": (gross / notional) if notional else None,
         "inventory": {"final": round(inv, 6), "max_abs": round(max((abs(x) for x in inv_samples), default=0), 6),
