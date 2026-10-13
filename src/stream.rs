@@ -1,4 +1,4 @@
-// Live IEX prices over Alpaca's market-data websocket (trades, quotes, minute bars) for the stock universe.
+// Live IEX prices over Alpaca's market-data websocket (quotes and minute bars; trades do not fit the free plan) for the stock universe.
 // Kept in memory only. Trading never depends on it: whenever the stream is down or quiet for over a minute,
 // callers fall back to the REST snapshots they used before.
 use super::Result;
@@ -13,6 +13,10 @@ const URL: &str = "wss://stream.data.alpaca.markets/v2/iex";
 pub const STALE_SECONDS: i64 = 60;
 /// Alpaca's free market-data plan allows at most 30 streamed symbols.
 pub const MAX_SYMBOLS: usize = 30;
+/// What to subscribe, tried in order: the free plan counts trades and quotes together against its 30, so 30 trades
+/// plus 30 quotes is refused (405). Quotes alone price everything (mid when no print); each 405 steps down a tier.
+/// (quote symbols, also minute bars)
+const TIERS: [(usize, bool); 4] = [(30, true), (30, false), (15, false), (5, false)];
 /// A quote is used for limit pricing only while this fresh and this tight.
 const QUOTE_SECONDS: i64 = 15;
 const MAX_SPREAD: f64 = 0.005;
@@ -36,6 +40,7 @@ struct State {
     last_message: Option<DateTime<Utc>>,
     reconnects: u64,
     error: Option<String>,
+    tier: usize,
 }
 
 #[derive(Default)]
@@ -97,6 +102,12 @@ impl Feed {
                     Msg::Trade { sym, price, size, time } => Some(Tick::Trade { sym: sym.clone(), t: ms(time), px: *price, size: *size }),
                     Msg::Quote { sym, bid, ask, bid_size, ask_size, time } =>
                         Some(Tick::Quote { sym: sym.clone(), t: ms(time), bid: *bid, ask: *ask, bid_size: *bid_size, ask_size: *ask_size }),
+                    // Trades are not subscribed (the 30-symbol cap): a minute bar stands in as one print of its volume
+                    // at its close, stamped at the bar's end, for the wholesaler's dollar-volume weights.
+                    Msg::Bar { sym, bar } => match (bar["c"].as_f64(), bar["v"].as_f64(), bar["t"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok())) {
+                        (Some(px), Some(size), Some(t)) if px > 0. => Some(Tick::Trade { sym: sym.clone(), t: ms(&t.with_timezone(&Utc)) + 60_000., px, size }),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 if let Some(x) = tick {
@@ -142,6 +153,18 @@ impl Feed {
         s.connected = on;
     }
 
+    /// Subscribe less after a 405 (symbol limit exceeded); stays at the last tier.
+    fn step_down(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.tier = (s.tier + 1).min(TIERS.len() - 1);
+    }
+
+    fn subscription(&self, symbols: &[String]) -> Value {
+        let (n, bars) = TIERS[self.0.lock().unwrap().tier];
+        let q = &symbols[..n.min(symbols.len())];
+        json!({"action":"subscribe","quotes":q,"bars":if bars { symbols } else { &[][..] }})
+    }
+
     fn set_error(&self, e: String) {
         self.0.lock().unwrap().error = Some(e);
     }
@@ -151,7 +174,8 @@ impl Feed {
         live(s.connected, s.last_message, now)
     }
 
-    /// Latest trades in the REST `trades/latest` shape ({"p","t"}) for the symbols the stream has seen.
+    /// Latest trades in the REST `trades/latest` shape ({"p","t"}) for the symbols the stream has seen, or the
+    /// midpoint of a fresh, tight quote when there is no print (the stream subscribes quotes only).
     /// Empty when the stream is not live, so callers fetch everything over REST.
     pub fn trades(&self, symbols: &[String], now: DateTime<Utc>) -> Value {
         let s = self.0.lock().unwrap();
@@ -160,6 +184,8 @@ impl Feed {
             for sym in symbols {
                 if let Some((p, t)) = s.trades.get(sym) {
                     out[sym] = json!({"p":p,"t":t.to_rfc3339(),"source":"stream"});
+                } else if let Some((b, a, t)) = s.quotes.get(sym).filter(|(b, a, t)| usable_quote(*b, *a, *t, now)) {
+                    out[sym] = json!({"p":(b + a) / 2.,"t":t.to_rfc3339(),"source":"stream_mid"});
                 }
             }
         }
@@ -178,7 +204,8 @@ impl Feed {
     pub fn status(&self, now: DateTime<Utc>) -> Value {
         let s = self.0.lock().unwrap();
         json!({"live":live(s.connected, s.last_message, now),"connected":s.connected,"last_message":s.last_message,
-            "symbols":s.trades.len(),"quotes":s.quotes.len(),"bars":s.bars.len(),"reconnects":s.reconnects,"error":s.error})
+            "symbols":s.trades.len(),"quotes":s.quotes.len(),"bars":s.bars.len(),"reconnects":s.reconnects,"error":s.error,
+            "subscribed":{"quotes":TIERS[s.tier].0,"bars":TIERS[s.tier].1}})
     }
 }
 
@@ -199,6 +226,7 @@ pub fn spawn(feed: Arc<Feed>, mut symbols: Vec<String>, keys: (String, String)) 
                     let e = e.to_string();
                     // 406: another connection already uses this account's single stream slot.
                     if e.contains("406") { backoff = backoff.max(120); }
+                    if e.contains("405") { feed.step_down(); }
                     feed.set_error(e);
                 }
             }
@@ -236,7 +264,7 @@ async fn run(feed: &Feed, symbols: &[String], keys: &(String, String)) -> Result
             return Err(format!("Stream error {code} {msg}").into());
         }
         if !subscribed && msgs.contains(&Msg::Authenticated) {
-            ws.send(Message::text(json!({"action":"subscribe","trades":symbols,"quotes":symbols,"bars":symbols}).to_string())).await?;
+            ws.send(Message::text(feed.subscription(symbols).to_string())).await?;
             subscribed = true;
             feed.set_connected(true);
         }
@@ -320,6 +348,38 @@ mod tests {
         assert!(matches!(&ticks[1], Tick::Quote { bid_size, ask_size, .. } if *bid_size == 3. && *ask_size == 5.));
         assert!(feed.take_ticks().is_empty(), "drained");
     }
+    #[test]
+    fn quotes_only_subscription_steps_down_on_405_and_prices_from_mid() {
+        let syms: Vec<String> = (0..30).map(|i| format!("S{i}")).collect();
+        let feed = Feed::default();
+        let sub = feed.subscription(&syms);
+        assert!(sub.get("trades").is_none());
+        assert_eq!(sub["quotes"].as_array().unwrap().len(), 30);
+        assert_eq!(sub["bars"].as_array().unwrap().len(), 30);
+        for _ in 0..10 { feed.step_down(); }
+        let sub = feed.subscription(&syms);
+        assert_eq!(sub["quotes"].as_array().unwrap().len(), 5);
+        assert!(sub["bars"].as_array().unwrap().is_empty());
+        let now = t("2026-10-13T15:00:00Z");
+        feed.set_connected(true);
+        feed.apply(parse(r#"[{"T":"q","S":"S1","bp":99.99,"ap":100.01,"t":"2026-10-13T14:59:59Z"}]"#), now);
+        let p = feed.trades(&["S1".into(), "S2".into()], now);
+        assert_eq!(p["S1"]["p"].as_f64(), Some(100.0));
+        assert_eq!(p["S1"]["source"], "stream_mid");
+        assert!(p["S2"].is_null());
+        feed.apply(parse(r#"[{"T":"t","S":"S1","p":100.005,"t":"2026-10-13T14:59:59.5Z"}]"#), now);
+        assert_eq!(feed.trades(&["S1".into()], now)["S1"]["source"], "stream");
+    }
+
+    #[test]
+    fn tap_turns_minute_bars_into_volume_prints() {
+        let feed = Feed::default();
+        feed.enable_tap();
+        feed.apply(parse(r#"[{"T":"b","S":"SPY","o":580.1,"h":580.4,"l":580.0,"c":580.3,"v":1200,"t":"2026-10-13T15:51:00Z"}]"#), t("2026-10-13T15:52:01Z"));
+        let end = t("2026-10-13T15:52:00Z").timestamp_millis() as f64;
+        assert_eq!(feed.take_ticks(), vec![Tick::Trade { sym: "SPY".into(), t: end, px: 580.3, size: 1200. }]);
+    }
+
     #[test]
     fn quote_must_be_fresh_and_tight() {
         let now = t("2026-10-13T15:00:00Z");
