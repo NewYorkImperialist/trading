@@ -42,33 +42,55 @@ def section(title):
 
 
 # 1. stocks --------------------------------------------------------------------------------------------------------
+def session_returns(points, cap):
+    """{book: {ET session: return}}: each session's last equity over the previous session's last (or `cap`) − 1."""
+    by = {}
+    for p in points:
+        t = dt.datetime.fromisoformat(p["t"].replace("Z", "+00:00")).astimezone(ET)
+        by.setdefault(p["s"], {}).setdefault(t.date().isoformat(), []).append((t, float(p["e"])))
+    out = {}
+    for b, days in by.items():
+        prev, out[b] = cap, {}
+        for day in sorted(days):
+            last = max(days[day])[1]
+            out[b][day] = last / prev - 1
+            prev = last
+    return out
+
+
+def sign_flip_p(xs, draws=4000, seed=12345):
+    """Two-sided sign-flip test of "mean excess = 0" (as dashboard/src/leaderboard.ts): exact over all 2^n sign
+    flips for n <= 12, otherwise `draws` seeded random flips. None without data."""
+    import numpy as np
+    x = np.asarray(xs, float)
+    n = len(x)
+    if not n:
+        return None
+    obs = abs(x.sum()) - 1e-15
+    if n <= 12:
+        signs = 1 - 2 * ((np.arange(1 << n)[:, None] >> np.arange(n)) & 1)
+    else:
+        signs = np.where(np.random.default_rng(seed).random((draws, n)) < .5, -1, 1)
+    return float((np.abs(signs @ x) >= obs).mean())
+
+
 def stocks(base):
     section("STOCKS: bot vs random vs SPY, per session")
     pts = get(base, "/api/equity?days=365").get("points", [])
-    cap = get(base, "/api/status").get("capital") or 100000.0
-    by = {}
-    for p in pts:
-        t = dt.datetime.fromisoformat(p["t"].replace("Z", "+00:00")).astimezone(ET)
-        by.setdefault(t.date().isoformat(), {}).setdefault(p["s"], []).append((t, float(p["e"])))
-    if not by:
+    st = get(base, "/api/status")
+    cap = st.get("capital") or 100000.0
+    rets = session_returns(pts, cap)
+    days = sorted({d for r in rets.values() for d in r})
+    if not days:
         print("no sessions yet")
         return
-    books = [b for b in ("ml", "random", "benchmark") if any(b in d for d in by.values())]
+    books = [b for b in ("ml", "random", "benchmark") if b in rets]
     print("  session     " + "".join(f"{STOCK_NAMES.get(b, b):>14}" for b in books) + "   bot−random")
-    prev, wins, gaps = {}, 0, []
-    for day in sorted(by):
-        row, ret = f"  {day}  ", {}
-        for b in books:
-            s = sorted(by[day].get(b, []))
-            if not s:
-                row += f"{'—':>14}"
-                continue
-            start = prev.get(b, cap)
-            ret[b] = s[-1][1] / start - 1
-            prev[b] = s[-1][1]
-            row += f"{ret[b] * 100:>13.2f}%"
-        if "ml" in ret and "random" in ret:
-            gap = (ret["ml"] - ret["random"]) * 1e4
+    wins, gaps = 0, []
+    for day in days:
+        row = f"  {day}  " + "".join(f"{rets[b][day] * 100:>13.2f}%" if day in rets[b] else f"{'—':>14}" for b in books)
+        if day in rets.get("ml", {}) and day in rets.get("random", {}):
+            gap = (rets["ml"][day] - rets["random"][day]) * 1e4
             wins += gap > 0
             gaps.append(gap)
             row += f"   {gap:+7.1f} bp"
@@ -76,14 +98,69 @@ def stocks(base):
     if gaps:
         import numpy as np
         g = np.array(gaps)
-        line = f"  overall: bot beat random on {wins}/{len(g)} session(s); average gap {g.mean():+.1f} bp/day"
+        line = f"  overall: bot beat random on {wins}/{len(g)} session(s); average gap {g.mean():+.1f} bp/day, cumulative {g.sum():+.1f} bp"
         if len(g) > 1:
             boots = g[np.random.default_rng(0).integers(0, len(g), (5000, len(g)))].mean(1)
             lo, hi = np.percentile(boots, [2.5, 97.5])
             line += f" (95% range {lo:+.1f}..{hi:+.1f}); chance it's really no better: {(boots <= 0).mean():.0%}"
         print(line)
+        print(f"  luck test (sign-flip): p = {sign_flip_p(g):.3f}")
         if len(g) < 20:
             print(f"  (only {len(g)} session(s): far too few to call. Around 20 are needed.)")
+    for line in baseline_report(st, rets):
+        print(line)
+
+
+def baseline_report(status, rets):
+    """Lines scoring every book that declares a `baseline` in books_meta (e.g. patient → patient_random) against that
+    same-policy random book, per session. Sessions where the book's equity didn't move are marked flat; a book's
+    current `note` (why it is sitting flat, e.g. no threshold_q995) is printed under its table."""
+    meta = status.get("books_meta") or []
+    names = {m.get("key"): m.get("name") or m.get("key") for m in meta}
+    books = status.get("portfolios") or {}
+    out = []
+    for m in meta:
+        key, vs = m.get("key"), m.get("baseline")
+        if not key or not vs:
+            continue
+        name, vname = names.get(key, key), names.get(vs, vs)
+        out.append("")
+        title = f"STOCKS: {name} vs {vname} (its same-policy random), per session"
+        out.append(f"== {title} " + "=" * max(0, 60 - len(title)))
+        note = (books.get(key) or {}).get("note")
+        vnote = (books.get(vs) or {}).get("note")
+        mine, theirs = rets.get(key, {}), rets.get(vs, {})
+        days = sorted(set(mine) | set(theirs)) if mine else []
+        if not days:
+            out.append(f"  no sessions yet for {name}")
+        else:
+            out.append(f"  session     {name:>14}{vname:>16}      excess")
+        xs, wins, flat = [], 0, 0
+        for day in days:
+            a, b = mine.get(day), theirs.get(day)
+            row = f"  {day}  " + (f"{a * 100:>13.2f}%" if a is not None else f"{'—':>14}") + (f"{b * 100:>15.2f}%" if b is not None else f"{'—':>16}")
+            if a is not None and b is not None:
+                x = (a - b) * 1e4
+                xs.append(x)
+                wins += x > 0
+                row += f"   {x:+7.1f} bp"
+            if a is not None and abs(a) < 1e-12:
+                flat += 1
+                row += "   flat"
+            out.append(row)
+        if xs:
+            p = sign_flip_p(xs)
+            out.append(f"  overall: {name} beat {vname} on {wins}/{len(xs)} session(s); average {sum(xs) / len(xs):+.1f} bp/day,"
+                       f" cumulative {sum(xs):+.1f} bp; luck test (sign-flip) p = {p:.3f}")
+            if len(xs) < 20:
+                out.append(f"  (only {len(xs)} session(s): far too few to call. Around 20 are needed.)")
+        if flat:
+            out.append(f"  {name} sat flat (equity unchanged) on {flat}/{len(mine)} session(s).")
+        if note:
+            out.append(f"  ** {name} is SITTING FLAT right now: {note}")
+        if vnote and vnote != note:
+            out.append(f"  ** {vname} is sitting flat right now: {vnote}")
+    return out
 
 
 # 2. crypto --------------------------------------------------------------------------------------------------------
