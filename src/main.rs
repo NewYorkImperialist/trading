@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 use tower_http::services::{ServeDir, ServeFile};
+mod books;
 mod crypto;
 mod day;
 mod calendar;
@@ -58,6 +59,10 @@ struct Config {
     // real book and, identically, to every shadow book so the random comparison stays fair.
     #[serde(default)]
     stop_loss_pct: Option<f64>,
+    // Day mode only: nightly retrain script (weekdays 17:10 ET, background, 20-minute timeout) that writes
+    // models/day-challenger.json for the challenger-model shadow book. Absent = off.
+    #[serde(default)]
+    retrain_script: Option<String>,
 }
 #[derive(Clone)]
 struct App {
@@ -979,7 +984,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
             let mut books = json!({"ml":ml,"benchmark":val(&a,"benchmark")});
             for name in day::shadow_names(&a) { books[&name] = val(&a, &format!("book:{name}")); }
             books
-        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
+        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"books_meta":if a.mode == "day" { day::books_meta(&a) } else { json!([]) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -1359,6 +1364,7 @@ mod tests {
                 allow_short: false,
                 challengers: vec![],
                 stop_loss_pct: None,
+                retrain_script: None,
             },
             mode: "paper".into(),
             token: "test-token".into(),

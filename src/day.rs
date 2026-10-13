@@ -1,6 +1,8 @@
 // Intraday mode: 15-minute decision slots, long (and optionally short), flat by 15:50 ET.
 // Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
-// Shadow books (random + challengers) are simulated next to the real book with the same policy and costs.
+// Shadow books (random, challengers and the extra strategy books in books.rs) are simulated next to the real book
+// with the same slots, prices, costs and 15:50 flatten. They never place orders.
+use super::books::{self, BORROW_PER_SLOT};
 use super::{event, num, put, py_script, reconcile, safe_qty, submit_limit, terminal, val, App, Result, DATA};
 use chrono::{Timelike, Utc};
 use chrono_tz::America::New_York;
@@ -364,18 +366,227 @@ fn book_trade(a: &App, book: &mut Value, sym: &str, qty: f64, px: f64, slot: u32
     }
 }
 
+/// A new session starts flat (books are closed at 15:50; close any leftovers at the current mark).
+fn begin(a: &App, book: &mut Value, session: &str, prices: &Value, slot: u32) {
+    if book["session"] == json!(session) {
+        return;
+    }
+    let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+    for (s, q) in left {
+        let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
+        book_trade(a, book, &s, -q, px, slot);
+    }
+    book["session"] = json!(session);
+    book["pairs"] = json!({});
+    book["used"] = json!([]);
+}
+
+fn point(a: &App, name: &str, book: &Value) -> Result<()> {
+    a.db.lock().unwrap().execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)",
+        params![Utc::now().to_rfc3339(), name, json!({"strategy":name,"time":Utc::now(),"equity":book["equity"]}).to_string()])?;
+    Ok(())
+}
+
+/// Simulated borrow cost on a book's short notional for one slot.
+fn borrow(book: &mut Value, prices: &Value) {
+    let short: f64 = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| {
+        let px = if num(&prices[s]["p"]) > 0. { num(&prices[s]["p"]) } else { num(&p["px"]) };
+        (-num(&p["qty"])).max(0.) * px
+    }).sum()).unwrap_or(0.);
+    book["cash"] = json!(num(&book["cash"]) - short * BORROW_PER_SLOT);
+}
+
+/// Rebalance a book to signed target weights of equity: positions no longer targeted (or on the other side) are
+/// closed, new targets are entered at their weight, targets already held on the same side are left as they are.
+fn target_step(a: &App, name: &str, targets: &[(String, f64)], prices: &Value, session: &str, slot: u32) -> Result<()> {
+    let mut book = load_book(a, name);
+    begin(a, &mut book, session, prices, slot);
+    let held: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+    for (sym, q) in &held {
+        let keep = targets.iter().any(|(t, w)| t == sym && w.signum() == q.signum());
+        let px = num(&prices[sym]["p"]);
+        if !keep && px > 0. {
+            book_trade(a, &mut book, sym, -q, px, slot);
+        }
+    }
+    let equity = book_equity(&book, prices);
+    for (sym, w) in targets {
+        let px = num(&prices[sym]["p"]);
+        if px <= 0. || !book["positions"][sym].is_null() {
+            continue;
+        }
+        let n = (equity * w.abs() / (px * (1. + SHADOW_COST))).floor();
+        if n >= 1. {
+            book_trade(a, &mut book, sym, w.signum() * n, px, slot);
+        }
+    }
+    borrow(&mut book, prices);
+    save_book(a, name, &mut book, prices)?;
+    point(a, name, &book)
+}
+
+/// Hedge ratio and sigma per pair from the trailing 20 sessions, computed once per session.
+async fn pair_stats(a: &App, session: &str, now: chrono::DateTime<Utc>) -> Result<Value> {
+    let cached = val(a, "pair_stats");
+    if cached["session"] == json!(session) {
+        return Ok(cached);
+    }
+    let mut syms: Vec<String> = vec![];
+    for (x, y) in books::PAIRS {
+        for s in [x, y] {
+            if !syms.iter().any(|t| t == s) {
+                syms.push(s.to_string());
+            }
+        }
+    }
+    let since = (now - chrono::Duration::days(35)).format("%Y-%m-%d").to_string();
+    let bars = bars_for(a, &syms, "5Min", &since).await?;
+    let mut stats = json!({});
+    for (x, y) in books::PAIRS {
+        if let Some((beta, sigma)) = books::pair_stats(&bars[x], &bars[y], now, session, books::PAIR_SESSIONS) {
+            stats[books::pair_key(x, y)] = json!({"beta":beta,"sigma":sigma});
+        }
+    }
+    let out = json!({"session":session,"pairs":stats,"at":now});
+    put(a, "pair_stats", &out)?;
+    Ok(out)
+}
+
+/// The pairs book: both legs entered and exited together, dollar-neutral at PAIR_LEG of equity per leg.
+#[allow(clippy::too_many_arguments)]
+async fn pairs_step(a: &App, bars: &Value, prices: &Value, session: &str, slot: u32, minute: u32, close_minute: u32) -> Result<()> {
+    let now = Utc::now();
+    let stats = pair_stats(a, session, now).await?;
+    let mut zs = vec![];
+    for (x, y) in books::PAIRS {
+        let k = books::pair_key(x, y);
+        let st = &stats["pairs"][&k];
+        let (beta, sigma) = (num(&st["beta"]), num(&st["sigma"]));
+        if sigma > 0. {
+            if let Some(z) = books::pair_z(&bars[x], &bars[y], now, beta, sigma) {
+                zs.push((k, z));
+            }
+        }
+    }
+    let mut book = load_book(a, "pairs");
+    begin(a, &mut book, session, prices, slot);
+    let open: Vec<(String, i32)> = book["pairs"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v["dir"].as_i64().unwrap_or(0) as i32)).collect()).unwrap_or_default();
+    let used: Vec<String> = book["used"].as_array().map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+    let (exits, enters) = books::pair_decide(&open, &zs, &used, minute, close_minute);
+    for k in exits {
+        let legs: Vec<String> = k.split('/').map(String::from).collect();
+        if legs.iter().any(|s| num(&prices[s]["p"]) <= 0.) {
+            continue;
+        }
+        for s in &legs {
+            let q = num(&book["positions"][s]["qty"]);
+            if q != 0. {
+                book_trade(a, &mut book, s, -q, num(&prices[s]["p"]), slot);
+            }
+        }
+        if let Some(m) = book["pairs"].as_object_mut() {
+            m.remove(&k);
+        }
+    }
+    let equity = book_equity(&book, prices);
+    for (k, dir) in enters {
+        let legs: Vec<&str> = k.split('/').collect();
+        let (pa, pb) = (num(&prices[legs[0]]["p"]), num(&prices[legs[1]]["p"]));
+        let (qa, qb) = books::pair_legs(equity, pa, pb, dir, books::PAIR_LEG);
+        if qa == 0. || qb == 0. {
+            continue;
+        }
+        book_trade(a, &mut book, legs[0], qa, pa, slot);
+        book_trade(a, &mut book, legs[1], qb, pb, slot);
+        let z = zs.iter().find(|(p, _)| *p == k).map(|(_, z)| *z);
+        book["pairs"][&k] = json!({"dir":dir,"z":z,"entered":slot});
+        match book["used"].as_array_mut() {
+            Some(v) => v.push(json!(k)),
+            None => book["used"] = json!([k]),
+        }
+    }
+    book["z"] = json!(zs.iter().map(|(k, z)| (k.clone(), json!(z))).collect::<serde_json::Map<String, Value>>());
+    borrow(&mut book, prices);
+    save_book(a, "pairs", &mut book, prices)?;
+    point(a, "pairs", &book)
+}
+
+/// Today's most-active universe for the scan book (Alpaca screener top 100, first 40 plain tickers over $5), fetched once a
+/// session from 09:35 ET; a failed fetch is retried at most every 15 minutes.
+async fn scan_universe(a: &App, session: &str, minute: u32) -> Result<Vec<String>> {
+    let cur = val(a, "scan_today");
+    let list = |v: &Value| v["symbols"].as_array().map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+    if cur["session"] == json!(session) && (cur["error"].is_null() || minute < num(&cur["minute"]) as u32 + 15) {
+        return Ok(list(&cur));
+    }
+    if minute < 9 * 60 + 35 {
+        return Ok(vec![]);
+    }
+    let fetched = async {
+        let sc = a.api(reqwest::Method::GET, format!("{DATA}/v1beta1/screener/stocks/most-actives?by=volume&top=100"), None).await?;
+        let syms: Vec<String> = sc["most_actives"].as_array().map(|r| r.iter().filter_map(|x| x["symbol"].as_str().map(String::from)).collect()).unwrap_or_default();
+        let prices = latest_prices(a, &syms).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(books::scan_filter(&sc, &prices, 40))
+    }.await;
+    match fetched {
+        Ok(syms) => {
+            put(a, "scan_today", &json!({"session":session,"symbols":syms,"minute":minute,"at":Utc::now()}))?;
+            event(a, &format!("Most-active scan: {} symbols for {session}", syms.len()));
+            Ok(syms)
+        }
+        Err(e) => {
+            put(a, "scan_today", &json!({"session":session,"symbols":[],"minute":minute,"error":e.to_string()}))?;
+            Err(e)
+        }
+    }
+}
+
+/// The scan book: the active model and the bot's exact policy on today's most-active universe.
+async fn scan_step(a: &App, session: &str, prev: &str, slot: u32, minute: u32) -> Result<()> {
+    let mut syms = scan_universe(a, session, minute).await?;
+    if syms.is_empty() {
+        return Ok(());
+    }
+    if !syms.iter().any(|s| s == "SPY") {
+        syms.push("SPY".into());
+    }
+    let now = Utc::now();
+    let bars = bars_for(a, &syms, "5Min", prev).await?;
+    let prices = latest_prices(a, &syms).await?;
+    let model: Value = serde_json::from_str(&std::fs::read_to_string("models/day-active.json")?)?;
+    let out = super::intraday::infer(&model, now, &bars)?;
+    let thr = out["threshold"].as_f64().ok_or("Model threshold missing")?;
+    shadow_step(a, "scan", &out["signals"], thr, &prices, session, slot)
+}
+
+/// Nightly retrain (config `retrain_script`): runs in the background with a timeout; never touches trading.
+fn retrain(a: &App, script: String) {
+    let a = a.clone();
+    tokio::spawn(async move {
+        let run = tokio::process::Command::new(&a.cfg.python)
+            .arg(&script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let message = match tokio::time::timeout(std::time::Duration::from_secs(books::RETRAIN_TIMEOUT_SECS), run).await {
+            Ok(Ok(out)) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim().to_string();
+                format!("Retrain {}: {}", if out.status.success() { "done" } else { "failed" }, last.chars().take(300).collect::<String>())
+            }
+            Ok(Err(e)) => format!("Retrain could not start: {e}"),
+            Err(_) => "Retrain timed out after 20 minutes and was stopped".into(),
+        };
+        event(&a, &message);
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shadow_step(a: &App, name: &str, signals: &Value, threshold: f64, prices: &Value, session: &str, slot: u32) -> Result<()> {
     let mut book = load_book(a, name);
-    // A new session starts flat (books are closed at 15:50; close any leftovers at the current mark).
-    if book["session"] != json!(session) {
-        let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
-        for (s, q) in left {
-            let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
-            book_trade(a, &mut book, &s, -q, px, slot);
-        }
-        book["session"] = json!(session);
-    }
+    begin(a, &mut book, session, prices, slot);
     let held: Vec<(String, f64, u32)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| {
         (s.clone(), num(&p["qty"]).signum(), p["entered"].as_u64().unwrap_or(slot as u64) as u32)
     }).collect()).unwrap_or_default();
@@ -399,9 +610,7 @@ fn shadow_step(a: &App, name: &str, signals: &Value, threshold: f64, prices: &Va
         }
     }
     save_book(a, name, &mut book, prices)?;
-    a.db.lock().unwrap().execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)",
-        params![Utc::now().to_rfc3339(), name, json!({"strategy":name,"time":Utc::now(),"equity":book["equity"]}).to_string()])?;
-    Ok(())
+    point(a, name, &book)
 }
 
 fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
@@ -411,16 +620,32 @@ fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
         let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
         book_trade(a, &mut book, &s, -q, px, 0);
     }
+    book["pairs"] = json!({});
     save_book(a, name, &mut book, prices)
 }
 
-/// Book names: "random" always, plus one per challenger script (file stem).
+pub const CHALLENGER_MODEL: &str = "models/day-challenger.json";
+
+/// Book names: "random" first, then one per challenger script (file stem), then the strategy books; the
+/// challenger-model book only while models/day-challenger.json exists.
 pub fn shadow_names(a: &App) -> Vec<String> {
     let mut names = vec!["random".to_string()];
     for c in &a.cfg.challengers {
         names.push(std::path::Path::new(c).file_stem().and_then(|s| s.to_str()).unwrap_or("challenger").to_string());
     }
+    names.extend(["dip", "top2", "yolo", "short", "pairs"].map(String::from));
+    if std::path::Path::new(CHALLENGER_MODEL).exists() {
+        names.push("challenger".into());
+    }
+    names.push("scan".into());
     names
+}
+
+/// Dashboard metadata for every simulated book plus the SPY benchmark.
+pub fn books_meta(a: &App) -> Value {
+    let mut keys = shadow_names(a);
+    keys.push("benchmark".into());
+    books::meta(&keys)
 }
 
 fn snapshot(a: &App, prices: &Value) -> Result<()> {
@@ -501,7 +726,8 @@ async fn stops(a: &App, session: &str, minute: u32, pct: f64) -> Result<bool> {
             }
         }
     }
-    for name in shadow_names(a) {
+    // Pairs legs are only ever closed together, by their own z-score rules.
+    for name in shadow_names(a).into_iter().filter(|n| n != "pairs") {
         let mut book = load_book(a, &name);
         let hits: Vec<(String, f64, f64)> = book["positions"].as_object().map(|m| m.iter().filter_map(|(s, p)| {
             let (q, px) = (num(&p["qty"]), num(&prices[s]["p"]));
@@ -531,6 +757,12 @@ pub async fn tick(a: &App) -> Result<()> {
     let session = cal["session"].as_str().ok_or("Missing session")?.to_string();
     let et = now.with_timezone(&New_York);
     let minute = et.hour() * 60 + et.minute();
+    if let Some(script) = a.cfg.retrain_script.clone() {
+        if books::retrain_due(et, &val(a, "retrained")) {
+            put(a, "retrained", &json!(et.date_naive().to_string()))?;
+            retrain(a, script);
+        }
+    }
     // Early closes: flatten 10 minutes before the actual close as well.
     let close_minute = cal["close_at"]
         .as_str()
@@ -704,6 +936,34 @@ pub async fn tick(a: &App) -> Result<()> {
         if let Err(e) = result {
             event(a, &format!("Challenger {name} failed: {e}"));
         }
+    }
+    let rets = books::trailing_returns(&bars, now, books::TRAIL_BARS);
+    let steps: [(&str, Vec<(String, f64)>); 4] = [
+        ("dip", books::dip_targets(&rets, 5, 0.10)),
+        ("top2", books::top_targets(&rets, 2, 0.25)),
+        ("yolo", books::long_short_targets(signals, 5, 0.20)),
+        ("short", books::short_targets(signals, 5, 0.10)),
+    ];
+    for (name, targets) in steps {
+        if let Err(e) = target_step(a, name, &targets, &prices, &session, slot) {
+            event(a, &format!("{name} book failed: {e}"));
+        }
+    }
+    if let Err(e) = pairs_step(a, &bars, &prices, &session, slot, minute, close_minute).await {
+        event(a, &format!("Pairs book failed: {e}"));
+    }
+    if let Some(model) = books::challenger_model(CHALLENGER_MODEL) {
+        let result: Result<()> = super::intraday::infer(&model, now, &bars).map_err(|e| e.into()).and_then(|out| {
+            let thr = out["threshold"].as_f64().ok_or("Challenger model threshold missing")?;
+            put(a, "signals:challenger", &out)?;
+            shadow_step(a, "challenger", &out["signals"], thr, &prices, &session, slot)
+        });
+        if let Err(e) = result {
+            event(a, &format!("Challenger model failed: {e}"));
+        }
+    }
+    if let Err(e) = scan_step(a, &session, prev, slot, minute).await {
+        event(a, &format!("Scan book failed: {e}"));
     }
     put(a, "checked_slot", &json!(key))?;
     done(a)

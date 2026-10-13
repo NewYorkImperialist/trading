@@ -8,3 +8,6 @@ stale_seconds = 180
 python = ".venv/bin/python"
 # Optional protective stop as a fraction of entry price, applied to the real book and every shadow book alike.
 # Off unless set, e.g. stop_loss_pct = 0.02
+# Nightly retrain (weekdays 17:10 ET, background, 20-minute timeout): writes models/day-challenger.json for the
+# challenger-model shadow book. Off unless set.
+# retrain_script = "python/retrain.py"
