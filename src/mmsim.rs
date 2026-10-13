@@ -11,6 +11,7 @@
 //   real_40ms  REALISTIC at 40 ms, maker fee 16bp (AUTO tier)   ≈ us
 //   real_1ms   REALISTIC at 1 ms,  maker fee 8bp
 //   real_1us   REALISTIC at 1 µs,  maker fee 0bp                ≈ Citadel speed
+//   citadel_fv CITADEL + MODEL: CITADEL with the learned fair value (fv-btc-v1, 5 s), same seed and flow
 // History: cumulative state every minute (minute P&L points kept 30 days, hourly snapshots kept forever) in
 // data/mm_sim.sqlite. A restart starts fresh simulators and adds them on top of the last saved totals; inventory held
 // at the moment of a restart is treated as closed at its last mark. CITADEL's order-flow seed is drawn from the start
@@ -214,6 +215,8 @@ pub struct Config {
     pub latency: f64,
     pub tick: f64,
     pub seed: u32,
+    /// CITADEL + MODEL: learned fair value (None = the hand-set formula, bit for bit).
+    pub fv: Option<Arc<FvModel>>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -223,7 +226,7 @@ impl Default for Config {
             retail: true, ref_spread_bp: 3., improve: 0.6, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 5., netting: true,
             w_size: 0.8, w_acct: 3., w_broker: 2., w_vol: 0.3, tox_bias: 2.5, sharp_loss: 0.7, w_imb: 0.3, w_mom: 0.2, w_lead: 0.5,
             maker_bp: 16., inv_limit: 0.25, guard_ms: 60.,
-            vol_bp_sqrt_s: 0.85, latency: 0.04, tick: 0.1, seed: 7,
+            vol_bp_sqrt_s: 0.85, latency: 0.04, tick: 0.1, seed: 7, fv: None,
         }
     }
 }
@@ -362,13 +365,69 @@ impl TopHistory {
     }
 }
 
+// ---- Learned fair value (docs/fair-value-models.md §1–2; port of fvFeatures in mm-sim.ts) -----------------------
+pub const FV_FEATURES: [&str; 26] = ["spread_bp", "micro1_bp", "wmid3_bp", "wmid5_bp", "wmid10_bp", "imb1", "imb3", "imb5", "imb10",
+    "tfi1", "tfi5", "tfi30", "tfisv5", "tfisv30", "last_trade_bp", "ret1", "ret5", "ret30", "ret120", "rv60", "ofi5", "ofi30",
+    "cb_lead_bp", "cb_ret1", "cb_ret5", "cb_tfi5"];
+const FV_BASIS_ALPHA: f64 = 0.03;
+/// models/fv-btc-v1.json, embedded: on Fly models/ is a symlink into the volume and isn't in the image. The same bytes
+/// sit at dashboard/src/fv/ for the browser build (a test keeps the three copies identical).
+pub const FV_BTC_JSON: &str = include_str!("fv/fv-btc-v1.json");
+
+#[derive(Clone, Debug)]
+pub struct FvModel {
+    pub mean: Vec<f64>,
+    pub std: Vec<f64>,
+    pub coef: Vec<f64>,
+    pub zclip: f64,
+}
+impl FvModel {
+    /// One horizon of a models/fv-*.json file; None if its features aren't FV_FEATURES.
+    pub fn from_json(s: &str, horizon: &str) -> Option<FvModel> {
+        let j: Value = serde_json::from_str(s).ok()?;
+        let names: Vec<&str> = j["features"].as_array()?.iter().filter_map(|x| x.as_str()).collect();
+        if names != FV_FEATURES {
+            return None;
+        }
+        let h = &j["horizons"][horizon];
+        let v = |k: &str| -> Option<Vec<f64>> { h[k].as_array()?.iter().map(|x| x.as_f64()).collect() };
+        let m = FvModel { mean: v("mean")?, std: v("std")?, coef: v("coef")?, zclip: j["zclip"].as_f64()? };
+        (m.mean.len() == 26 && m.std.len() == 26 && m.coef.len() == 27).then_some(m)
+    }
+    pub fn btc() -> Option<FvModel> {
+        Self::from_json(FV_BTC_JSON, "5")
+    }
+    /// ŷ in bp: coef[0] + Σ coef[i+1]·clamp((x_i − mean_i)/std_i, ±zclip).
+    pub fn predict(&self, x: &[f64]) -> f64 {
+        let mut y = self.coef[0];
+        for i in 0..x.len() {
+            y += self.coef[i + 1] * ((x[i] - self.mean[i]) / self.std[i]).clamp(-self.zclip, self.zclip);
+        }
+        y
+    }
+}
+
+pub struct FvFeatures {
+    pub x: Vec<f64>,
+    pub mid: f64,
+    #[allow(dead_code)] // checked against the Python golden fixture
+    pub basis: Option<f64>,
+}
+
 #[derive(Default)]
 pub struct VenueHistory {
     t: Vec<f64>,
     mid: Vec<f64>,
+    qty: Vec<f64>,
+    buy: Vec<bool>,
 }
 impl VenueHistory {
-    fn push(&mut self, mut t: f64, bid: f64, ask: f64) {
+    fn push(&mut self, t: f64, bid: f64, ask: f64) {
+        self.push_trade(t, bid, ask, 0., false);
+    }
+    /// A ticker with its last trade's size and taker side (Coinbase's ticker `side` is the taker's, checked live
+    /// 2026-10-13 against /products/BTC-USD/trades, which reports the maker's: 36 of 36 trade ids opposite).
+    fn push_trade(&mut self, mut t: f64, bid: f64, ask: f64, qty: f64, buy: bool) {
         if !(bid > 0. && ask > 0.) {
             return;
         }
@@ -378,10 +437,14 @@ impl VenueHistory {
         }
         self.t.push(t);
         self.mid.push((bid + ask) / 2.);
+        self.qty.push(qty);
+        self.buy.push(buy);
         if n > 4000 && self.t[0] < t - KEEP_MS {
             let k = (last_at_or_before(&self.t, t - KEEP_MS) + 1) as usize;
             self.t.drain(0..k);
             self.mid.drain(0..k);
+            self.qty.drain(0..k);
+            self.buy.drain(0..k);
         }
     }
     fn at(&self, t: f64, max_age: f64) -> Option<f64> {
@@ -661,6 +724,9 @@ pub struct MarketSim {
     cit_mid: Option<f64>,
     cache: HashMap<(u64, u64, i64), f64>,
     pending: [Vec<Pending>; 3],
+    /// CITADEL + MODEL: the Coinbase−Kraken basis EWMA, updated once per Kraken snapshot, as it stood after each.
+    basis_fv: Option<f64>,
+    basis_ring: VecDeque<(f64, Option<f64>)>,
 }
 
 const fn ix(m: Mode) -> usize {
@@ -693,6 +759,8 @@ impl MarketSim {
             cit_mid: None,
             cache: HashMap::new(),
             pending: Default::default(),
+            basis_fv: None,
+            basis_ring: VecDeque::new(),
         }
     }
     pub fn with(cfg: Config, on: &[Mode]) -> Self {
@@ -704,6 +772,11 @@ impl MarketSim {
         &self.modes[ix(m)]
     }
 
+    pub fn feed_venue_trade(&mut self, t: f64, bid: f64, ask: f64, qty: f64, buy: bool) {
+        self.venue.push_trade(t, bid, ask, qty, buy);
+    }
+
+    #[allow(dead_code)] // the simple form (tests); the server feeds sizes and sides
     pub fn feed_venue(&mut self, t: f64, bid: f64, ask: f64) {
         self.venue.push(t, bid, ask);
     }
@@ -726,12 +799,158 @@ impl MarketSim {
             }
             let at = self.clock.unwrap_or(book.t);
             self.record(at);
+            if self.cfg.fv.is_some() {
+                self.update_basis_fv(book.t);
+            }
             self.requote(at);
         }
         if let Some(clock) = self.clock {
             self.cit_advance(clock - self.cfg.horizon * 1000.);
         }
         self.mark();
+    }
+
+    fn update_basis_fv(&mut self, bt: f64) {
+        if let (Some(vm), Some(km)) = (self.venue.at(bt, 5000.), self.top.mid_at(bt)) {
+            self.basis_fv = Some(match self.basis_fv {
+                None => vm - km,
+                Some(b) => b + FV_BASIS_ALPHA * (vm - km - b),
+            });
+        }
+        self.basis_ring.push_back((bt, self.basis_fv));
+        if self.basis_ring.len() > 30 {
+            self.basis_ring.pop_front();
+        }
+    }
+
+    /// The 26 fair-value features as of `as_of` (every input clamped to t ≤ as_of), the reference mid and basis.
+    pub fn fv_features(&self, as_of: f64) -> Option<FvFeatures> {
+        let s = self.top.at(as_of)?;
+        let snap = self.books.iter().rev().find(|b| b.t <= as_of)?;
+        if snap.bids.is_empty() || snap.asks.is_empty() {
+            return None;
+        }
+        let m = (s.bid + s.ask) / 2.;
+        let bp = |x: f64| (x - m) / m * 1e4;
+        let ratio = |a: f64, b: f64| if a + b > 0. { (a - b) / (a + b) } else { 0. };
+        let w = s.bid_sz + s.ask_sz;
+        let micro = if w > 0. { (s.bid * s.ask_sz + s.ask * s.bid_sz) / w } else { m };
+        let ms = (snap.bids[0][0] + snap.asks[0][0]) / 2.;
+        let (mut wmid, mut imb) = ([0.; 3], [0.; 3]);
+        for (j, k) in [3usize, 5, 10].into_iter().enumerate() {
+            let (mut qb, mut pb, mut qa, mut pa) = (0., 0., 0., 0.);
+            for l in snap.bids.iter().take(k) {
+                qb += l[1];
+                pb += l[0] * l[1];
+            }
+            for l in snap.asks.iter().take(k) {
+                qa += l[1];
+                pa += l[0] * l[1];
+            }
+            let vb = if qb > 0. { pb / qb } else { snap.bids[0][0] };
+            let va = if qa > 0. { pa / qa } else { snap.asks[0][0] };
+            let wm = if qb + qa > 0. { (vb * qa + va * qb) / (qb + qa) } else { ms };
+            wmid[j] = bp(ms * (1. + (wm - ms) / ms * 1e4 / 1e4)); // via the snapshot mid, as the Python
+            imb[j] = ratio(qb, qa);
+        }
+        // Kraken trades in (as_of − w, as_of], newest first.
+        let (mut bb, mut ss, ww) = ([0.; 3], [0.; 3], [1000., 5000., 30000.]);
+        let mut last: Option<f64> = None;
+        for x in self.trades.iter().rev() {
+            if x.t > as_of {
+                continue;
+            }
+            if x.t <= as_of - 30000. {
+                break;
+            }
+            if last.is_none() {
+                last = Some(x.px);
+            }
+            for j in 0..3 {
+                if x.t > as_of - ww[j] {
+                    if x.buy {
+                        bb[j] += x.qty;
+                    } else {
+                        ss[j] += x.qty;
+                    }
+                }
+            }
+        }
+        if last.is_none() {
+            if let Some(x) = self.trades.iter().rev().find(|x| x.t <= as_of) {
+                if as_of - x.t <= 30000. {
+                    last = Some(x.px);
+                }
+            }
+        }
+        let ret = |l: f64| self.top.mid_at(as_of - l * 1000.).map(|a| (m - a) / a * 1e4).unwrap_or(0.);
+        let mut acc = 0.;
+        for j in 0..60 {
+            let (a, b) = (self.top.mid_at(as_of - j as f64 * 1000.), self.top.mid_at(as_of - (j + 1) as f64 * 1000.));
+            let r = match (a, b) {
+                (Some(a), Some(b)) => (a - b) / b * 1e4,
+                _ => 0.,
+            };
+            acc += r * r;
+        }
+        let tp = &self.top;
+        let hi = last_at_or_before(&tp.t, as_of);
+        let ofi = |wms: f64| {
+            let mut e = 0.;
+            let mut k = last_at_or_before(&tp.t, as_of - wms) + 1;
+            while k <= hi {
+                if k > 0 {
+                    let (i, p) = (k as usize, k as usize - 1);
+                    e += (if tp.bid[i] >= tp.bid[p] { tp.b_sz[i] } else { 0. }) - (if tp.bid[i] <= tp.bid[p] { tp.b_sz[p] } else { 0. })
+                        - (if tp.ask[i] <= tp.ask[p] { tp.a_sz[i] } else { 0. })
+                        + (if tp.ask[i] >= tp.ask[p] { tp.a_sz[p] } else { 0. });
+                }
+                k += 1;
+            }
+            e
+        };
+        // Coinbase: lead vs the basis as of the newest snapshot ≤ as_of, past returns, taker flow.
+        let v = &self.venue;
+        let vi = last_at_or_before(&v.t, as_of);
+        let vm = v.at(as_of, 5000.);
+        let basis = self.basis_ring.iter().rev().find(|x| x.0 <= as_of).and_then(|x| x.1);
+        let cb_ret = |l: f64| {
+            if vm.is_none() {
+                return 0.;
+            }
+            let j = last_at_or_before(&v.t, as_of - l * 1000.);
+            if j >= 0 {
+                (v.mid[vi as usize] - v.mid[j as usize]) / v.mid[j as usize] * 1e4
+            } else {
+                0.
+            }
+        };
+        let (mut cb, mut cs) = (0., 0.);
+        let mut i = vi;
+        while i >= 0 && v.t[i as usize] > as_of - 5000. {
+            if v.buy[i as usize] {
+                cb += v.qty[i as usize];
+            } else {
+                cs += v.qty[i as usize];
+            }
+            i -= 1;
+        }
+        let x = vec![
+            (s.ask - s.bid) / m * 1e4, bp(micro), wmid[0], wmid[1], wmid[2], ratio(s.bid_sz, s.ask_sz), imb[0], imb[1], imb[2],
+            ratio(bb[0], ss[0]), ratio(bb[1], ss[1]), ratio(bb[2], ss[2]), bb[1] - ss[1], bb[2] - ss[2], last.map(bp).unwrap_or(0.),
+            ret(1.), ret(5.), ret(30.), ret(120.), (acc / 60.).sqrt(), ofi(5000.), ofi(30000.),
+            match (vm, basis) {
+                (Some(vm), Some(b)) => bp(vm - b),
+                _ => 0.,
+            },
+            cb_ret(1.), cb_ret(5.), ratio(cb, cs),
+        ];
+        Some(FvFeatures { x, mid: m, basis })
+    }
+
+    /// CITADEL + MODEL's fair value as of `as_of`: mid · (1 + ŷ/1e4), or None without enough data.
+    pub fn fv_fair(&self, as_of: f64, fv: &FvModel) -> Option<f64> {
+        self.fv_features(as_of).map(|f| f.mid * (1. + fv.predict(&f.x) / 1e4))
     }
 
     fn record(&mut self, t: f64) {
@@ -996,7 +1215,12 @@ impl MarketSim {
                 Some(b) => b + 0.01 * (vm - km - b),
             });
         }
-        let Some(f) = cit_features(&o, &mut view, &c, &self.acct, &self.broker, self.basis) else { return };
+        let Some(mut f) = cit_features(&o, &mut view, &c, &self.acct, &self.broker, self.basis) else { return };
+        if let Some(fv) = c.fv.as_deref() {
+            if let Some(x) = self.fv_fair(as_of, fv) {
+                f.fair = x;
+            }
+        }
         let b = &BROKERS[o.broker];
         let r = if c.retail { app_quotes(now.bid, now.ask, b.cust_bp) } else { ref_quotes(now.bid, now.ask, &c) };
         // PFOF: RETAIL APPS owe the app (cust_bp − mm_bp) of notional on fills only; otherwise every order received.
@@ -1300,9 +1524,10 @@ impl Totals {
 // Server runtime
 // ================================================================================================================
 
-pub const BOOKS: [(&str, &str); 5] = [
+pub const BOOKS: [(&str, &str); 6] = [
     ("fantasy", "FANTASY"),
     ("citadel", "CITADEL · 1µs"),
+    ("citadel_fv", "CITADEL + MODEL · 1µs"),
     ("real_40ms", "REALISTIC · 40ms"),
     ("real_1ms", "REALISTIC · 1ms"),
     ("real_1us", "REALISTIC · 1µs"),
@@ -1317,13 +1542,19 @@ struct Engine {
 impl Engine {
     fn new(seed: u32) -> Engine {
         let cfg = |lat: f64, maker: f64| Config { latency: lat, maker_bp: maker, retail: true, seed, ..Config::default() };
+        // CITADEL + MODEL: the same seed, flow and speed as CITADEL, priced off the embedded learned fair value.
+        let fv = FvModel::btc().map(Arc::new);
+        if fv.is_none() {
+            println!("mm sim: embedded fair-value model unreadable; CITADEL + MODEL runs the hand-set formula");
+        }
         Engine {
             sims: vec![
                 MarketSim::with(cfg(0.04, 16.), &[Mode::Fan, Mode::Real]),
                 MarketSim::with(cfg(0.001, 8.), &[Mode::Real]),
                 MarketSim::with(cfg(1e-6, 0.), &[Mode::Cit, Mode::Real]),
+                MarketSim::with(Config { fv, ..cfg(1e-6, 0.) }, &[Mode::Cit]),
             ],
-            map: vec![("fantasy", 0, Mode::Fan), ("citadel", 2, Mode::Cit), ("real_40ms", 0, Mode::Real), ("real_1ms", 1, Mode::Real), ("real_1us", 2, Mode::Real)],
+            map: vec![("fantasy", 0, Mode::Fan), ("citadel", 2, Mode::Cit), ("citadel_fv", 3, Mode::Cit), ("real_40ms", 0, Mode::Real), ("real_1ms", 1, Mode::Real), ("real_1us", 2, Mode::Real)],
         }
     }
     fn totals(&self, key: &str) -> Option<(Totals, &MarketSim, Mode)> {
@@ -1445,7 +1676,9 @@ fn poll_live(lives: &Lives, since: u64) -> Option<(Book, Vec<Trade>, u64, bool)>
     Some((book, trades, seq, live))
 }
 
-async fn run(rt: Shared, lives: Lives, venue_q: Arc<Mutex<Vec<(f64, f64, f64)>>>, db_path: String) {
+type VenueQ = Arc<Mutex<Vec<(f64, f64, f64, f64, bool)>>>;
+
+async fn run(rt: Shared, lives: Lives, venue_q: VenueQ, db_path: String) {
     let db = match db_open(&db_path) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -1472,12 +1705,12 @@ async fn run(rt: Shared, lives: Lives, venue_q: Arc<Mutex<Vec<(f64, f64, f64)>>>
     loop {
         tick.tick().await;
         let polled = poll_live(&lives, since);
-        let venue: Vec<(f64, f64, f64)> = std::mem::take(&mut *venue_q.lock().unwrap());
+        let venue: Vec<(f64, f64, f64, f64, bool)> = std::mem::take(&mut *venue_q.lock().unwrap());
         {
             let mut r = rt.lock().unwrap();
             for sim in r.engine.sims.iter_mut().filter(|s| s.on[1]) {
-                for (t, b, a) in &venue {
-                    sim.feed_venue(*t, *b, *a);
+                for (t, b, a, q, buy) in &venue {
+                    sim.feed_venue_trade(*t, *b, *a, *q, *buy);
                 }
             }
             if let Some((book, trades, seq, live)) = polled {
@@ -1515,7 +1748,7 @@ async fn run(rt: Shared, lives: Lives, venue_q: Arc<Mutex<Vec<(f64, f64, f64)>>>
 }
 
 /// Coinbase's public ticker (no keys): CITADEL's second-venue lead signal. Reconnects with backoff; never fatal.
-async fn run_venue(rt: Shared, q: Arc<Mutex<Vec<(f64, f64, f64)>>>) {
+async fn run_venue(rt: Shared, q: VenueQ) {
     let mut fails = 0u32;
     loop {
         let res: Result<(), String> = async {
@@ -1533,9 +1766,11 @@ async fn run_venue(rt: Shared, q: Arc<Mutex<Vec<(f64, f64, f64)>>>) {
                 }
                 let t = v["time"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp_millis());
                 let (b, a) = (v["best_bid"].as_str().map(parse_px).unwrap_or(0.), v["best_ask"].as_str().map(parse_px).unwrap_or(0.));
+                // Size and taker side of the trade behind this tick (the ticker's `side` is the taker's).
+                let (size, buy) = (v["last_size"].as_str().map(parse_px).filter(|x| x.is_finite()).unwrap_or(0.), v["side"] == "buy");
                 if let Some(t) = t.filter(|_| b > 0. && a > 0.) {
                     let mut g = q.lock().unwrap();
-                    g.push((t as f64, b, a));
+                    g.push((t as f64, b, a, size, buy));
                     if g.len() > 5000 {
                         g.drain(0..1000);
                     }
@@ -1820,9 +2055,9 @@ mod tests {
     use super::demo::DemoFeed;
     use super::*;
 
-    fn venue_quote(t: f64, mid: f64) -> (f64, f64, f64) {
+    fn venue_quote(t: f64, mid: f64) -> (f64, f64, f64, f64, bool) {
         let m = mid + 1.5 + 2. * (t / 37000.).sin();
-        (t - 250., m - 0.05, m + 0.05)
+        (t - 250., m - 0.05, m + 0.05, 0.01 + 0.05 * (t / 7000.).sin().abs(), (t / 11000.).sin() > 0.)
     }
 
     fn close(name: &str, a: f64, b: f64) {
@@ -1870,6 +2105,7 @@ mod tests {
                 ref_spread_bp: c["refSpreadBp"].as_f64().unwrap(),
                 netting: c["netting"].as_bool().unwrap_or(true),
                 seed: c["seed"].as_u64().unwrap() as u32,
+                fv: c["fv"].as_bool().unwrap_or(false).then(|| Arc::new(FvModel::btc().unwrap())),
                 ..Config::default()
             };
             // All books in one instance, and each book alone: books never interact, so both must match.
@@ -1882,9 +2118,9 @@ mod tests {
             while t <= minutes * 60000. {
                 let (b, tr) = d.poll(t);
                 let mid = mid_of(Some(&b)).unwrap();
-                let (vt, vb, va) = venue_quote(t, mid);
+                let (vt, vb, va, vq, vbuy) = venue_quote(t, mid);
                 for s in std::iter::once(&mut all).chain(alone.iter_mut()) {
-                    s.feed_venue(vt, vb, va);
+                    s.feed_venue_trade(vt, vb, va, vq, vbuy);
                     s.feed(Some(&b), &tr);
                 }
                 if ci < cps.len() && cps[ci]["t"].as_f64() == Some(t) {
@@ -1920,6 +2156,75 @@ mod tests {
             assert_eq!(ci, cps.len(), "{name}: all checkpoints reached");
             assert!(all.mode(Mode::Fan).fills > 100. && all.mode(Mode::Cit).cit.orders > 100., "{name}: the run did something");
         }
+    }
+
+    #[test]
+    fn mmsim_fv_model_copies_are_identical() {
+        // src/fv (the binary), dashboard/src/fv (the browser build) and models/ (where Python exports) hold the same bytes.
+        assert_eq!(FV_BTC_JSON, include_str!("../dashboard/src/fv/fv-btc-v1.json"));
+        if let Ok(m) = std::fs::read_to_string("models/fv-btc-v1.json") {
+            assert_eq!(FV_BTC_JSON, m, "re-copy models/fv-btc-v1.json to src/fv/ and dashboard/src/fv/");
+        }
+        let m = FvModel::btc().unwrap();
+        assert_eq!((m.mean.len(), m.coef.len(), m.zclip), (26, 27, 5.));
+        assert!(FvModel::from_json(FV_BTC_JSON, "7").is_none());
+    }
+
+    /// The Rust features and predictions match Python's on tests/fixtures/fair_value_golden.json (same replay as
+    /// dashboard/tests/fv-golden.test.ts: venue, then book, then trade at equal times).
+    #[test]
+    fn mmsim_fv_golden_matches_python() {
+        let g: Value = serde_json::from_str(include_str!("../tests/fixtures/fair_value_golden.json")).unwrap();
+        let g = &g["btc"];
+        let fv = Arc::new(FvModel::btc().unwrap());
+        let mut sim = MarketSim::new(Config { fv: Some(fv.clone()), retail_rate: 1e-9, seed: 1, ..Config::default() });
+        let f = |x: &Value, k: &str| x[k].as_f64().unwrap();
+        let mut ev: Vec<(f64, u8, usize)> = vec![];
+        for (k, key) in ["venue", "books", "trades"].iter().enumerate() {
+            for (i, x) in g[*key].as_array().unwrap().iter().enumerate() {
+                ev.push((f(x, "t"), k as u8, i));
+            }
+        }
+        ev.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+        let lv = |v: &Value| v.as_array().unwrap().iter().map(|l| [l[0].as_f64().unwrap(), l[1].as_f64().unwrap()]).collect::<Vec<_>>();
+        let horizons: Vec<(String, FvModel)> = ["1", "5", "30"].iter().map(|h| (h.to_string(), FvModel::from_json(FV_BTC_JSON, h).unwrap())).collect();
+        let (mut j, mut worst) = (0, 0f64);
+        for (i, a) in g["as_of"].as_array().unwrap().iter().enumerate() {
+            let as_of = a.as_f64().unwrap();
+            while j < ev.len() && ev[j].0 <= as_of {
+                let (t, k, n) = ev[j];
+                match k {
+                    0 => {
+                        let x = &g["venue"][n];
+                        sim.feed_venue_trade(t, f(x, "px"), f(x, "px"), f(x, "qty"), x["buy"].as_bool().unwrap());
+                    }
+                    1 => {
+                        let x = &g["books"][n];
+                        sim.feed(Some(&Book { t, bids: lv(&x["bids"]), asks: lv(&x["asks"]) }), &[]);
+                    }
+                    _ => {
+                        let x = &g["trades"][n];
+                        sim.feed(None, &[Trade { seq: n as f64 + 1., t, px: f(x, "px"), qty: f(x, "qty"), buy: x["buy"].as_bool().unwrap() }]);
+                    }
+                }
+                j += 1;
+            }
+            let ff = sim.fv_features(as_of).expect("features");
+            let near = |what: String, a: f64, b: f64, tol: f64| assert!((a - b).abs() <= tol * (1. + b.abs()), "{what}: rust {a} vs py {b}");
+            near(format!("mid {i}"), ff.mid, g["mid"][i].as_f64().unwrap(), 1e-12);
+            near(format!("basis {i}"), ff.basis.unwrap(), g["basis"][i].as_f64().unwrap(), 1e-9);
+            for (k, name) in FV_FEATURES.iter().enumerate() {
+                let py = g["X"][i][k].as_f64().unwrap();
+                near(format!("{name} row {i}"), ff.x[k], py, 1e-7);
+                worst = worst.max((ff.x[k] - py).abs() / (1. + py.abs()));
+            }
+            for (h, m) in &horizons {
+                near(format!("yhat {h}s row {i}"), m.predict(&ff.x), g["yhat_bp"][h][i].as_f64().unwrap(), 1e-7);
+            }
+            let fair = sim.fv_fair(as_of, &fv).unwrap();
+            near(format!("fair {i}"), fair, ff.mid * (1. + g["yhat_bp"]["5"][i].as_f64().unwrap() / 1e4), 1e-9);
+        }
+        println!("worst feature gap vs Python {worst:e} (relative)");
     }
 
     #[test]

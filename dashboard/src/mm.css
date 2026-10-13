@@ -87,6 +87,11 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
   .mm-blot { height: 220px; flex: none; }
 }
 
+/* CITADEL + MODEL: one line under CITADEL's chart (dashed series on the chart) */
+.mm-fv { display: flex; gap: 12px; align-items: baseline; padding: 0 10px 4px; color: var(--dim); white-space: nowrap; cursor: help; }
+.mm-fv .k { color: #d8d8d8; border-bottom: 1px dashed #d8d8d8; }
+.mm-fv b { font-weight: 500; color: var(--hi); } .mm-fv b.up { color: var(--up); } .mm-fv b.down { color: var(--down); }
+
 /* LIVE SESSION | ALL TIME toggle, range buttons and REALISTIC's server-speed selector */
 .mm-span, .mm-rng { gap: 0 !important; }
 .mm-span button, .mm-rng button, .mm-speed button { all: unset; cursor: pointer; padding: 0 8px; color: var(--text); border-left: 1px solid var(--rule); }

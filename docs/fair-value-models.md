@@ -137,6 +137,20 @@ has lower markout losses at every horizon (1 s −0.012 → −0.008 bp, 5 s −
 `fv-btc-v1.json`: 26 features × 3 horizons, 8.6 KB. `fv-us-v1.json`: 15 features × 3 horizons, 6.1 KB. In memory:
 (2F + 1) f64 per horizon, under 1 KB per horizon.
 
+## Status (2026-10-13)
+
+- **BTC: shipped as `citadel_fv` (CITADEL + MODEL)** in `src/mmsim.rs` and `dashboard/src/mm-sim.ts`, side by side
+  with `citadel` (same seed, flow and 1 µs latency). `fv = None` keeps every other book bit for bit (the old parity
+  configs are unchanged). Both ports match `fair_value_golden.json` to a worst relative gap of 5e-12 on the 26
+  features (`mmsim_fv_golden_matches_python`, `dashboard/tests/fv-golden.test.ts`); two model configs are in
+  `mm_sim_parity.json`. The model is embedded: `src/fv/fv-btc-v1.json` (`include_str!`) and
+  `dashboard/src/fv/fv-btc-v1.json` (bundled), kept byte-identical to `models/fv-btc-v1.json` by a test. After a
+  re-export, copy the file to both places.
+- `cb_tfi5` uses the Coinbase ticker's `last_size` and `side`. The ticker's `side` is the **taker's**: 36 of 36 trade
+  ids checked live on 2026-10-13 were the opposite of REST `/products/BTC-USD/trades` (which reports the maker's).
+- **US (`citadel_us_fv`): not done.** It needs per-print size and sign state in `wholesale.rs` and a second
+  wholesaler instance with its own rivals and routers, which is not cheap; left for later.
+
 ## 1. The model files
 
 `models/fv-btc-v1.json` (8.6 KB) and `models/fv-us-v1.json` (6.1 KB), committed with `git add -f` because

@@ -6,7 +6,11 @@
   import { live } from "../stores";
   import { now } from "../stores";
   import { et } from "../live";
-  import { MarketSim, DemoFeed, parseBook, latencyAt, latText, whoAt, MODE_KEYS, MARKOUTS, best, midOf, type ModeKey, type Trade, type Tag } from "../mm-sim";
+  import { MarketSim, DemoFeed, parseBook, latencyAt, latText, whoAt, MODE_KEYS, MARKOUTS, best, midOf, loadFv, type ModeKey, type Trade, type Tag } from "../mm-sim";
+  // CITADEL + MODEL: the learned fair value (5 s ridge, models/fv-btc-v1.json), bundled with the page.
+  import FVJ from "../fv/fv-btc-v1.json" with { type: "json" };
+  const FV = loadFv(FVJ, "5");
+  const FV_TIP = "CITADEL + MODEL: the same CITADEL on the same customer orders, but its fair value comes from a ridge model trained on the recorder's Kraken book, trades and Coinbase (26 features, 5 s horizon; docs/fair-value-models.md). Dashed line on the chart. Δ = model minus CITADEL.";
 
   const PRODUCT = "BTC-USD";
   const MODES: { key: ModeKey; name: string; color: string; sub: string; tip: string; limit: number }[] = [
@@ -43,6 +47,14 @@
   }, rg === "1H" ? 15000 : 60000, 180000);
   const sumStore = sumSrc.store;
   let hFan = $derived(histSrc("fantasy", range).store), hCit = $derived(histSrc("citadel", range).store), hReal = $derived(histSrc(realKey, range).store);
+  let hFv = $derived(histSrc("citadel_fv", range).store);
+  // CITADEL + MODEL, ALL TIME: the server book citadel_fv (absent on servers without it).
+  let allFv = $derived.by(() => {
+    const b = $sumStore.data?.books?.citadel_fv; if (simApi !== "ok" || !b) return null;
+    const a = b.all;
+    return { pnl: a.pnl as number, today: b.today.pnl as number, mk: a.markout_bp as (number | null)[], int: a.cit ? a.cit.internal / Math.max(1, a.cit.orders) : null,
+      hist: (($hFv.data?.points || []) as [number, number][]).map(([t, v]) => ({ t, v })) };
+  });
   function pickSpan(x: "session" | "all") { picked = true; span = x; }
   $effect(() => {
     const st = $sumStore;
@@ -90,15 +102,19 @@
   let makerBp = $derived(feeSel === "auto" ? autoFee(lat) : +feeSel);
 
   const make = () => new MarketSim({ latency: lat, makerBp, ...refCfg(refSel) });
+  const makeFv = () => new MarketSim({ latency: lat, makerBp, ...refCfg(refSel), fv: FV });
   let sim = new MarketSim({ latency: latencyAt(initX), makerBp: autoFee(latencyAt(initX)) });
+  // CITADEL + MODEL, LIVE SESSION: a second simulator fed the same data (only its CITADEL book is shown).
+  let simFv = new MarketSim({ latency: latencyAt(initX), makerBp: autoFee(latencyAt(initX)), fv: FV });
+  const feedAll = (book: any, trades: Trade[]) => { sim.feed(book, trades); simFv.feed(book, trades); };
   let v = $state(0), source: "wait" | "live" | "demo" = $state("wait"), stale = $state(false), feedErr = $state("");
   let venue: "off" | "connecting" | "live" = $state("off");
   let since = 0, tape: Trade[] = [], lastAt = 0, demo: DemoFeed | null = null, demoTimer: ReturnType<typeof setInterval> | undefined;
 
-  function applySpeed() { sim.cfg.makerBp = makerBp; sim.setLatency(lat); v++; } // a new speed restarts REALISTIC only
+  function applySpeed() { sim.cfg.makerBp = makerBp; sim.setLatency(lat); simFv.cfg.makerBp = makerBp; simFv.setLatency(lat); v++; } // a new speed restarts REALISTIC only
   function changeFee() { sim.cfg.makerBp = makerBp; sim.reset(["real"]); v++; }
-  function changeRef() { Object.assign(sim.cfg, refCfg(refSel)); sim.reset(["cit"]); v++; }
-  function reset() { sim.reset(); v++; }
+  function changeRef() { Object.assign(sim.cfg, refCfg(refSel)); sim.reset(["cit"]); Object.assign(simFv.cfg, refCfg(refSel)); simFv.reset(["cit"]); v++; }
+  function reset() { sim.reset(); simFv.reset(); v++; }
   $effect(() => { void makerBp; sim.cfg.makerBp = makerBp; });
 
   function remember(trades: Trade[]) {
@@ -118,11 +134,11 @@
     source = "demo";
     const t0 = Date.now();
     demo = new DemoFeed(11, t0 - 120000);
-    for (let t = t0 - 119000; t <= t0; t += 1000) { const p = demo.poll(t); sim.feed(p.book, p.trades); remember(p.trades); }
+    for (let t = t0 - 119000; t <= t0; t += 1000) { const p = demo.poll(t); feedAll(p.book, p.trades); remember(p.trades); }
     v++;
     demoTimer = setInterval(() => {
       if (document.visibilityState === "hidden" || !demo) return;
-      const p = demo.poll(Date.now()); sim.feed(p.book, p.trades); remember(p.trades); v++;
+      const p = demo.poll(Date.now()); feedAll(p.book, p.trades); remember(p.trades); v++;
     }, 1000);
   }
   function stopDemo() { clearInterval(demoTimer); demo = null; }
@@ -140,7 +156,8 @@
         const m = JSON.parse(e.data);
         if (m.type !== "ticker") return;
         const t = Date.parse(m.time), b = +m.best_bid, a = +m.best_ask;
-        if (isFinite(t) && b > 0 && a > 0) { sim.feedVenue(t, b, a); venue = "live"; wsBackoff = 2000; }
+        // The ticker's `side` is the taker's (checked against Coinbase's REST trades, which report the maker's).
+        if (isFinite(t) && b > 0 && a > 0) { const q = +m.last_size || 0; sim.feedVenue(t, b, a, q, m.side === "buy"); simFv.feedVenue(t, b, a, q, m.side === "buy"); venue = "live"; wsBackoff = 2000; }
       } catch { /* ignore malformed */ }
     };
     ws.onclose = ws.onerror = () => {
@@ -160,14 +177,14 @@
     if (source !== "live") {
       // The real feed came up: drop the demo and start every simulator fresh on real data.
       stopDemo(); tape = []; since = 0;
-      sim = make();
+      sim = make(); simFv = makeFv();
       source = "live";
       connectVenue();
     }
     const p = parseBook(s.data);
-    if (p.seq < since) sim.resync(); // the server restarted and its trade counter began again
+    if (p.seq < since) { sim.resync(); simFv.resync(); } // the server restarted and its trade counter began again
     since = p.seq;
-    sim.feed(p.book, p.trades);
+    feedAll(p.book, p.trades);
     remember(p.trades);
     stale = !p.live; feedErr = "";
     v++;
@@ -185,7 +202,8 @@
     const b = best(sim.book), mid = midOf(sim.book), rq = { ...sim.modes.real.quote! };
     return { b, mid, rq, t: sim.book?.t ?? null, tape: tape.slice(0, 18), citLag: sim.citClock != null && sim.book ? (sim.book.t - sim.citClock) / 1000 : null,
       modes: MODE_KEYS.map(k => { const m = sim.modes[k]; return { k, s: { ...m, cit: m.cit ? { ...m.cit } : undefined, feed: m.feed.slice(0, 40) }, fps: sim.fps(k), pace: sim.pace(k), mid: sim.markMid(k),
-        mk: MARKOUTS.map((_, j) => sim.markoutBp(k, j)) }; }) };
+        mk: MARKOUTS.map((_, j) => sim.markoutBp(k, j)) }; }),
+      fv: (() => { const c = simFv.modes.cit; return { pnl: c.pnl, today: null as number | null, mk: MARKOUTS.map((_, j) => simFv.markoutBp("cit", j)), int: c.cit!.orders ? c.cit!.internal / c.cit!.orders : null, hist: c.hist.slice() }; })() };
   });
 
   // Order-book ladder: as many levels as fit, our quotes tagged (CITADEL fills off-exchange, so it has no quote here).
@@ -374,20 +392,25 @@
     "Routers rebalance hourly on a ~1-session window; real brokers re-allocate about monthly on ~30 days, per stock and size bucket, and also weigh speed and fill rates"];
 
   // P&L line on a canvas: green above zero, red below.
-  function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number }) {
+  function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number; hist2?: { t: number; v: number }[] | null }) {
     const draw = (a: typeof arg) => {
       const d = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
       if (!W || !H) return;
       if (cv.width !== W * d || cv.height !== H * d) { cv.width = W * d; cv.height = H * d; }
       const g = cv.getContext("2d")!; g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, W, H);
       const h = a.hist.map(p => p.v); if (h.length < 2) return;
-      let lo = Math.min(0, ...h), hi = Math.max(0, ...h); const pad = (hi - lo) * .1 || 1; lo -= pad; hi += pad;
-      const x = (i: number) => i / (h.length - 1) * W, y = (val: number) => (hi - val) / (hi - lo) * H;
+      const h2 = a.hist2 && a.hist2.length > 1 ? a.hist2 : null;
+      let lo = Math.min(0, ...h, ...(h2 ? h2.map(p => p.v) : [])), hi = Math.max(0, ...h, ...(h2 ? h2.map(p => p.v) : [])); const pad = (hi - lo) * .1 || 1; lo -= pad; hi += pad;
+      // With a second series both are placed by time; alone, by index (as before).
+      const t0 = h2 ? Math.min(a.hist[0].t, h2[0].t) : 0, t1 = h2 ? Math.max(a.hist[a.hist.length - 1].t, h2[h2.length - 1].t) : 1;
+      const xt = (t: number) => t1 > t0 ? (t - t0) / (t1 - t0) * W : W;
+      const x = (i: number) => h2 ? xt(a.hist[i].t) : i / (h.length - 1) * W, y = (val: number) => (hi - val) / (hi - lo) * H;
       g.strokeStyle = "#262626"; g.lineWidth = 1; g.beginPath(); g.moveTo(0, y(0)); g.lineTo(W, y(0)); g.stroke();
       const last = h[h.length - 1];
       g.beginPath(); h.forEach((val, i) => i ? g.lineTo(x(i), y(val)) : g.moveTo(x(i), y(val)));
       g.strokeStyle = last >= 0 ? "#1dc46e" : "#ff4646"; g.lineWidth = 1.5; g.stroke();
-      g.lineTo(W, y(0)); g.lineTo(0, y(0)); g.closePath(); g.fillStyle = last >= 0 ? "rgba(29,196,110,.10)" : "rgba(255,70,70,.10)"; g.fill();
+      g.lineTo(x(h.length - 1), y(0)); g.lineTo(x(0), y(0)); g.closePath(); g.fillStyle = last >= 0 ? "rgba(29,196,110,.10)" : "rgba(255,70,70,.10)"; g.fill();
+      if (h2) { g.beginPath(); h2.forEach((p, i) => i ? g.lineTo(xt(p.t), y(p.v)) : g.moveTo(xt(p.t), y(p.v))); g.setLineDash([4, 3]); g.strokeStyle = "#d8d8d8"; g.lineWidth = 1.2; g.stroke(); g.setLineDash([]); }
     };
     draw(arg);
     const ro = new ResizeObserver(() => draw(arg)); ro.observe(cv);
@@ -570,7 +593,7 @@
 
   <div class="mm-modes">
     {#each MODES as m, i (m.key)}{@const ax = span === "all" ? allModes?.[i] ?? null : null}{@const x = ax ?? view.modes[i]}{@const s = x.s}
-      {@const util = Math.min(1, Math.abs(s.inv) / m.limit)}
+      {@const util = Math.min(1, Math.abs(s.inv) / m.limit)}{@const fvx = m.key === "cit" ? (ax ? allFv : view.fv) : null}
       <section class="mm-mode">
         <h2 class="mm-h2" title={m.tip}><i style="background:{m.color}"></i>{m.name}<span class="r">{#if ax}{m.sub} · {latText(ax.lat).replace(" ", "")}{#if m.key === "real"} · {ax.maker}bp{/if}{:else}{m.sub}{#if m.key === "cit" && view.citLag != null} · T−{Math.round(view.citLag)}s{/if}{/if}</span>
           {#if ax && m.key === "real"}<span class="mm-speed" title="Which server book to show: REALISTIC at 40 ms (≈ us), 1 ms, or 1 µs (≈ Citadel speed)">{#each REAL_KEYS as [k, label]}<button class:on={realKey === k} onclick={() => (realKey = k)}>{label}</button>{/each}</span>{/if}</h2>
@@ -582,7 +605,11 @@
           {#if ax}<span class="pace" title="Today (since midnight ET) and the average P&L per day since history began"><span>TODAY</span> <b class={tone(ax.today)}>{money(ax.today)}</b> · {ax.pace != null ? money(ax.pace) : "—"}/DAY</span>
           {:else}<span class="pace" title="P&L pace per hour since this book started">{x.pace ? money(x.pace) + "/H" : ""}</span>{/if}</div>
         {/if}
-        <div class="mm-chart"><canvas use:chart={{ hist: s.hist, v }}></canvas></div>
+        <div class="mm-chart"><canvas use:chart={{ hist: s.hist, v, hist2: fvx?.hist ?? null }}></canvas></div>
+        {#if fvx}<div class="mm-fv" title={FV_TIP}><span class="k">CITADEL + MODEL</span><b class={tone(fvx.pnl)}>{money(fvx.pnl)}</b>
+          <span title="Model P&L minus CITADEL's, same orders">Δ <b class={tone(fvx.pnl - s.pnl)}>{money(fvx.pnl - s.pnl)}</b></span>
+          <span title="Markout 5 s after our fills, bp (CITADEL's in the table below)">MK5 <b class={tone(fvx.mk[1])}>{bp(fvx.mk[1])}</b></span>
+          <span title="Orders internalized ÷ received">INT <b>{fvx.int == null ? "—" : Math.round(fvx.int * 100) + "%"}</b></span></div>{/if}
         <div class="mm-stats">
           {#each rows(m.key, x) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}
         </div>
