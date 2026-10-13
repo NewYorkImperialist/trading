@@ -210,7 +210,8 @@ export function equity(svg, series, dates, o) {
     svg.innerHTML = "";
     if (Dt.length < 2) { empty(svg, W, H, o.emptyText || "NO HISTORY YET", C.axis, font, fs); return; }
     const axisW = o.axisW || 68, timeH = 20, pad = 8, plotW = W - axisW, plotH = H - timeH;
-    const n = Dt.length, all = S.flatMap(s => s.values).concat(base);
+    const band = o.band && o.band.lo?.length === Dt.length ? o.band : null;
+    const n = Dt.length, all = S.flatMap(s => s.values).concat(band ? [...band.lo, ...band.hi] : []).filter(v => v != null && isFinite(v)).concat(base);
     let lo = Math.min(...all), hi = Math.max(...all); const m = (hi - lo) * .08 || 10; lo -= m; hi += m;
     // Points are placed by time (snapshots can be every 15 min or every minute), not by index.
     const t0 = +Dt[0], tn = +Dt[n - 1], tspan = tn - t0 || 1;
@@ -246,8 +247,18 @@ export function equity(svg, series, dates, o) {
     const defs = el("defs", {}, svg);
     const above = el("clipPath", { id: "ab" + uid }, defs); el("rect", { x: 0, y: 0, width: plotW, height: by }, above);
     const below = el("clipPath", { id: "be" + uid }, defs); el("rect", { x: 0, y: by, width: plotW, height: plotH - by }, below);
+    // Luck range: a shaded band (e.g. 5th–95th percentile of random-picking outcomes) under every line.
+    if (band) {
+      const top = band.hi.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1)).join("");
+      const bot = band.lo.map((v, i) => "L" + x(n - 1 - i).toFixed(1) + "," + y(band.lo[n - 1 - i]).toFixed(1)).join("");
+      el("path", { d: top + bot + "Z", fill: band.color, "fill-opacity": .10 }, g);
+      [band.hi, band.lo].forEach(vs => el("path", { d: vs.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1)).join(""), fill: "none", stroke: band.color, "stroke-opacity": .45, "stroke-width": 1, "stroke-dasharray": "2 3" }, g));
+    }
+    // Other books; a gap (null) in a book's values breaks its line instead of drawing to zero.
     S.slice(1).forEach(s => {
-      el("path", { d: s.values.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1)).join(""), fill: "none", stroke: s.color, "stroke-width": 1, "stroke-opacity": .8 }, g);
+      let d = "", pen = false;
+      s.values.forEach((v, i) => { if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1); pen = true; });
+      if (d) el("path", { d, fill: "none", stroke: s.color, "stroke-width": s.width ?? 1, "stroke-opacity": s.opacity ?? .8, "stroke-dasharray": s.dash || "" }, g);
     });
     const p = S[0], line = p.values.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1)).join("");
     const area = line + `L${x(n - 1)},${by}L0,${by}Z`;
@@ -269,11 +280,12 @@ export function equity(svg, series, dates, o) {
       // Each book: value, change since the start of the visible range, and change since the previous point.
       const lines: { text: string; color?: string }[] = [{ text: o.tipLabel ? o.tipLabel(Dt[i]) : o.dateLabel(Dt[i]) }];
       S.forEach((s, k) => {
-        const v = s.values[i], v0 = s.values[0], vp = i ? s.values[i - 1] : v0;
-        if (v == null) return;
+        const v = s.values[i], v0 = s.values.find(x => x != null), vp = i && s.values[i - 1] != null ? s.values[i - 1] : v0;
+        if (v == null || v0 == null) return;
         lines.push({ text: `${(s.name || "series " + (k + 1)).padEnd(13)} ${fmt(v, 0).padStart(11)}  ${pctText(v / v0 - 1).padStart(7)} (${diffText(v - v0, 0)})  step ${pctText(v / vp - 1)}`,
           color: k === 0 ? (v >= v0 ? C.up : C.down) : s.color });
       });
+      if (band && band.lo[i] != null) lines.push({ text: `${"Luck range".padEnd(13)} ${fmt(band.lo[i], 0)} – ${fmt(band.hi[i], 0)}  (${pctText(band.lo[i] / band.lo[0] - 1)} to ${pctText(band.hi[i] / band.hi[0] - 1)})`, color: band.color });
       tip.show(mx, my, plotW, plotH, lines);
     };
     svg.onmouseleave = () => { ch.setAttribute("visibility", "hidden"); tip.hide(); o.onHover && o.onHover(n - 1); };
@@ -287,4 +299,26 @@ export function spark(values, w, h, up, down) {
   const lo = Math.min(...values), hi = Math.max(...values), n = values.length;
   const d = values.map((v, i) => (i ? "L" : "M") + (i / (n - 1) * w).toFixed(1) + "," + (h - 1 - (v - lo) / (hi - lo || 1) * (h - 2)).toFixed(1)).join("");
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block"><path d="${d}" fill="none" stroke="${values[n - 1] >= values[0] ? up : down}" stroke-width="1.25"/></svg>`;
+}
+
+/**
+ * Luck range for a random-picking book: resample its own step-to-step returns (with replacement, a fixed seed so
+ * the band doesn't flicker) into `paths` alternative histories from the same start, and return the `q` and 1−q
+ * percentiles at each point. Returns null when there is too little movement to say anything (e.g. still in cash).
+ */
+export function luckBand(values: (number | null)[], start: number, paths = 400, q = .05): { lo: number[]; hi: number[] } | null {
+  const steps: number[] = [];
+  for (let i = 1; i < values.length; i++) { const a = values[i - 1], b = values[i]; if (a && b) steps.push(b / a - 1); }
+  const moving = steps.filter(r => r !== 0).length;
+  if (values.length < 12 || moving < 8) return null;
+  let seed = 0x9e3779b9;
+  const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
+  const n = values.length, cols: Float64Array[] = Array.from({ length: n }, () => new Float64Array(paths));
+  for (let p = 0; p < paths; p++) {
+    let v = start; cols[0][p] = v;
+    for (let i = 1; i < n; i++) { v *= 1 + steps[Math.floor(rnd() * steps.length)]; cols[i][p] = v; }
+  }
+  const lo: number[] = [], hi: number[] = [];
+  for (const c of cols) { c.sort(); lo.push(c[Math.floor(q * (paths - 1))]); hi.push(c[Math.ceil((1 - q) * (paths - 1))]); }
+  return { lo, hi };
 }

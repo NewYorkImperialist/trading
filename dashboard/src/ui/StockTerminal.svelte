@@ -4,10 +4,10 @@
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
   import Hero from "./Hero.svelte";
-  import { spark, type Bar } from "../charts";
+  import { spark, luckBand, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory, slotHistory,
-    equitySeries, control, store, books, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf, shortOrderId, poll,
+    equitySeries, control, store, books, bookColor as paletteColor, hiddenBooks, saveHiddenBooks, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf, shortOrderId, poll,
     type Obj, type Range, type View,
   } from "../live";
   import { sStatus, sQuotes, sEquity } from "../stock-stores";
@@ -19,7 +19,11 @@
     crossTag: "#2a2a2a", crossText: "#fff", tagText: "#000", sma: v("--label"), vwap: v("--vwap") };
   const FONT = "IBM Plex Mono";
   const fs = () => parseFloat(getComputedStyle(document.body).fontSize);
-  const bookColor = (k: string) => (({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh"), random: v("--vwap") } as Obj)[k] || v("--label"));
+  const bookColor = (k: string) => paletteColor(k, v);
+  // Legend clicks hide/show books (and the luck range) on the equity chart; the real bot always stays.
+  let hidden = $state(hiddenBooks());
+  const toggle = (k: string) => { const h = new Set(hidden); h.has(k) ? h.delete(k) : h.add(k); hidden = h; saveHiddenBooks(h); };
+  const LUCK_TIP = "LUCK RANGE: where a random picker would land 90% of the time. Built by reshuffling the Random picks book's own moves 400 times. The bot staying above the band hints at skill; inside it is indistinguishable from luck.";
 
   let st: Obj | null = $derived($statusStore.data);
   let unreachable = $derived($statusStore.error ? String(($statusStore.error as any)?.message || $statusStore.error) : "");
@@ -85,15 +89,20 @@
   let eqChartData = $derived.by(() => {
     if (!st) return { series: [], dates: [] as Date[] };
     eqOpts.fontSize = fs(); eqOpts.base = st.capital || 10000;
-    const others = [{ values: eqSeries.rule, color: v("--s-rule"), name: "Trend rule" }, { values: eqSeries.random || [], color: v("--vwap"), name: "Random picks" },
-      { values: eqSeries.benchmark, color: v("--s-bh"), name: isDay(st) ? "SPY hold" : "Buy & hold" }].filter(x => x.values?.length);
-    return { series: [{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }, ...others], dates: eqSeries.dates };
+    const all = books(st), es = eqSeries as Obj;
+    const series = all.filter(b => b.key === "ml" || (!hidden.has(b.key) && es[b.key]?.length)).map(b => ({
+      values: es[b.key] || [], color: b.key === "ml" ? COLORS.up : bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""),
+      width: b.key === "random" || b.key === "benchmark" || b.key === "rule" ? 1.2 : .9, opacity: b.key === "random" || b.key === "benchmark" ? .85 : .7 }));
+    const band = isDay(st) && !hidden.has("luck") && es.random?.length ? luckBand(es.random, es.ml?.[0] ?? eqOpts.base) : null;
+    eqOpts.band = band ? { ...band, color: v("--vwap") } : null;
+    return { series, dates: eqSeries.dates, band: !!band };
   });
   let headline = $derived.by(() => {
     if (!st) return null;
     const today = et(new Date()).date, cap = st.capital || 10000;
     const startOf = (key: string) => eqPoints.find(p => p.s === key && et(new Date(p.t)).date === today)?.e ?? cap;
-    const rows = books(st).map(b => { const n = +b.p.equity || cap, s0 = startOf(b.key); return { b, chg: n / s0 - 1, usd: n - s0 }; });
+    // Big numbers only for the bot and its two yardsticks; every other book is in the table below.
+    const rows = books(st).filter(b => ["ml", "random", "benchmark", "rule"].includes(b.key) && (b.key === "ml" || !hidden.has(b.key))).map(b => { const n = +b.p.equity || cap, s0 = startOf(b.key); return { b, chg: n / s0 - 1, usd: n - s0 }; });
     const ml = rows.find(r => r.b.key === "ml"), rnd = rows.find(r => r.b.key === "random");
     return { rows, gap: ml && rnd ? ml.chg - rnd.chg : null };
   });
@@ -204,7 +213,9 @@
   </section>
 
   <section class="p" style="grid-area: equity">
-    <h2>EQUITY <span class="legend"><span><i style="background:var(--up)"></i><span>{isDay(st) ? "BOT" : "ML"}</span></span>{#if !isDay(st)}<span><i style="background:var(--s-rule)"></i>RULE</span>{/if}<span><i style="background:var(--s-bh)"></i><span>{isDay(st) ? "SPY" : "B&H"}</span></span></span>
+    <h2>EQUITY <span class="legend books">{#if st}{#each books(st) as b (b.key)}<button class:off={b.key !== "ml" && hidden.has(b.key)} disabled={b.key === "ml"} title={b.desc || b.name}
+          onclick={() => toggle(b.key)}><i style="background:{bookColor(b.key)}"></i>{b.id.replace(" PICKS", "").replace(" HOLD", "")}{#if b.sim && b.key !== "benchmark" && b.key !== "random"}<em>SIM</em>{/if}</button>{/each}
+        {#if isDay(st)}<button class="luck" class:off={hidden.has("luck")} title={LUCK_TIP} onclick={() => toggle("luck")}><i></i>LUCK RANGE{#if !eqChartData.band && !hidden.has("luck")}<em>NEEDS DATA</em>{/if}</button>{/if}{/if}</span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span><span class="r">{eqDateLabel}</span></h2>
     {#if hero && st}<Hero name={isDay(st) ? "DAY BOT" : "ML BOT"} value={hero.value} start={hero.start} capital={st.capital || 10000} range={eqRange} at={hero.at} cash={hero.cash} />{/if}
     <div class="headline">
@@ -222,7 +233,7 @@
           <thead><tr><th>BOOK</th><th>EQUITY</th><th>TOTAL%</th><th>MAX DD</th><th>CASH</th><th>TURN</th></tr></thead>
           <tbody>
             {#each bookRows as r (r.b.key)}
-              <tr><td><span class="sw" style="background:{r.color}"></span>{r.b.id}</td><td class="hi">{f(r.val)}</td>
+              <tr class:dimrow={r.b.key !== "ml" && hidden.has(r.b.key)} title={r.b.desc}><td><span class="sw" style="background:{r.color}"></span>{r.b.id}{#if r.b.sim && r.b.key !== "benchmark"}<span class="dim">&nbsp;(sim)</span>{/if}</td><td class="hi">{f(r.val)}</td>
                 <td class={cl(r.val - r.cap)}>{sg((r.val / r.cap - 1) * 100)}%</td><td class="down">{sg((+r.b.p.drawdown || 0) * 100)}%</td>
                 <td>{f(+r.b.p.cash || 0)}</td><td>{f(+r.b.p.turnover || 0)}x</td></tr>
             {/each}

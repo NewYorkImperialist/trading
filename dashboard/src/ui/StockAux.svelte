@@ -3,10 +3,10 @@
   import { onMount, untrack } from "svelte";
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
-  import { spark, type Bar } from "../charts";
+  import { spark, luckBand, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, money, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory,
-    equitySeries, books, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf, poll, type Obj, type Range, type View,
+    equitySeries, books, bookColor as paletteColor, hiddenBooks, saveHiddenBooks, positionsOf, isDay, threshold, featureLabel, nextDecision, universeOf, poll, type Obj, type Range, type View,
   } from "../live";
   import { sStatus, sQuotes, sEquity } from "../stock-stores";
   import { now } from "../stores";
@@ -23,7 +23,10 @@
     AVGO: "Broadcom", JPM: "JPMorgan Chase", NFLX: "Netflix", COST: "Costco", LLY: "Eli Lilly", UNH: "UnitedHealth", XOM: "Exxon Mobil" };
   const fs = () => parseFloat(getComputedStyle(document.body).fontSize) * .92;
   const lower = (s: string) => s.charAt(0) + s.slice(1).toLowerCase();
-  const bookColor = (k: string) => (({ ml: COLORS.up, rule: v("--s-rule"), benchmark: v("--s-bh"), random: v("--vwap") } as Obj)[k] || v("--accent"));
+  const bookColor = (k: string) => paletteColor(k, v);
+  // Standings rows toggle each book's line on the chart (shared with the main terminal); the bot always shows.
+  let hidden = $state(hiddenBooks());
+  const toggle = (k: string) => { if (k === "ml") return; const h = new Set(hidden); h.has(k) ? h.delete(k) : h.add(k); hidden = h; saveHiddenBooks(h); };
 
   let st: Obj | null = $derived($statusStore.data);
   let quotes = $derived($quotesStore.data || {});
@@ -93,7 +96,12 @@
   let eqChart = $derived.by(() => {
     if (!st) return { series: [], dates: [] as Date[] };
     eqOpts.fontSize = fs() * .9; eqOpts.base = st.capital || 10000;
-    return { series: [{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }], dates: eqSeries.dates };
+    const es = eqSeries as Obj;
+    const others = books(st).filter(b => b.key !== "ml" && !hidden.has(b.key) && es[b.key]?.length)
+      .map(b => ({ values: es[b.key], color: bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""), width: 1, opacity: .7 }));
+    const band = isDay(st) && !hidden.has("luck") && es.random?.length ? luckBand(es.random, es.ml?.[0] ?? eqOpts.base) : null;
+    eqOpts.band = band ? { ...band, color: v("--vwap") } : null;
+    return { series: [{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }, ...others], dates: eqSeries.dates, band: !!band };
   });
   let mlCard = $derived.by(() => {
     if (!st) return null;
@@ -245,12 +253,14 @@
       <div style="font-weight:600;margin-top:2px">{#if mlCard}<span class={cl(mlCard.val - mlCard.cap)}>{sg(mlCard.val - mlCard.cap)} ({sg((mlCard.val / mlCard.cap - 1) * 100)}%)</span>
         <span class="muted" style="font-weight:400">{mlCard.when}</span>{/if}</div>
       <div class="eqbox"><Equity series={eqChart.series} dates={eqChart.dates} opts={eqOpts} /></div>
+      {#if isDay(st)}<button class="luckkey" class:off={hidden.has("luck")} onclick={() => toggle("luck")}
+        title="Where a random picker would land 90% of the time, from reshuffling the Random picks book's own moves 400 times. Above the band hints at skill; inside it looks like luck."><i></i>Luck range{#if !eqChart.band && !hidden.has("luck")}<span class="muted"> · needs more data</span>{/if}</button>{/if}
     </div>
     <div class="card">
       <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">since start</span></div>
       <div class="race">
         {#each race as b, i (b.key)}
-          <span class="rank">{i + 1}</span><span class="nm"><i style="background:{b.c}"></i>{b.name}</span><span class="hi">{money(b.e, 0)}</span><span class={cl(b.t)} style="font-weight:600">{sg(b.t * 100)}%</span>
+          <span class="rank">{i + 1}</span><button class="nm" class:off={b.key !== "ml" && hidden.has(b.key)} title={b.desc || (b.key === "ml" ? "The real bot" : "Click to show or hide on the chart")} onclick={() => toggle(b.key)}><i style="background:{b.c}"></i>{b.name}{#if b.sim && b.key !== "benchmark"}<em> sim</em>{/if}</button><span class="hi">{money(b.e, 0)}</span><span class={cl(b.t)} style="font-weight:600">{sg(b.t * 100)}%</span>
         {/each}
       </div>
     </div>

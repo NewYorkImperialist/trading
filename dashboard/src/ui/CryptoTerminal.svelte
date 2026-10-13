@@ -4,6 +4,7 @@
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
   import Hero from "./Hero.svelte";
+  import { luckBand } from "../charts";
   import type { Bar } from "../charts";
   import { et, fmtNum as f, signed as sg, tone as cl, store, poll, shortOrderId, type Obj } from "../live";
   import {
@@ -70,7 +71,10 @@
   let race = $derived.by(() => {
     const { dates, series } = cEquitySeries(eqPoints, eqRange);
     eqOpts.base = st?.capital || 1e6; eqOpts.fontSize = fs();
-    return { dates, series: BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length) };
+    // Luck range vs Random picks; empty while the random book is still in cash (no moves to reshuffle).
+    const band = series.random?.length && series.slow?.length ? luckBand(series.random, series.slow[0]) : null;
+    eqOpts.band = band ? { ...band, color: v("--rand") } : null;
+    return { band: !!band, dates, series: BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length) };
   });
   let hero = $derived.by(() => {
     const bk = st?.books?.slow, live = bk?.equity != null ? +bk.equity : null, s = race.series[0]?.values || [], i = eqHover;
@@ -160,7 +164,7 @@
   </section>
 
   <section class="p" style="grid-area: race">
-    <h2>THE RACE <span class="legend">{#each BOOKS as b}<span><i style="background:var({b.color})"></i>{legendName(b.id)}</span>{/each}</span>
+    <h2>THE RACE <span class="legend">{#each BOOKS as b}<span><i style="background:var({b.color})"></i>{legendName(b.id)}</span>{/each}{#if race.band}<span title="Where a random picker would land 90% of the time, from reshuffling the Random picks book's own moves 400 times."><i style="height:7px;vertical-align:0;background:color-mix(in srgb, var(--rand) 22%, transparent);border-top:1px dashed var(--rand);border-bottom:1px dashed var(--rand)"></i>LUCK</span>{/if}</span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span>
       <span class="r">from $1,000,000</span></h2>
     <Hero name="SLOW BREAKOUT" value={hero.value} start={hero.start} capital={st?.capital || 1e6} range={eqRange} at={hero.at} cash={hero.cash} />

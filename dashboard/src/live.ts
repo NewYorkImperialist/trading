@@ -142,13 +142,24 @@ export function decisionHistory(decisions: Obj[], daily: Bar[], symbol: string, 
 // Equity history grouped by strategy, cut to a range.
 export function equitySeries(points: Obj[], range: "1D" | "1W" | "1M" | "ALL") {
   const now = Date.now(), span = { "1D": 1, "1W": 7, "1M": 31, ALL: Infinity }[range] * 864e5;
-  const by: Record<string, { t: Date; e: number }[]> = { ml: [], rule: [], benchmark: [] };
-  for (const p of points || []) if (now - Date.parse(p.t) <= span) (by[p.s] ||= []).push({ t: new Date(p.t), e: p.e });
-  const n = Math.min(...Object.values(by).map(a => a.length).filter(l => l > 0), Infinity);
-  if (!isFinite(n)) return { dates: [], ml: [], rule: [], benchmark: [] } as { dates: Date[]; ml: number[]; rule: number[]; benchmark: number[]; [k: string]: any };
-  const cut = (a: any[]) => a.slice(a.length - n);
-  const out: Record<string, any> = { dates: cut(by.ml).map(p => p.t) };
-  for (const [k, v] of Object.entries(by)) out[k] = cut(v).map(p => p.e);
+  const by: Record<string, Map<number, number>> = {};
+  for (const p of points || []) { const t = Date.parse(p.t); if (now - t <= span) (by[p.s] ||= new Map()).set(t, +p.e); }
+  // The bot's timestamps are the x axis; other books are matched by timestamp (null where a book has no point,
+  // e.g. a book added later), so a new book never truncates the history of the others.
+  const times = [...(by.ml || new Map()).keys()].sort((a, b) => a - b);
+  const out: Record<string, any> = { dates: times.map(t => new Date(t)), ml: [], rule: [], benchmark: [] };
+  for (const [k, m] of Object.entries(by)) {
+    // Exact timestamp match, else the nearest point within 90 s (books written in a slightly later write).
+    const ts = [...m.keys()].sort((a, b) => a - b);
+    let j = 0;
+    const vals = times.map(t => {
+      if (m.has(t)) return m.get(t)!;
+      while (j + 1 < ts.length && ts[j + 1] <= t) j++;
+      const c = [ts[j], ts[j + 1]].filter(x => x != null && Math.abs(x - t) <= 90e3).sort((a, b) => Math.abs(a - t) - Math.abs(b - t))[0];
+      return c != null ? m.get(c)! : null;
+    });
+    out[k] = vals.some(v => v != null) ? vals : [];
+  }
   return out as { dates: Date[]; ml: number[]; rule: number[]; benchmark: number[]; [k: string]: any };
 }
 
@@ -179,16 +190,38 @@ export const store = {
   set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
 };
 export const isDay = (st: Obj | null) => st?.mode === "day";
-// Books present for this mode: day mode runs the bot against an SPY benchmark; daily mode adds the trend rule.
-export const books = (st: Obj) => (isDay(st)
-  ? [{ key: "ml", id: "DAY BOT", name: "Day bot", p: st.portfolios?.ml || {} },
-     { key: "random", id: "RANDOM PICKS", name: "Random picks", p: st.portfolios?.random || {} },
-     ...Object.keys(st.portfolios || {}).filter(k => !["ml", "random", "benchmark"].includes(k))
-       .map(k => ({ key: k, id: k.toUpperCase(), name: k, p: st.portfolios[k] || {} })),
-     { key: "benchmark", id: "SPY HOLD", name: "SPY hold", p: st.portfolios?.benchmark || {} }]
-  : [{ key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {} },
-     { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {} },
-     { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {} }]);
+// Books present for this mode. Day mode: the real bot first, the SPY benchmark last, and every simulated book the
+// engine reports in books_meta in between (falling back to whatever portfolios exist when books_meta is absent).
+// Daily mode adds the trend rule.
+export type Book = { key: string; id: string; name: string; p: Obj; sim: boolean; desc: string };
+const DAY_NAMES: Obj = { ml: "Day bot", random: "Random picks", benchmark: "SPY hold" };
+export const books = (st: Obj): Book[] => {
+  if (!isDay(st)) return [
+    { key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {}, sim: false, desc: "" },
+    { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {}, sim: true, desc: "" },
+    { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {}, sim: true, desc: "" }];
+  const meta: Obj[] = Array.isArray(st.books_meta) ? st.books_meta : [];
+  const keys = meta.length ? meta.map(m => String(m.key)) : ["ml", "random", ...Object.keys(st.portfolios || {}).filter(k => !["ml", "random", "benchmark"].includes(k)), "benchmark"];
+  const order = [...new Set(["ml", ...keys.filter(k => k !== "ml" && k !== "benchmark"), ...(keys.includes("benchmark") || st.portfolios?.benchmark ? ["benchmark"] : [])])];
+  return order.filter(k => k === "ml" || st.portfolios?.[k]).map(k => {
+    const m = meta.find(x => x.key === k) || {}, name = String(m.name || DAY_NAMES[k] || k);
+    return { key: k, id: name.toUpperCase(), name, p: st.portfolios?.[k] || {}, sim: m.simulated ?? k !== "ml", desc: String(m.description || "") };
+  });
+};
+// Book colors: fixed for the three originals, then a muted, distinct palette in a stable order per key.
+const BOOK_PALETTE = ["#e8a33d", "#4fb3e8", "#e06c9f", "#5fd4c4", "#d9d36a", "#8f9cff", "#ff8a5c", "#9bd46a"];
+const paletteSlot: Record<string, number> = {};
+export function bookColor(key: string, cssVar: (k: string) => string) {
+  const fixed: Obj = { ml: cssVar("--up"), random: cssVar("--vwap"), benchmark: cssVar("--s-bh"), rule: cssVar("--s-rule") };
+  if (fixed[key]) return fixed[key];
+  if (paletteSlot[key] == null) paletteSlot[key] = Object.keys(paletteSlot).length;
+  return BOOK_PALETTE[paletteSlot[key] % BOOK_PALETTE.length];
+}
+// Books hidden from the equity chart (click a legend entry to toggle); remembered per browser.
+export function hiddenBooks(): Set<string> {
+  try { return new Set(JSON.parse(store.get("tl-hidden-books") || "[]")); } catch { return new Set(); }
+}
+export function saveHiddenBooks(h: Set<string>) { store.set("tl-hidden-books", JSON.stringify([...h])); }
 // Symbols to show: the scanner's list for today (plus held names) when the bot scans, otherwise everything it scores.
 export function universeOf(st: Obj): string[] {
   const held = positionsOf(st.portfolios?.ml || {}).map(p => p.symbol);

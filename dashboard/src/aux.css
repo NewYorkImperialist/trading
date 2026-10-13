@@ -144,3 +144,11 @@
 .modes { display: flex; gap: 2px; background: var(--panel); border: 1px solid var(--line); padding: 2px; }
 .modes button { all: unset; cursor: pointer; padding: .25em .8em; color: var(--muted); font-weight: 600; }
 .modes button.on { color: var(--hi); background: var(--raised); }
+
+/* Standings rows double as chart toggles; the luck-range key sits under the chart. */
+.race button.nm { all: unset; cursor: pointer; display: flex; align-items: center; gap: 8px; }
+.race button.nm.off { opacity: .4; text-decoration: line-through; }
+.race button.nm em { font-style: normal; color: var(--faint); font-size: .8em; margin-left: 4px; }
+.luckkey { all: unset; cursor: pointer; color: var(--muted); font-size: .82em; display: inline-flex; align-items: center; margin-top: 4px; }
+.luckkey.off { opacity: .4; text-decoration: line-through; }
+.luckkey i { display: inline-block; width: 14px; height: 7px; margin-right: 6px; background: color-mix(in srgb, var(--vwap) 22%, transparent); border-top: 1px dashed var(--vwap); border-bottom: 1px dashed var(--vwap); }
