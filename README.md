@@ -41,7 +41,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 - **Slow breakout** places real paper orders. It buys on a break of the 7-day high, exits on a 6% trailing stop, and holds up to 3 coins at a third each.
 - **Simulated books:** Fast momentum, Random picks, Random (fast), Buy the dip, Mean reversion, Trend 4h, Hold BTC and Hold all 13. They pay 25bp plus half the spread.
 
-**Market making, simulation only** (`src/mm.rs`, `src/mmsim.rs`, `src/wholesale.rs`, `mm.toml`). No account is involved and no orders are placed.
+**Market making, simulation only** (`src/mm.rs`, `src/mmsim.rs`, `src/wholesale.rs`, `src/retail_flow.rs`, `src/options_wholesale.rs`, `mm.toml`). No account is involved and no orders are placed.
 - **Recorder:** records Kraken's public BTC-USD book: 1-second top-10 snapshots kept 21 days, plus every L2 update kept 2–3 days.
 - **Simulated books, run 24/7 with all-time history:**
   - FANTASY: first in every queue.
@@ -51,6 +51,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 - **CITADEL · US STOCKS:** the wholesaler on live IEX stock quotes during market hours, reporting 605-style stats. These are internalization rate, price improvement per share, the effective-to-quoted spread ratio (E/Q) and net capture per share.
   - It competes for flow with three simulated rival wholesalers (RIVAL X/Y/Z). Each broker's router splits its orders at random by share. Every hour of sim time the router re-scores each wholesaler on E/Q and PI per share and moves share toward the better ones.
   - Starting shares come from Oct 2025 606 reports, and the elasticities from Ernst, Malenko, Spatt & Sun (SEC comment letter, 2023). Rivals raise or cut PI when they are behind or ahead.
+  - **Order flow:** real retail prints by default (`src/retail_flow.rs`, `us_flow = "real"` in `mm.toml`). It polls delayed SIP trades (about 905 s behind live, ≤ 20 requests/min, about 6 in steady state), keeps sub-penny TRF prints, signs them with the Barber et al. midpoint rule or BJZZ, and keeps 35% as our flow. A danger model (`docs/real-retail-flow.md`) scales price improvement and limits in volatile moments; it never routes orders away. The desk falls back to synthetic flow on errors or lag, and the FLOW SOURCE badge shows which is in use.
   - The 605 stats and REAL SCALE cover only the flow we win. The FLOW SHARE and WHOLESALERS blocks show the split. History lives in the existing `mm_sim_state` and `mm_sim_hour` JSON, with no new tables.
 - **CITADEL · OPTIONS** (`src/options_wholesale.rs`, `citadel_opt`): the retail options wholesaler of `docs/options-wholesaler.md`, live during market hours. It polls Alpaca's indicative option snapshots for SPY, QQQ, AAPL, NVDA and TSLA (nearest 2 expiries, ±10 strikes, every 30 s, plus a daily discovery call).
   - **Rate budget:** the key is shared with the stock bot, so the module keeps at least 4 s between its requests (≤ 15/min, about 10/min in steady state) and pauses exponentially on 429. Its errors are logged and skipped and never reach the trading loop.
@@ -59,7 +60,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
   - **Storage:** history in `mm_sim_state`/`mm_sim_pts`/`mm_sim_hour` (positions only in the single state row). Memory is about 35 KB per underlying. Turn it off with `options_sim = false` in `mm.toml`.
 - **Parity:** `dashboard/src/mm-sim.ts` is the same simulator for the in-browser LIVE SESSION mode. A fixture test keeps the TypeScript and Rust versions identical.
 
-**Nightly retraining.** On weekdays at 17:10 ET the service runs `python/retrain.py`, which uses numpy only and peaks at about 118MB. It trains both challenger recipes and writes them to `models/day-challenger*.json`. It never writes `models/day-active.json`. `python/promotion.py` gives read-only verdicts. **Promoting a model is a manual, user-confirmed step.**
+**Nightly retraining.** On weekdays at 17:10 ET the service runs `python/retrain.py`, which uses numpy only and peaks at about 118MB. It trains the three challenger recipes (base, calendar, swing) and writes them to `models/day-challenger*.json`. It never writes `models/day-active.json`. `python/promotion.py` gives read-only verdicts. **Promoting a model is a manual, user-confirmed step.**
 
 ## Dashboard and desktop app
 
