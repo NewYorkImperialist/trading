@@ -25,6 +25,7 @@ mod intraday;
 mod mm;
 mod mmsim;
 mod options_wholesale;
+mod retail_flow;
 mod stream;
 mod wholesale;
 const PAPER: &str = "https://paper-api.alpaca.markets";

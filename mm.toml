@@ -20,6 +20,11 @@ sim = true
 # Simulated US-stock retail wholesaler (MARKET MAKING → US STOCKS, src/wholesale.rs): synthetic customer orders on the
 # stock bot's live IEX quotes during market hours, history in the same data/mm_sim.sqlite. Simulated only.
 us_sim = true
+# Its customer orders: "real" = real retail prints (sub-penny FINRA TRF trades from Alpaca's delayed SIP feed, signed
+# by the midpoint rule / BJZZ, thinned to a 35% share; docs/real-retail-flow.md), desk clock 905 s behind live,
+# ≤ 20 req/min of the shared stock key; falls back to synthetic on its own if polling fails or falls behind.
+# "synthetic" = the order generator (informed accounts, toxicity routing), desk 12 s behind live.
+us_flow = "real"
 # Simulated retail OPTIONS wholesaler (MARKET MAKING → OPTIONS, src/options_wholesale.rs): Alpaca indicative option
 # snapshots for SPY QQQ AAPL NVDA TSLA every 30 s during market hours (≤ 15 req/min of the shared stock key), synthetic
 # retail flow, auction/lit routing, delta hedging; history in the same data/mm_sim.sqlite. Simulated only.

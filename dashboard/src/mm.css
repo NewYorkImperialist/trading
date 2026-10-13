@@ -166,3 +166,8 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
 .mm-flow [title], .mm-riv [title] { cursor: default; }
 .mm-h2 .r b { font-weight: 500; }
 @media (max-width: 1100px) { .mm-flow, .mm-riv { overflow-x: auto; } .mm-flow div, .mm-riv div { min-width: 540px; } }
+/* US STOCKS · FLOW SOURCE: real retail prints (delayed SIP) vs synthetic flow; a fallback shows in the alert colour. */
+.mm-real { color: #000 !important; background: var(--up); padding: 0 4px; font-weight: 600; font-size: .85em; }
+.mm-fallback { color: #000 !important; background: var(--down); padding: 0 4px; font-weight: 600; font-size: .85em; }
+.mm-ppm .sp svg { width: 48px; height: 12px; display: block; }
+.mm-ppm .sp polyline { fill: none; stroke: var(--up); stroke-width: 1; vector-effect: non-scaling-stroke; }

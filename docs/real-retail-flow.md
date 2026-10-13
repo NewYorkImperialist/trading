@@ -206,6 +206,33 @@ Per-name state: a 300-entry ring of 1-second mids, a 60 s deque of (t, signed si
 7. **Small sample.** 5 sessions, 4 windows a day, 25 names with quotes, all in one calm week of October 2026. The windows over-weight the open and close. The fold AUCs are stable (0.75-0.77), but 3 test days is not a regime study.
 8. **The danger model is a volatility gauge.** See §5: it does not predict direction, and using it as an EV router would reduce profit.
 
+## 8. As implemented (Mode A, `src/retail_flow.rs` + `src/wholesale.rs` step 8)
+
+Switch: `us_flow = "real" | "synthetic"` in `mm.toml` (default real). Same book key `citadel_us`; the source, its
+switches and the signing tallies are in the persisted totals (`src`), and `mm_sim_meta.us_real_flow_from_ms` marks the
+first minute on real prints. Demo mode never starts the wholesaler, so it never polls.
+
+Where it differs from §6:
+- **Signing quote.** BHJOS runs on the raw IEX quote only when it is at its tightest spread of the last minute (×1.5),
+  i.e. when IEX is most likely at the NBBO. The print-centred proxy in `Name::at()` and wider IEX quotes mis-sign too
+  often, so those prints fall back to BJZZ. In names quoted in half-pennies, BJZZ runs on the half-penny grid (a buy
+  improved from an x.xx5 ask has Z ≈ 0.3–0.5, which penny BJZZ calls a sell). "Outside the NBBO" is checked only on
+  BHJOS-signed prints.
+- **Half-penny crosses.** x.xx25 / x.xx75 prints are dropped unless the signing quote is wider than 1¢.
+- **Danger.** Mode-A features `log_spread_bps`, `signed_qimb`, `log_rv_5m_bps` and `edge_bps` are re-standardised
+  online after 500 orders (§6 says to recompute their mean/std). risk = clamp((danger − 0.05)/0.25, 0, 1). At full
+  risk, price improvement is cut 50%, the name's inventory limit 50% and the SPY-hedge threshold 50% (name and
+  portfolio risk are EWMAs). No order is routed on it. Real orders get `p_sharp = 0`, so the synthetic toxicity router
+  stays only for the synthetic fallback.
+- **Budget.** ≤ 20 requests/min (one per 3 s, ~6/min steady), not 40. A window needing more than 8 pages is dropped
+  and counted as a gap.
+
+Replay fixture `tests/fixtures/retail_replay.json.gz` (`python/gen_retail_replay_fixture.py`) is synthetic but built on
+§3–4: one hour from the open, 6 names. Its signing accuracy on true sides is BHJOS 0.95 and BJZZ(grid) 0.86. The
+danger quintiles show |30 s markout| rising 6 → 21 bp with a flat mean, so the score behaves as a volatility gauge.
+One hour of tape gives block standard errors of about 1 bp on 30–60 s markouts, so the ~0.1 bp impact gap the research
+measured cannot be resolved there. Run `cargo test --release wholesale::tests::real_flow_report -- --ignored --nocapture`.
+
 ## Sources
 
 - Boehmer, Jones, Zhang & Zhang (2021), "Tracking Retail Investor Activity", *Journal of Finance* 76(5): 2249-2305, doi:10.1111/jofi.13033. Classification rule checked against the authors' [ABFER 2017 slides](https://www.abfer.org/media/abfer-events-2017/annual-conference/investment-finance/22-3-a-xiaoyan-zhang.pdf).
