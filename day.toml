@@ -10,4 +10,4 @@ python = ".venv/bin/python"
 # Off unless set, e.g. stop_loss_pct = 0.02
 # Nightly retrain (weekdays 17:10 ET, background, 20-minute timeout): writes models/day-challenger.json for the
 # challenger-model shadow book. Off unless set.
-# retrain_script = "python/retrain.py"
+retrain_script = "python/retrain.py"
