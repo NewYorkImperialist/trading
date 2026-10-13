@@ -181,7 +181,7 @@
 
 <div class="head">
   <div class="f name">TRADING LAB</div>
-  <div class="mode"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b></div>
+  <div class="mode"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
   <div class="f"><span>ACCT</span><b>{!st ? "—" : st.mode === "demo" ? "DEMO (SYNTHETIC)" : isDay(st) ? "ALPACA PAPER · DAY" : "ALPACA PAPER"}</b></div>
   <div class="f"><span>NAV</span><b class="hi">{navHead.n ? f(navHead.n) : "—"}</b></div>
   <div class="f"><span>DAY</span><b>{#if navHead.n && navHead.last}<span class={cl(navHead.n - navHead.last)}>{sg(navHead.n - navHead.last)} ({sg((navHead.n / navHead.last - 1) * 100)}%)</span>{:else}—{/if}</b></div>

@@ -1,17 +1,19 @@
-// STOCKS / CRYPTO toggle. Each page (terminal, aux) remembers its own mode; ?mode= in the URL overrides it,
+// STOCKS / CRYPTO / MARKET MAKING toggle. Each page (terminal, aux) remembers its own mode; ?mode= in the URL overrides it,
 // so the desktop app can open each window in a chosen mode.
 import { store } from "./live";
 
-export type Mode = "stocks" | "crypto";
+export type Mode = "stocks" | "crypto" | "mm";
+const MODES: Mode[] = ["stocks", "crypto", "mm"];
 const key = (page: string) => `tradinglab-mode-${page}`;
 
 export function pageMode(page: string): Mode {
   const q = new URLSearchParams(location.search).get("mode");
-  if (q === "stocks" || q === "crypto") {
-    store.set(key(page), q);
-    return q;
+  if (MODES.includes(q as Mode)) {
+    store.set(key(page), q!);
+    return q as Mode;
   }
-  return store.get(key(page)) === "crypto" ? "crypto" : "stocks";
+  const saved = store.get(key(page)) as Mode;
+  return MODES.includes(saved) ? saved : "stocks";
 }
 
 export function switchMode(page: string, mode: Mode) {

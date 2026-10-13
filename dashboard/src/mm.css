@@ -1,0 +1,77 @@
+/* MARKET MAKING screen (Citadel mode). Self-contained so it works under terminal.css or aux.css; every class is
+   mm-prefixed to stay clear of the stock and crypto layouts. */
+:root { --fan: #e8a33d; --cit: #4fb3e8; --real: #b48cff; }
+body.mmode {
+  display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--bg); color: var(--text);
+  font: clamp(11px, .64vw, 14px)/1.35 "IBM Plex Mono", ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums;
+}
+.mm-head { display: flex; align-items: stretch; background: var(--bar); border-bottom: 1px solid var(--rule); flex-wrap: wrap; flex: none; }
+.mm-head > div { padding: 4px 12px; border-right: 1px solid var(--rule); display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+.mm-head .name { background: var(--label); color: #000; font-weight: 600; letter-spacing: .04em; }
+.mm-head span { color: var(--dim); } .mm-head b { color: var(--hi); font-weight: 500; }
+.mm-head .grow { flex: 1; border-right: 0; }
+.mm-head .modes { padding: 0; gap: 0; }
+.mm-head .modes [data-mode] { all: unset; padding: 4px 12px; border-right: 1px solid var(--rule); font-weight: 500; cursor: pointer; color: var(--text); }
+.mm-head .modes [data-mode].on { background: var(--hi); color: #000; }
+.mm-head .modes [data-mode]:not(.on):hover { color: var(--hi); }
+.mm-sim { color: #000 !important; background: var(--down); padding: 0 6px; font-weight: 600; }
+.mm-lat input { width: clamp(120px, 9vw, 200px); accent-color: var(--label); }
+.mm-lat .val { color: var(--label); min-width: 26ch; }
+.mm-head select { all: unset; cursor: pointer; border: 1px solid var(--rule); padding: 0 6px; color: var(--text); }
+.mm-head select option { background: #111; }
+.mm-head button.reset { all: unset; cursor: pointer; border: 1px solid var(--rule); padding: 0 8px; color: var(--label); }
+.mm-head button.reset:hover { border-color: var(--label); }
+.mm-banner { flex: none; padding: 4px 12px; background: #2a1a00; color: var(--label); border-bottom: 1px solid #4d3a10; }
+.mm-banner b { color: var(--hi); font-weight: 600; }
+
+.mm-main { flex: 1; display: grid; grid-template-columns: clamp(260px, 17vw, 340px) minmax(0, 1fr); gap: 1px; background: var(--rule); min-height: 0; }
+.mm-p { background: var(--panel); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.mm-h2 { margin: 0; font: inherit; color: var(--label); font-weight: 500; padding: 3px 10px; border-bottom: 1px solid var(--rule); background: var(--bar); display: flex; gap: 10px; align-items: center; flex: none; }
+.mm-h2 .r { margin-left: auto; color: var(--dim); font-weight: 400; }
+.mm-ladder { flex: 1; overflow: hidden; min-height: 0; }
+.mm-row { display: grid; grid-template-columns: 46px 1fr 84px 1fr; align-items: center; height: 18px; padding: 0 10px; }
+.mm-row .tags { display: flex; gap: 2px; }
+.mm-row .tags i { font-style: normal; font-size: .82em; padding: 0 3px; color: #000; font-weight: 600; line-height: 1.3; }
+.mm-row .px { text-align: center; }
+.mm-row .sz { position: relative; height: 12px; }
+.mm-row .sz b { position: absolute; top: 0; bottom: 0; opacity: .28; }
+.mm-row .sz span { position: absolute; top: -2px; font-size: .92em; color: var(--text); }
+.mm-row.ask .sz.r b { left: 0; background: var(--down); } .mm-row.ask .sz.r span { left: 4px; }
+.mm-row.bid .sz.l b { right: 0; background: var(--up); } .mm-row.bid .sz.l span { right: 4px; }
+.mm-row.ask .px { color: #ff8a8a; } .mm-row.bid .px { color: #6fe3a5; }
+.mm-row.stale .px { color: var(--real); font-style: italic; }
+.mm-mid { text-align: center; padding: 3px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); color: var(--hi); font-weight: 600; }
+.mm-mid span { color: var(--dim); font-weight: 400; }
+.mm-tape { height: clamp(150px, 20vh, 240px); overflow: hidden; flex: none; }
+.mm-tape div { display: grid; grid-template-columns: 11ch 1fr 1fr; padding: 0 10px; height: 16px; }
+
+.mm-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--rule); min-height: 0; }
+.mm-mode { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.mm-mode .mm-h2 i { font-style: normal; width: 10px; height: 10px; display: inline-block; }
+.mm-explain { padding: 6px 10px; color: var(--dim); border-bottom: 1px solid var(--grid); min-height: 4.6em; }
+.mm-pnl { padding: 8px 10px 2px; display: flex; align-items: baseline; gap: 10px; }
+.mm-pnl b { font-size: 2.4em; font-weight: 600; }
+.mm-pnl span { color: var(--dim); }
+.mm-chart { height: clamp(110px, 15vh, 190px); padding: 0 10px; flex: none; }
+.mm-chart canvas { width: 100%; height: 100%; display: block; }
+.mm-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 14px; padding: 6px 10px; border-top: 1px solid var(--grid); border-bottom: 1px solid var(--grid); }
+.mm-stats div { display: flex; justify-content: space-between; gap: 6px; } .mm-stats span { color: var(--dim); } .mm-stats b { font-weight: 500; color: var(--hi); }
+.mm-inv { padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+.mm-inv .g { position: relative; height: 8px; background: var(--grid); margin-top: 4px; }
+.mm-inv .g em { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--dim); }
+.mm-inv .g b { position: absolute; top: 0; bottom: 0; }
+.mm-inv .l { display: flex; justify-content: space-between; color: var(--dim); font-size: .92em; }
+.mm-feed { flex: 1; overflow: hidden; min-height: 0; }
+.mm-feed div { display: grid; grid-template-columns: 11ch 4.5ch 1fr 9ch; gap: 6px; padding: 0 10px; height: 16px; white-space: nowrap; }
+.mm-feed div span:nth-child(3) { overflow: hidden; text-overflow: ellipsis; }
+.mm-status { display: flex; background: var(--bar); border-top: 1px solid var(--rule); flex-wrap: wrap; flex: none; }
+.mm-status div { padding: 3px 12px; border-right: 1px solid var(--rule); color: var(--dim); }
+body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } body.mmode .dim { color: var(--dim); } body.mmode .hi { color: var(--hi); }
+
+@media (max-width: 1100px) {
+  body.mmode { height: auto; overflow: auto; }
+  .mm-main { grid-template-columns: 1fr; }
+  .mm-modes { grid-template-columns: 1fr; }
+  .mm-ladder { height: 380px; flex: none; }
+  .mm-feed { height: 200px; flex: none; }
+}
