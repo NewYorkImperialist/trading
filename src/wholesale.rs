@@ -17,7 +17,9 @@
 //      improvement, as wholesalers do); never worse than the quote.
 //   5. Risk. Buyers net against sellers within each name for free; a name over its limit is trimmed by crossing its
 //      own spread; the portfolio's beta-weighted dollar delta is hedged with SPY (cross + 0.3¢/share taker fee). At
-//      the close everything is flattened, like a desk going home flat.
+//      the close everything is flattened in the closing auction, like a desk going home flat. Every sale pays SEC
+//      Section 31 and FINRA TAF; brokers are paid PFOF per their (real-world-style) contracts.
+//   Calibration: see the sourced block below Config and tests::calibration_matches_published_605.
 //   6. Reporting. SEC Rule 605/606-style numbers: shares executed, % internalized, price improvement per share and
 //      per order, effective/quoted spread (E/Q), PFOF paid, net capture per share, markouts 1/5/30/60 s.
 // Deterministic: the same seed and the same ticks give the same results (tests replay synthetic sessions).
@@ -41,22 +43,64 @@ const BUCKET_MS: f64 = 250.;
 const QUOTE_MAX_AGE_MS: f64 = 15_000.;
 const FEED_MAX: usize = 60;
 
+// ---------------------------------------------------------------------------------------------------------------
+// Calibration. Every number below is either sourced (URL + date) or marked `assumption:` with the reasoning.
+// Main sources (all retrieved 2026-10-13):
+//   [SEC-OCR] SEC, Order Competition Rule proposal, Rel. 34-96495 (Dec 14 2022), economic analysis on Q1 2022
+//             Rule 605 + CAT data: https://www.sec.gov/files/rules/proposed/2022/34-96495.pdf
+//             Table 2 (606 PFOF rates), 6 (605 WH vs EX by stock type), 7 (CAT WH execution quality), 10
+//             (internalized vs rerouted), 13 (by broker adverse-selection quintile), 23 (order $ sizes), 24 (types).
+//   [RH-606]  Robinhood Securities 606, Q4 2025: https://cdn.finra.org/606/2025/287900_606_NMS_2025_Q4_V1.pdf
+//             and Robinhood Financial 606, Q4 2025: https://cdn.finra.org/606/2025/165998_606_NMS_2025_Q4_V1.pdf
+//   [SCHW-606] Charles Schwab 606, Q4 2025: https://cdn.finra.org/606/2025/5393_606_NMS_2025_Q4_CHAS_V1.pdf
+//   [WB-606]  Webull Financial 606, Q4 2025: https://cdn.finra.org/606/2025/289063_606_NMS_2025_Q4_WBUL_V1.pdf
+//   [CS-2019] Citadel Securities FIF retail execution quality stats Q1 2019 (by size bucket):
+//             https://www.citadelsecurities.com/wp-content/uploads/sites/2/2016/09/FIF-Rule-605-606-WG-CitadelSecurities_Retail-Execution-Quality-Stats_Q1_2019.pdf
+//   [GT-605]  Global Trading / BMLL Rule 605 monthly analyses (Citadel E/Q, shares, PI), e.g. Dec 4 2025:
+//             https://www.globaltrading.net/?p=40647 (Oct 2025) and https://www.globaltrading.net/?p=40569 (Sep 2025)
+//   [SEC-31]  SEC Fee Rate Advisory FY2026 ($20.60/M from Apr 4 2026): https://www.sec.gov/rules-regulations/fee-rate-advisories/2026-2
+//   [TAF]     FINRA By-Laws Sched. A §1 (TAF $0.000166/sh, max $8.30): https://www.finra.org/rules-guidance/rulebooks/corporate-organization/section-1-member-regulatory-fees
+//   [610c]    SEC Rel. 34-105656 (Jun 11 2026): the $0.001 access-fee cap is delayed to Nov 2027, so the $0.003 cap
+//             still applies: https://www.sec.gov/files/rules/exorders/2026/34-105656.pdf
+// ---------------------------------------------------------------------------------------------------------------
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Customer orders per second across all names at the U-curve's midday level.
+    // assumption: 4/s keeps memory tiny on the 256MB box; real Citadel handles roughly 1.5B shares/day (see REAL),
+    // so the REAL SCALE view multiplies by the share ratio instead of simulating every order.
     pub rate: f64,
+    /// Median retail order, dollars. [SEC-OCR] Table 23: median $1,019 (CAT, Mar 2022, all individual orders).
     pub notional_median: f64,
+    /// Lognormal sigma of order dollars. [SEC-OCR] Table 23 percentiles p25 $136 / p75 $6,233 / p90 $25,244 fit
+    /// sigma ≈ 2.5 (p75: 2.7, p90: 2.5, p25: 3.0; the upper tail matters most for share-weighted stats).
     pub size_sigma: f64,
+    /// Largest order, dollars. [SEC-OCR] Table 23 p99 = $209k; the proposal's own segmented-order cutoff is $200k.
+    pub max_notional: f64,
+    // assumption: sharp accounts trade ~4x bigger (no public split of order size by informedness).
     pub sharp_mult: f64,
+    // assumption: 80% of sharp-account orders carry short-lived information.
     pub informed_rate: f64,
+    // assumption: informed orders are right 85% of the time about the next `horizon` seconds.
     pub accuracy: f64,
     pub horizon: f64,
     pub delay: f64,
-    pub limit_share: f64,
+    /// Smallest price improvement, $/share: Rule 612 lets wholesalers fill in $0.0001 steps.
     pub pi_min: f64,
     /// Extra improvement (share of the spread) on orders that reduce our inventory in the name.
+    // assumption: 10% of the spread, a typical inventory-skew incentive.
     pub pi_reduce: f64,
+    /// Exchange take fee, $/share. [610c]: the Rule 610(c) cap is still $0.003 (the $0.001 cap starts Nov 2027).
     pub taker_fee: f64,
+    /// SEC Section 31 fee, $ per $ of our sales. [SEC-31]: $20.60 per million from Apr 4 2026.
+    pub sec_fee: f64,
+    /// FINRA trading activity fee on our sales, $/share and cap per trade. [TAF].
+    pub taf: f64,
+    pub taf_max: f64,
+    // assumption: the close-out goes through the closing auction (one price, no spread) at ~$0.001/share, the
+    // order of magnitude of exchange closing-cross fees; not sourced to a specific fee schedule.
+    pub auction_fee: f64,
+    // assumption: hedge/trim/limits are a scaled-down desk (Citadel's real limits aren't public).
     pub hedge_at: f64,
     pub sym_limit: f64,
     pub port_limit: f64,
@@ -81,33 +125,90 @@ pub struct Config {
     pub w_lead: f64,
     pub seed: u32,
 }
+// assumption (all toxicity/fair-value weights, skew, penalties, tolerance, route_p): hand-set model parameters,
+// tuned so the validation fixture lands inside the published ranges (tests::calibration_matches_published_605).
 impl Default for Config {
     fn default() -> Self {
         Config {
-            rate: 4., notional_median: 2000., size_sigma: 1.2, sharp_mult: 4., informed_rate: 0.8, accuracy: 0.85, horizon: 10., delay: 12.,
-            limit_share: 0.3, pi_min: 0.0001, pi_reduce: 0.1, taker_fee: 0.003, hedge_at: 100_000., sym_limit: 150_000., port_limit: 300_000.,
-            skew: 0.5, inv_penalty_bp: 0.5, min_edge: 0.05, tolerance: 0.25, route_p: 0.35, w_size: 0.8, w_acct: 3., w_broker: 2., w_vol: 0.3, tox_bias: 2.5, sharp_loss: 0.7, w_micro: 0.3, w_mom: 0.2,
-            w_lead: 0.5, seed: 7,
+            rate: 4., notional_median: 1019., size_sigma: 2.5, max_notional: 200_000., sharp_mult: 4., informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
+            delay: 12., pi_min: 0.0001, pi_reduce: 0.1, taker_fee: 0.003, sec_fee: 20.60e-6, taf: 0.000166, taf_max: 8.30, auction_fee: 0.001,
+            hedge_at: 1_000_000., sym_limit: 500_000., port_limit: 4_000_000., skew: 1.0, inv_penalty_bp: 0.1, min_edge: 0.05, tolerance: 1.0,
+            route_p: 0.35, w_size: 0.4, w_acct: 3., w_broker: 6., w_vol: 0.3, tox_bias: 4.2, sharp_loss: 0.7, w_micro: 0.3, w_mom: 0.1, w_lead: 0.1,
+            seed: 7,
         }
     }
 }
 
-/// Order sources. PFOF is per share received (equities: roughly $0.001–0.002/share); `pi_frac` is the share of
-/// the quoted spread each broker's customers get back as price improvement (an E/Q near 1 − 2·pi_frac).
+/// Order sources, modelled on three real PFOF contracts (names kept generic):
+///   A  an app broker paid a fixed share of the NBBO spread, like Robinhood: [RH-606] RHS Q4 2025 "12.35% of the
+///      spread during regular market hours", the same for every wholesaler.
+///   B  a full-service broker paid a flat rate, like Schwab: [SCHW-606] Q4 2025 "for marketable orders the payment
+///      rate is $0.001 per share or less"; Citadel paid 9.9957¢/100 sh on S&P 500 market orders in Oct 2025.
+///   C  an active-trader app, like Webull: [WB-606] Q4 2025 Citadel pays "13% of the spread between the NBB and NBO"
+///      on market and marketable-limit orders.
+/// `pi_frac` is the price-improvement target as a share of the quoted spread (E/Q ≈ 1 − 2·pi_frac), from
+/// [SEC-OCR] Table 13 E/Q by broker adverse-selection quintile (Q2 0.46, Q3 0.48, Q5 0.88; all stocks) scaled to
+/// the S&P 500 level (Table 6/7 WH S&P 500 E/Q 0.35/0.32; non-PFOF brokers 0.30 in Table 14):
+///   A ≈ quintile 3 → E/Q 0.36 → 0.32; B ≈ quintile 2 / non-PFOF-like → E/Q 0.32 → 0.34; C ≈ quintile 5 → E/Q 0.66 → 0.17.
+/// `limit_share` is marketable-limit ÷ (market + marketable limit) orders in S&P 500 stocks, Oct 2025:
+///   [RH-606] 12.67/(42.65+12.67) = 0.23, [SCHW-606] 8.74/(28.52+8.74) = 0.235, [WB-606] 10.05/(21.06+10.05) = 0.32.
+/// Non-marketable limit orders (34–54% of these brokers' orders) are not simulated: [SEC-OCR] Table 24 shows
+/// wholesalers internalize only 10–18% of them; they mostly rest on exchanges.
 pub struct Broker {
     pub name: &'static str,
+    /// assumption: our received-flow mix (Citadel's per-broker volumes aren't public; Citadel's share of each
+    /// broker's S&P 500 orders in Oct 2025 was RH 10.3%, Schwab 31.4%, Webull 39.4% per the 606s above).
     share: f64,
+    /// Flat PFOF, $/share received.
     pub pfof: f64,
-    pi_frac: f64,
+    /// PFOF as a share of the NBBO spread at the order's arrival.
+    pub pfof_spread: f64,
+    pub pi_frac: f64,
+    /// assumption: share of the broker's orders from sharp accounts, tuned so each broker's markouts order like
+    /// [SEC-OCR] Table 13 quintiles (price impact Q2 0.48bp, Q3 0.79bp, Q5 3.85bp).
     sharp: f64,
+    pub limit_share: f64,
 }
 pub const BROKERS: [Broker; 3] = [
-    Broker { name: "BROKER A", share: 0.55, pfof: 0.0012, pi_frac: 0.30, sharp: 0.02 },
-    Broker { name: "BROKER B", share: 0.35, pfof: 0.0018, pi_frac: 0.32, sharp: 0.04 },
-    Broker { name: "BROKER C", share: 0.10, pfof: 0.0010, pi_frac: 0.20, sharp: 0.25 },
+    Broker { name: "BROKER A", share: 0.30, pfof: 0., pfof_spread: 0.1235, pi_frac: 0.32, sharp: 0.006, limit_share: 0.23 },
+    Broker { name: "BROKER B", share: 0.55, pfof: 0.0010, pfof_spread: 0., pi_frac: 0.34, sharp: 0.003, limit_share: 0.235 },
+    Broker { name: "BROKER C", share: 0.15, pfof: 0., pfof_spread: 0.13, pi_frac: 0.17, sharp: 0.10, limit_share: 0.32 },
 ];
 const SHARP_ACCTS: f64 = 6.;
 const RETAIL_ACCTS: f64 = 2000.;
+
+/// Price improvement by Rule 605 order-size bucket (shares: <100, 100–499, 500–1,999, 2,000–4,999, 5,000–9,999,
+/// 10,000+), as a multiple of the broker's target. Direction from [CS-2019]: S&P 500 market orders were price
+/// improved 96.0% of the time at 1–99 shares vs ~85% at 5,000–9,999. assumption: the size of each step.
+pub const SIZE_BUCKETS: [f64; 5] = [100., 500., 2000., 5000., 10_000.];
+pub const SIZE_PI: [f64; 6] = [1.1, 1.0, 0.9, 0.75, 0.6, 0.5];
+fn size_pi(qty: f64) -> f64 {
+    SIZE_PI[SIZE_BUCKETS.iter().position(|b| qty < *b).unwrap_or(SIZE_BUCKETS.len())]
+}
+
+/// Real-world reference figures shown beside ours (REAL 605 and REAL SCALE on the screen). Each carries its source.
+pub struct RealRef {
+    pub key: &'static str,
+    pub value: f64,
+    pub src: &'static str,
+}
+pub const REAL: [RealRef; 13] = [
+    RealRef { key: "int_pct", value: 0.873, src: "SEC 34-96495 Table 10: wholesalers internalized 236.95M of 271.31M individual-investor marketable orders (87.3%), CAT Q1 2022" },
+    RealRef { key: "eq", value: 0.445, src: "Citadel median E/Q, Oct 2025 (Rule 605 via BMLL): globaltrading.net/?p=40647, 2025-12-04; SEC 34-96495 Table 6: wholesalers S&P 500 0.35, ETFs 0.45 (Q1 2022)" },
+    RealRef { key: "pi_c_sh", value: 0.52, src: "Citadel Oct 2025: $196.8M price improvement on 37.6B shares (Rule 605 via BMLL): globaltrading.net/?p=40647, 2025-12-04" },
+    RealRef { key: "int_notional_pct", value: 0.9307, src: "SEC 34-96495 Table 7: wholesalers internalize 93.07% of S&P 500 marketable-order dollars (90.44% all stocks), CAT Q1 2022" },
+    RealRef { key: "realized_bp", value: 0.30, src: "SEC 34-96495 Table 6: wholesaler realized half-spread 0.30bp S&P 500 (0.64 ETFs, 0.72 all), Rule 605 5-min, Q1 2022" },
+    RealRef { key: "realized_share", value: 0.42, src: "SEC 34-96495 Table 6: realized ÷ effective half-spread, S&P 500 wholesalers 0.30/0.72 (CAT Table 7: 0.42/0.67), Q1 2022" },
+    RealRef { key: "pfof_c_sh", value: 0.152, src: "SEC 34-96495 Table 2: wholesalers paid 15.2¢/100 sh on S&P 500 market orders (Q1 2022, 14 brokers); Schwab Oct 2025 ~10¢ (606)" },
+    RealRef { key: "shares_day", value: 1.5e9, src: "Citadel Rule 605 shares: 28.9B Sep 2025 (21 days) and 37.6B Oct 2025 (23 days) ≈ 1.4–1.6B/day: globaltrading.net/?p=40569, ?p=40647" },
+    RealRef { key: "retail_share", value: 0.35, src: "Citadel executes ~35% of all US-listed retail volume: Bloomberg Law, 2026-06-17 (news.bgov.com)" },
+    RealRef { key: "pi_day", value: 196.8e6 / 23., src: "Citadel price improvement Oct 2025 $196.8M ÷ 23 trading days: globaltrading.net/?p=40647" },
+    RealRef { key: "rev_2025", value: 12.2e9, src: "Citadel Securities 2025 trading revenue $12.2B, all businesses (equities, options, FICC): Bloomberg Law, 2026-03-24" },
+    RealRef { key: "rev_2024", value: 9.7e9, src: "Citadel Securities 2024 trading revenue $9.7B, all businesses: Hedgeweek / Bloomberg, 2025" },
+    RealRef { key: "virtu_losing", value: 1. / 1238., src: "VIRTU (not Citadel): 1 losing day in 1,238, 2009–2013, Form S-1 (2014). Citadel publishes no such figure" },
+];
+pub const TRADING_DAYS: f64 = 252.;
+pub const SESSION_S: f64 = 23_400.;
 
 /// Rough betas to SPY for the stock universe (default 1).
 pub fn beta(sym: &str) -> f64 {
@@ -168,6 +269,30 @@ impl SymTotals {
     }
 }
 
+/// Additive per-broker totals (the SEC's Table 13 view: execution quality by the broker's toxicity).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct BrkTotals {
+    pub orders: f64,
+    pub internal: f64,
+    pub notional_recv: f64,
+    pub notional: f64,
+    pub eff: f64,
+    pub quoted: f64,
+    pub pfof: f64,
+    /// Customer-side 60 s markout over all orders received (price impact), $ and $ notional.
+    pub imp: f64,
+    pub imp_n: f64,
+}
+impl BrkTotals {
+    fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        BrkTotals {
+            orders: f(self.orders, o.orders), internal: f(self.internal, o.internal), notional_recv: f(self.notional_recv, o.notional_recv),
+            notional: f(self.notional, o.notional), eff: f(self.eff, o.eff), quoted: f(self.quoted, o.quoted), pfof: f(self.pfof, o.pfof),
+            imp: f(self.imp, o.imp), imp_n: f(self.imp_n, o.imp_n),
+        }
+    }
+}
+
 /// Additive totals for the whole desk (persisted every minute; `inv_usd` is live, not summed).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsTotals {
@@ -199,6 +324,14 @@ pub struct UsTotals {
     pub mk_n: [f64; 4],
     #[serde(default)]
     pub inv_usd: f64,
+    /// Dollars of customer orders received (for internalization by notional, as SEC Table 7 reports it).
+    #[serde(default)]
+    pub notional_recv: f64,
+    /// SEC Section 31 + FINRA TAF on our sales.
+    #[serde(default)]
+    pub reg_fees: f64,
+    #[serde(default)]
+    pub brk: [BrkTotals; 3],
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub syms: BTreeMap<String, SymTotals>,
 }
@@ -220,6 +353,8 @@ impl UsTotals {
             market_orders: f(self.market_orders, o.market_orders), limit_orders: f(self.limit_orders, o.limit_orders),
             odd_lots: f(self.odd_lots, o.odd_lots), wins: f(self.wins, o.wins), resolved: f(self.resolved, o.resolved),
             mk: a(self.mk, o.mk), mk_n: a(self.mk_n, o.mk_n), inv_usd: o.inv_usd, syms,
+            notional_recv: f(self.notional_recv, o.notional_recv), reg_fees: f(self.reg_fees, o.reg_fees),
+            brk: [0, 1, 2].map(|i| self.brk[i].zip(&o.brk[i], f)),
         }
     }
     pub fn plus(&self, o: &Self) -> Self {
@@ -233,9 +368,21 @@ impl UsTotals {
     /// Rule 605/606-style figures derived from the sums.
     pub fn view(&self) -> Value {
         let per = |n: f64, d: f64| if d > 0. { Some(n / d) } else { None };
-        let mtm = self.pnl - self.capture + self.pfof + self.hedge_cost;
+        let mtm = self.pnl - self.capture + self.pfof + self.hedge_cost + self.reg_fees;
         let markouts: Vec<Option<f64>> = (0..4).map(|j| per(self.mk[j] * 1e4, self.mk_n[j])).collect();
+        // Effective half-spread in bp of notional (Rule 605 / SEC Table 6 convention), realized = the 60 s markout
+        // (amended Rule 605 adds 15 s/30 s/60 s/5 min horizons), price impact = effective − realized.
+        let eff_bp = per(self.eff / 2. * 1e4, self.notional);
+        let realized = markouts[3];
+        let brokers: Vec<Value> = self.brk.iter().zip(BROKERS.iter()).map(|(b, k)| json!({
+            "name": k.name, "orders": b.orders, "int_pct": per(b.internal, b.orders), "int_notional_pct": per(b.notional, b.notional_recv),
+            "eq": per(b.eff, b.quoted), "pfof_bp": per(b.pfof * 1e4, b.notional_recv), "impact_bp": per(b.imp * 1e4, b.imp_n),
+        })).collect();
         json!({
+            "notional_recv": self.notional_recv, "int_notional_pct": per(self.notional, self.notional_recv),
+            "reg_fees": self.reg_fees, "eff_bp": eff_bp, "realized_bp": realized,
+            "impact_bp": eff_bp.zip(realized).map(|(e, r)| e - r), "realized_share": eff_bp.zip(realized).and_then(|(e, r)| (e > 0.).then(|| r / e)),
+            "by_broker": brokers,
             "pnl": self.pnl, "orders": self.orders, "internal": self.internal, "routed": self.routed,
             "int_pct": per(self.internal, self.orders), "int_share_pct": per(self.shares, self.shares_recv),
             "shares": self.shares, "shares_recv": self.shares_recv, "notional": self.notional,
@@ -285,6 +432,8 @@ pub struct Decision {
     pub px: f64,
     pub p_sharp: f64,
     pub fair: f64,
+    /// Why an order was routed: "" (internalized), "TOXIC" (looks informed), "EDGE" (expected loss), "LIMIT".
+    pub why: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -312,6 +461,8 @@ struct Pending {
     sym: usize,
     due: Vec<f64>,
     learn_due: Option<f64>,
+    /// When to measure this order's 60 s price impact (every order received, filled here or routed).
+    imp_due: Option<f64>,
     dir: f64, // our side: +1 we bought
     qty: f64,
     px: f64,
@@ -426,9 +577,13 @@ pub struct Wholesaler {
     order_times: VecDeque<f64>,
     /// Every customer fill with the quote it was priced against (tests only).
     pub log: Option<Vec<(Order, Decision, Q)>>,
+    /// Routed orders by reason (TOXIC, EDGE, LIMIT) since start; not persisted.
+    pub routed_why: [f64; 3],
 }
 
 const MAX_U: f64 = 3.3;
+/// Price-impact horizon for the per-broker toxicity table (the longest markout we keep).
+const IMPACT_MS: f64 = 60_000.;
 
 impl Wholesaler {
     pub fn new(cfg: Config, symbols: &[String]) -> Self {
@@ -437,7 +592,7 @@ impl Wholesaler {
         Wholesaler {
             r: Rng::new(cfg.seed), cfg, spy: index.get("SPY").copied(), qqq: index.get("QQQ").copied(), names, index, next: None, clock: None,
             session: None, acct: HashMap::new(), brokers: [Score::default(); 3], everyone: Score::default(), pending: vec![], hedge_pos: 0., hedge_cash: 0.,
-            tot: UsTotals::default(), feed: VecDeque::new(), order_times: VecDeque::new(), log: None,
+            tot: UsTotals::default(), feed: VecDeque::new(), order_times: VecDeque::new(), log: None, routed_why: [0.; 3],
         }
     }
 
@@ -498,7 +653,7 @@ impl Wholesaler {
         }
         loop {
             let t_order = self.next.filter(|n| *n <= to);
-            let t_due = self.pending.iter().flat_map(|p| p.due.iter().copied().chain(p.learn_due)).filter(|d| *d <= to).fold(f64::INFINITY, f64::min);
+            let t_due = self.pending.iter().flat_map(|p| p.due.iter().copied().chain(p.learn_due).chain(p.imp_due)).filter(|d| *d <= to).fold(f64::INFINITY, f64::min);
             match t_order {
                 Some(t) if t <= t_due => {
                     self.resolve(t);
@@ -565,9 +720,10 @@ impl Wholesaler {
                 buy = (m > 0.) == (uacc < self.cfg.accuracy);
             }
         }
-        let dollars = self.cfg.notional_median * if sharp { self.cfg.sharp_mult } else { 1. } * (self.cfg.size_sigma * z).exp();
+        let dollars = (self.cfg.notional_median * if sharp { self.cfg.sharp_mult } else { 1. } * (self.cfg.size_sigma * z).exp()).min(self.cfg.max_notional);
         let qty = (dollars / mid).round().max(1.);
-        let limit = (ulim < self.cfg.limit_share).then(|| if buy { round4(q.ask + 0.05) } else { round4((q.bid - 0.05).max(0.01)) });
+        // assumption: marketable limits are priced 5¢ through the far quote (typical app "collar").
+        let limit = (ulim < BROKERS[b].limit_share).then(|| if buy { round4(q.ask + 0.05) } else { round4((q.bid - 0.05).max(0.01)) });
         Some(Order { t, sym, buy, qty, broker: b, acct, sharp, informed, limit })
     }
 
@@ -613,8 +769,8 @@ impl Wholesaler {
         let p_sharp = 1. / (1. + (-(tox - self.cfg.tox_bias)).exp());
         let after = n.pos + if o.buy { -o.qty } else { o.qty };
         let reduces = after.abs() < n.pos.abs();
-        // Improvement: the broker's target, cut when fair value leans toward the customer's side (keep min_edge).
-        let target = BROKERS[o.broker].pi_frac * spread + if reduces { self.cfg.pi_reduce * spread } else { 0. };
+        // Improvement: the broker's target scaled by the order's 605 size bucket, cut when fair value leans toward the customer's side (keep min_edge).
+        let target = BROKERS[o.broker].pi_frac * size_pi(o.qty) * spread + if reduces { self.cfg.pi_reduce * spread } else { 0. };
         let room = if o.buy { q.ask - fair } else { fair - q.bid } - self.cfg.min_edge * spread;
         let pi = floor4(target.min(room)).max(self.cfg.pi_min);
         // At the quote or better, in $0.0001 steps; never worse than the quote.
@@ -625,7 +781,9 @@ impl Wholesaler {
         let exp = o.qty * (edge - p_sharp * self.cfg.sharp_loss * avg_move) - pen;
         let within = (after * mid).abs() <= self.cfg.sym_limit * 1.5;
         let keep = exp > -o.qty * self.cfg.tolerance * spread / 2. && p_sharp < self.cfg.route_p;
-        Some((Decision { internalize: keep && (within || reduces), px, p_sharp, fair }, q))
+        let toxic = p_sharp >= self.cfg.route_p;
+        let why = if toxic { "TOXIC" } else if !keep { "EDGE" } else if !(within || reduces) { "LIMIT" } else { "" };
+        Some((Decision { internalize: keep && (within || reduces), px, p_sharp, fair, why }, q))
     }
 
     fn handle(&mut self, o: Order) {
@@ -634,14 +792,20 @@ impl Wholesaler {
         let mid = q.mid();
         let name = &mut self.names[o.sym];
         let sym = name.sym.clone();
-        // PFOF: paid on every share a broker sends us, filled here or not.
-        let pfof = b.pfof * o.qty;
+        // PFOF: paid on every share a broker sends us, filled here or not: flat per share, or a share of the NBBO
+        // spread at arrival (see BROKERS).
+        let pfof = (b.pfof + b.pfof_spread * (q.ask - q.bid)) * o.qty;
         name.cash -= pfof;
         name.tot.orders += 1.;
         name.tot.pfof += pfof;
         self.tot.orders += 1.;
         self.tot.pfof += pfof;
         self.tot.shares_recv += o.qty;
+        self.tot.notional_recv += o.qty * mid;
+        let bt = &mut self.tot.brk[o.broker];
+        bt.orders += 1.;
+        bt.pfof += pfof;
+        bt.notional_recv += o.qty * mid;
         if o.limit.is_some() { self.tot.limit_orders += 1. } else { self.tot.market_orders += 1. }
         if o.qty < 100. {
             self.tot.odd_lots += 1.;
@@ -671,6 +835,17 @@ impl Wholesaler {
                 s.quoted += quoted;
                 s.capture += capture;
             }
+            let bt = &mut self.tot.brk[o.broker];
+            bt.internal += 1.;
+            bt.notional += o.qty * d.px;
+            bt.eff += eff;
+            bt.quoted += quoted;
+            if dir < 0. {
+                // We sold to a buying customer: Section 31 and TAF fall on the selling member.
+                let fee = self.cfg.sec_fee * o.qty * d.px + (self.cfg.taf * o.qty).min(self.cfg.taf_max);
+                name.cash -= fee;
+                self.tot.reg_fees += fee;
+            }
             self.tot.internal += 1.;
             self.tot.shares += o.qty;
             self.tot.notional += o.qty * d.px;
@@ -685,7 +860,7 @@ impl Wholesaler {
                 log.push((o.clone(), d.clone(), q));
             }
             self.pending.push(Pending {
-                t: o.t, sym: o.sym, due: MARKOUTS.iter().map(|h| o.t + h * 1000.).collect(), learn_due: Some(o.t + horizon), dir, qty: o.qty,
+                t: o.t, sym: o.sym, due: MARKOUTS.iter().map(|h| o.t + h * 1000.).collect(), learn_due: Some(o.t + horizon), imp_due: Some(o.t + IMPACT_MS), dir, qty: o.qty,
                 px: d.px, mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: true,
             });
             self.push_feed(Fill {
@@ -695,10 +870,13 @@ impl Wholesaler {
             self.hedge(o.sym, o.t);
         } else {
             self.tot.routed += 1.;
+            if let Some(j) = ["TOXIC", "EDGE", "LIMIT"].iter().position(|w| *w == d.why) {
+                self.routed_why[j] += 1.;
+            }
             if o.informed { self.tot.sharp_caught += 1. } else { self.tot.retail_routed += 1. }
             // Routed orders still teach the toxicity model: we watch how the price moved after them.
             self.pending.push(Pending {
-                t: o.t, sym: o.sym, due: vec![], learn_due: Some(o.t + horizon), dir, qty: o.qty, px: if o.buy { q.ask } else { q.bid },
+                t: o.t, sym: o.sym, due: vec![], learn_due: Some(o.t + horizon), imp_due: Some(o.t + IMPACT_MS), dir, qty: o.qty, px: if o.buy { q.ask } else { q.bid },
                 mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: false,
             });
             self.push_feed(Fill {
@@ -717,13 +895,22 @@ impl Wholesaler {
 
     /// Cross the spread in name `i` for `d` shares (our side by sign) at time `t`: a hedge or a trim.
     fn cross(&mut self, i: usize, d: f64, t: f64, tag_sym: Option<&str>) -> bool {
+        self.trade_out(i, d, t, tag_sym, false)
+    }
+
+    /// Lay off `d` shares (our side by sign): cross the spread and pay the take fee, or (`auction`) trade in the
+    /// closing auction at one price (the mid) for the auction fee. Section 31 and TAF on sells either way.
+    fn trade_out(&mut self, i: usize, d: f64, t: f64, tag_sym: Option<&str>, auction: bool) -> bool {
         let Some(q) = self.names[i].usable(t).or_else(|| self.names[i].at(t)) else { return false };
         if d == 0. {
             return false;
         }
-        let px = if d > 0. { q.ask } else { q.bid };
-        let cost = (px - q.mid()).abs() * d.abs() + self.cfg.taker_fee * d.abs();
-        let fee = self.cfg.taker_fee * d.abs();
+        let px = if auction { q.mid() } else if d > 0. { q.ask } else { q.bid };
+        let venue_fee = if auction { self.cfg.auction_fee } else { self.cfg.taker_fee } * d.abs();
+        let cost = (px - q.mid()).abs() * d.abs() + venue_fee;
+        let reg = if d < 0. { self.cfg.sec_fee * d.abs() * px + (self.cfg.taf * d.abs()).min(self.cfg.taf_max) } else { 0. };
+        self.tot.reg_fees += reg;
+        let fee = venue_fee + reg;
         let sym = tag_sym.map(|s| s.to_string()).unwrap_or_else(|| self.names[i].sym.clone());
         if tag_sym.is_some() {
             self.hedge_pos += d;
@@ -753,7 +940,7 @@ impl Wholesaler {
         if let Some(mid) = self.names[i].mid(t) {
             let notional = self.names[i].pos * mid;
             if notional.abs() > self.cfg.sym_limit {
-                let target = (notional.signum() * self.cfg.sym_limit * 0.5 / mid).round();
+                let target = (notional.signum() * self.cfg.sym_limit * 0.8 / mid).round();
                 let d = target - self.names[i].pos;
                 self.cross(i, d, t, None);
             }
@@ -814,7 +1001,15 @@ impl Wholesaler {
                     }
                 }
             }
-            if p.due.is_empty() && p.learn_due.is_none() {
+            if p.imp_due.is_some_and(|d| d <= t) {
+                let d = p.imp_due.take().unwrap();
+                if let Some(m) = n.mid(d) {
+                    let b = &mut self.tot.brk[p.broker];
+                    b.imp += -p.dir * (m - p.mid0) * p.qty;
+                    b.imp_n += p.qty * p.mid0;
+                }
+            }
+            if p.due.is_empty() && p.learn_due.is_none() && p.imp_due.is_none() {
                 self.pending.swap_remove(i);
             } else {
                 i += 1;
@@ -843,19 +1038,19 @@ impl Wholesaler {
         self.tot.syms = self.names.iter().filter(|n| n.tot.orders > 0.).map(|n| (n.sym.clone(), n.tot.clone())).collect();
     }
 
-    /// The close: flatten every name and the SPY hedge by crossing, drop markouts that would span the night.
+    /// The close: flatten every name and the SPY hedge in the closing auction, drop markouts that would span the night.
     pub fn close_session(&mut self, at: f64) {
         self.advance(at);
         self.resolve(at);
         for i in 0..self.names.len() {
             let d = -self.names[i].pos;
             if d != 0. {
-                self.cross(i, d, at, None);
+                self.trade_out(i, d, at, None, true);
             }
         }
         if let Some(spy) = self.spy {
             if self.hedge_pos != 0. {
-                self.cross(spy, -self.hedge_pos, at, Some("SPY·HEDGE"));
+                self.trade_out(spy, -self.hedge_pos, at, Some("SPY·HEDGE"), true);
             }
         }
         self.mark(at);
@@ -1063,6 +1258,54 @@ fn start_of_today(c: &Connection) -> Option<UsTotals> {
         .and_then(|d| serde_json::from_str(&d).ok())
 }
 
+/// Completed trading days from hourly P&L snapshots [(t ms, cumulative pnl)], oldest first: each ET date's last
+/// snapshot minus the previous date's; dates with no change (weekends, holidays) aren't sessions. Today is left
+/// out (not finished). Returns (sessions, losing days, best day, worst day).
+pub fn daily_stats(rows: &[(i64, f64)], today: chrono::NaiveDate) -> (u32, u32, f64, f64) {
+    let mut ends: Vec<(chrono::NaiveDate, f64)> = vec![];
+    for &(t, pnl) in rows {
+        let Some(d) = Utc.timestamp_millis_opt(t).single().map(|x| x.with_timezone(&chrono_tz::America::New_York).date_naive()) else { continue };
+        match ends.last_mut() {
+            Some(last) if last.0 == d => last.1 = pnl,
+            _ => ends.push((d, pnl)),
+        }
+    }
+    let (mut n, mut losing, mut best, mut worst) = (0, 0, f64::NEG_INFINITY, f64::INFINITY);
+    for w in ends.windows(2) {
+        let (d, chg) = (w[1].0, w[1].1 - w[0].1);
+        if d >= today || chg.abs() < 1e-9 {
+            continue;
+        }
+        n += 1;
+        losing += (chg < 0.) as u32;
+        best = best.max(chg);
+        worst = worst.min(chg);
+    }
+    (n, losing, if n > 0 { best } else { 0. }, if n > 0 { worst } else { 0. })
+}
+
+/// Real-world reference figures with sources, plus our per-day figures for the REAL SCALE view.
+fn real_block(db: Option<&Connection>, all: &UsTotals, today: &UsTotals) -> Value {
+    let refs: serde_json::Map<String, Value> = REAL.iter().map(|r| (r.key.to_string(), json!({"v": r.value, "src": r.src}))).collect();
+    let rows: Vec<(i64, f64)> = db
+        .and_then(|c| {
+            let mut st = c.prepare("SELECT t, pnl FROM mm_sim_hour WHERE book=?1 ORDER BY t").ok()?;
+            let v = st.query_map(params![KEY], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))).ok()?.filter_map(|x| x.ok()).collect();
+            Some(v)
+        })
+        .unwrap_or_default();
+    let today_d = Utc::now().with_timezone(&chrono_tz::America::New_York).date_naive();
+    let (done, losing, best, worst) = daily_stats(&rows, today_d);
+    // Sessions behind the all-time sums: the completed days plus today if the desk traded today.
+    let sessions = done as f64 + if today.orders > 0. { 1. } else { 0. };
+    let per = |x: f64| (sessions > 0.).then(|| x / sessions);
+    json!({
+        "refs": refs, "trading_days": TRADING_DAYS, "session_s": SESSION_S,
+        "days": {"sessions": sessions, "completed": done, "losing": losing, "best": best, "worst": worst},
+        "per_day": {"pnl": per(all.pnl), "shares_recv": per(all.shares_recv), "shares": per(all.shares), "pi": per(all.pi), "pfof": per(all.pfof)},
+    })
+}
+
 /// The /api/mm/sim/summary entry for `citadel_us` (None when the wholesaler isn't running).
 pub fn summary(db: Option<&Connection>) -> Option<Value> {
     let rt = RT.get()?;
@@ -1088,7 +1331,8 @@ pub fn summary(db: Option<&Connection>) -> Option<Value> {
             "beta_delta": w.beta_delta(t), "hedge_spy": w.hedge_pos, "port_util": (w.beta_delta(t).abs() / w.cfg.port_limit).min(1.),
             "name_util": w.max_name_util().min(1.), "sym_limit": w.cfg.sym_limit, "port_limit": w.cfg.port_limit,
         },
-        "brokers": BROKERS.iter().map(|b| json!({"name": b.name, "pfof": b.pfof, "pi_frac": b.pi_frac})).collect::<Vec<_>>(),
+        "brokers": BROKERS.iter().map(|b| json!({"name": b.name, "pfof": b.pfof, "pfof_spread": b.pfof_spread, "pi_frac": b.pi_frac, "limit_share": b.limit_share})).collect::<Vec<_>>(),
+        "real": real_block(db, &all, &today),
         "feed": feed,
     }))
 }
@@ -1199,7 +1443,7 @@ mod tests {
         // are mostly buys.
         let mut w = mk(&up);
         let (mut buys, mut n) = (0., 0.);
-        for k in 0..4000 {
+        for k in 0..60_000 {
             if let Some(o) = w.generate(tt - 5000. + (k % 10) as f64) {
                 if o.informed && o.sym == 0 {
                     n += 1.;
@@ -1244,17 +1488,21 @@ mod tests {
         let o = Order { t: OPEN, sym: 2, buy: true, qty: 40., broker: 0, acct: 500, sharp: false, informed: false, limit: None };
         let (d, q) = w.decide(&o).unwrap();
         assert!(d.internalize, "a small retail order in a calm name is internalized");
-        // BROKER A: 30% of the 1¢ spread = $0.0030 improvement → $100.0070.
-        assert!((d.px - 100.007).abs() < 1e-9, "px {}", d.px);
+        // BROKER A: 32% of the 1¢ spread × 1.1 for an odd lot = $0.00352, floored to $0.0035 → $100.0065.
+        assert!((d.px - 100.0065).abs() < 1e-9, "px {}", d.px);
         w.handle(o);
         let t = &w.tot;
-        assert!((t.pi - 40. * 0.003).abs() < 1e-9, "PI ${}", t.pi);
-        assert!((t.eff - 40. * 2. * (100.007 - q.mid()).abs()).abs() < 1e-9);
+        assert!((t.pi - 40. * 0.0035).abs() < 1e-9, "PI ${}", t.pi);
+        assert!((t.eff - 40. * 2. * (100.0065 - q.mid()).abs()).abs() < 1e-9);
         assert!((t.quoted - 40. * 0.01).abs() < 1e-9);
-        assert!((t.pfof - 40. * BROKERS[0].pfof).abs() < 1e-12);
+        // BROKER A is paid 12.35% of the NBBO spread per share.
+        assert!((t.pfof - 40. * 0.1235 * 0.01).abs() < 1e-9, "PFOF ${}", t.pfof);
+        // We sold 40 shares: Section 31 on $4,000 plus TAF.
+        assert!((t.reg_fees - (20.60e-6 * 40. * 100.0065 + 0.000166 * 40.)).abs() < 1e-9, "reg ${}", t.reg_fees);
         let v = t.view();
-        assert!((v["eq"].as_f64().unwrap() - 0.4).abs() < 1e-6, "E/Q = 1 − 2·30% = 0.4: {}", v["eq"]);
-        assert!((v["pi_c_sh"].as_f64().unwrap() - 0.3).abs() < 1e-9, "0.30¢ per share");
+        assert!((v["eq"].as_f64().unwrap() - 0.3).abs() < 1e-6, "E/Q = 1 − 2·35% = 0.3: {}", v["eq"]);
+        assert!((v["pi_c_sh"].as_f64().unwrap() - 0.35).abs() < 1e-9, "0.35¢ per share");
+        assert_eq!(v["by_broker"][0]["orders"], json!(1.));
     }
 
     #[test]
@@ -1265,8 +1513,8 @@ mod tests {
             w.ingest(&Tick::Quote { sym: s, t: OPEN, bid: px, ask: px + 0.01, bid_size: 5., ask_size: 5. });
         }
         w.begin(OPEN, CLOSE, OPEN);
-        w.names[3].pos = 300.; // NVDA long $54k × beta 1.8 ≈ $97k SPY-equivalent
-        w.names[2].pos = 100.;
+        w.names[3].pos = 3000.; // NVDA long $540k × beta 1.8 ≈ $972k SPY-equivalent
+        w.names[2].pos = 1000.;
         let before = w.beta_delta(OPEN);
         assert!(before > w.cfg.hedge_at);
         w.hedge_beta(OPEN);
@@ -1306,10 +1554,178 @@ mod tests {
         assert_eq!(w.hedge_pos, 0.);
         assert_eq!(w.tot.inv_usd, 0.);
         assert!(!w.in_session());
-        // P&L decomposes: capture − PFOF − hedge cost + inventory MTM.
+        // P&L decomposes: capture − PFOF − hedge cost − regulatory fees + inventory MTM.
         let v = w.tot.view();
-        let sum = v["capture"].as_f64().unwrap() - v["pfof"].as_f64().unwrap() - v["hedge_cost"].as_f64().unwrap() + v["mtm"].as_f64().unwrap();
+        let sum = v["capture"].as_f64().unwrap() - v["pfof"].as_f64().unwrap() - v["hedge_cost"].as_f64().unwrap() - v["reg_fees"].as_f64().unwrap()
+            + v["mtm"].as_f64().unwrap();
         assert!((sum - w.tot.pnl).abs() < 1e-6);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Validation against published Rule 605 / SEC numbers on a fixed, realistically scaled synthetic tape.
+    // ------------------------------------------------------------------------------------------------------------
+
+    /// (symbol, price, quoted spread $, daily volatility, retail dollar-volume weight). An S&P 500-like mix: 1¢
+    /// mega caps and ETFs plus names quoting ~2bp wide (S1–S3, COST), the widest our NBBO proxy allows. Retail
+    /// flow leans to the wider names, so they carry more weight. assumption: round vols and weights.
+    const REAL_NAMES: [(&str, f64, f64, f64, f64); 8] = [("SPY", 580., 0.01, 0.010, 10.), ("QQQ", 500., 0.01, 0.013, 5.), ("AAPL", 230., 0.01, 0.016, 8.),
+        ("NVDA", 180., 0.01, 0.030, 12.), ("S1", 90., 0.02, 0.018, 15.), ("S2", 50., 0.01, 0.022, 15.), ("S3", 250., 0.05, 0.016, 20.), ("COST", 900., 0.18, 0.013, 10.)];
+
+    /// A seeded tape with realistic volatility: one market factor (SPY's) times each name's beta plus idiosyncratic
+    /// noise sized so total daily vol matches REAL_NAMES; quotes every 200 ms, a print per name per second.
+    fn tape_real(seed: u32, from: f64, secs: usize) -> (Vec<String>, Vec<Tick>) {
+        let mut r = Rng::new(seed);
+        let mut nrm = || {
+            let (u, v) = (r.next().max(1e-12), r.next());
+            (-2. * u.ln()).sqrt() * (2. * std::f64::consts::PI * v).cos()
+        };
+        let steps_day: f64 = 23_400. * 5.;
+        let mkt_sd = REAL_NAMES[0].3 / steps_day.sqrt();
+        let mut mids: Vec<f64> = REAL_NAMES.iter().map(|x| x.1).collect();
+        let mut out = vec![];
+        for k in 0..secs * 5 {
+            let t = from + k as f64 * 200.;
+            let m = nrm() * mkt_sd;
+            for (i, (s, px0, spread, vol, dv)) in REAL_NAMES.iter().enumerate() {
+                let b = beta(s);
+                let idio = ((vol / steps_day.sqrt()).powi(2) - (b * mkt_sd).powi(2)).max(0.).sqrt();
+                mids[i] *= 1. + b * m + idio * nrm();
+                let bid = ((mids[i] - spread / 2.) * 100.).floor() / 100.;
+                let ask = ((bid + spread) * 100.).round() / 100.;
+                out.push(Tick::Quote { sym: s.to_string(), t, bid, ask, bid_size: 1. + (k % 7) as f64, ask_size: 1. + ((k + 3) % 5) as f64 });
+                if k % 5 == 0 {
+                    out.push(Tick::Trade { sym: s.to_string(), t, px: if k % 10 == 0 { bid } else { ask }, size: (dv * 1e4 / px0).round().max(1.) });
+                }
+            }
+        }
+        (REAL_NAMES.iter().map(|x| x.0.to_string()).collect(), out)
+    }
+
+    /// `days` sessions of `secs` seconds each (a fresh tape per day), pooled in one desk's totals.
+    fn run_real(seed: u32, days: usize, secs: usize) -> Wholesaler {
+        let names: Vec<String> = REAL_NAMES.iter().map(|x| x.0.to_string()).collect();
+        let mut w = Wholesaler::new(Config { seed, ..Config::default() }, &names);
+        for d in 0..days {
+            let open = OPEN + d as f64 * 86_400_000.;
+            let (_, ticks) = tape_real(41 + d as u32, open, secs + 60);
+            w.begin(open, open + 390. * 60_000., open);
+            let delay = w.cfg.delay * 1000.;
+            let (mut i, mut t) = (0, open);
+            while t < open + secs as f64 * 1000. {
+                t += 1000.;
+                while i < ticks.len() && tick_t(&ticks[i]) <= t {
+                    w.ingest(&ticks[i]);
+                    i += 1;
+                }
+                w.advance(t - delay);
+            }
+            w.close_session(t - delay);
+        }
+        w
+    }
+
+    /// Target ranges (low, high) for our desk's figures, each with its published anchor:
+    ///   E/Q (share-weighted)          0.30–0.55  SEC 34-96495 Table 6/7: wholesalers S&P 500 0.35/0.32, ETFs 0.45/0.41;
+    ///                                            Citadel Oct 2025 median 0.445, share-weighted 0.525 (Global Trading/BMLL)
+    ///   PI ¢/share                    0.20–0.80  Citadel 2025: $196.8M on 37.6B sh (Oct) ≈ 0.52¢, $137.3M on 28.9B (Sep) ≈ 0.48¢;
+    ///                                            1¢-spread names cap this at 0.5¢, so our large-cap mix sits lower
+    ///   internalized, % of notional  0.85–0.97  SEC Table 7: 93.07% S&P 500, 90.44% all; Table 24: 91.1% of marketable $
+    ///   realized ÷ effective (60 s)  0.25–0.85  SEC Table 6: S&P 500 0.30/0.72 = 0.42, ETFs 0.64/0.89 = 0.72;
+    ///                                            Table 7 (CAT): 0.42/0.67 = 0.63, ETFs 0.51/0.76 = 0.67
+    ///   realized ¢/share (60 s)      0.15–0.60  SEC Table 6: 0.30bp × $97 avg S&P 500 price ≈ 0.29¢; Table 7: 0.42bp × $110 ≈ 0.46¢
+    ///   toxic broker (C) vs A/B       E/Q higher, internalization lower, impact higher: SEC Table 13 (quintile 5: E/Q 0.88,
+    ///                                            64% principal vs quintiles 1–3: 0.43–0.48, 87–89%)
+    /// Reported, not asserted: PFOF ÷ realized spread $. SEC Table 6/7 put it at 31–43% for S&P 500; ours runs higher
+    /// (~0.5–0.9) because 1¢-spread names make a flat $0.001/share or a 12–13%-of-spread payment large next to a
+    /// tiny realized spread. That is the real economics of the mega-cap slice, not a fitted number.
+    const TARGETS: [(&str, f64, f64); 5] = [("eq", 0.30, 0.55), ("pi_c_sh", 0.20, 0.80), ("int_notional_pct", 0.85, 0.97), ("realized_share", 0.25, 0.85), ("realized_c_sh", 0.15, 0.60)];
+
+    fn calib_figures(w: &Wholesaler) -> (Value, Vec<(&'static str, f64)>) {
+        let v = w.tot.view();
+        let realized_usd = w.tot.mk[3];
+        let figs = vec![
+            ("eq", v["eq"].as_f64().unwrap_or(f64::NAN)),
+            ("pi_c_sh", v["pi_c_sh"].as_f64().unwrap_or(f64::NAN)),
+            ("int_notional_pct", v["int_notional_pct"].as_f64().unwrap_or(f64::NAN)),
+            ("realized_share", v["realized_share"].as_f64().unwrap_or(f64::NAN)),
+            ("realized_c_sh", if w.tot.shares > 0. { realized_usd / w.tot.shares * 100. } else { f64::NAN }),
+            ("pfof_over_realized", if realized_usd > 0. { w.tot.pfof / realized_usd } else { f64::NAN }),
+        ];
+        (v, figs)
+    }
+
+    #[test]
+    fn calibration_matches_published_605() {
+        let w = run_real(3, 4, 23_000);
+        let (v, figs) = calib_figures(&w);
+        assert!(w.tot.orders > 20_000., "orders {}", w.tot.orders);
+        for ((k, x), (k2, lo, hi)) in figs.iter().zip(TARGETS.iter()) {
+            assert_eq!(k, k2);
+            assert!(*x >= *lo && *x <= *hi, "{k} = {x:.3}, published range {lo}–{hi}\n{}", serde_json::to_string_pretty(&v).unwrap());
+        }
+        // The toxic broker gets worse E/Q, less internalization and shows more price impact (SEC Table 13).
+        let b = &v["by_broker"];
+        let f = |i: usize, k: &str| b[i][k].as_f64().unwrap();
+        for i in [0, 1] {
+            assert!(f(2, "eq") > f(i, "eq") + 0.1, "C's E/Q {} vs {} {}", f(2, "eq"), i, f(i, "eq"));
+            assert!(f(2, "int_notional_pct") < f(i, "int_notional_pct"), "C internalized less");
+            assert!(f(2, "impact_bp") > f(i, "impact_bp"), "C's flow is more toxic");
+        }
+        // Accounting still closes after the new fees: capture − PFOF − hedge − reg fees + MTM = P&L.
+        let sum = v["capture"].as_f64().unwrap() - v["pfof"].as_f64().unwrap() - v["hedge_cost"].as_f64().unwrap() - v["reg_fees"].as_f64().unwrap() + v["mtm"].as_f64().unwrap();
+        assert!((sum - w.tot.pnl).abs() < 1e-6);
+        assert!(w.tot.reg_fees > 0.);
+    }
+
+    #[test]
+    fn losing_days_from_hourly_snapshots() {
+        let ny = |d: u32, h: u32| chrono_tz::America::New_York.with_ymd_and_hms(2026, 10, d, h, 0, 0).unwrap().timestamp_millis();
+        // Mon +50, Tue −20, Wed flat (holiday), Thu +5, Fri (today) −100 so far.
+        let rows = vec![(ny(4, 23), 0.), (ny(5, 10), 10.), (ny(5, 23), 50.), (ny(6, 23), 30.), (ny(7, 23), 30.), (ny(8, 23), 35.), (ny(9, 12), -65.)];
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 9).unwrap();
+        assert_eq!(daily_stats(&rows, today), (3, 1, 50., -20.));
+        assert_eq!(daily_stats(&[], today), (0, 0, 0., 0.));
+    }
+
+    /// Write the summary entry for one synthetic validation day (for dashboard screenshots), path in
+    /// WHOLESALE_SUMMARY_OUT: `cargo test --release wholesale::tests::fixture_summary -- --ignored`.
+    #[test]
+    #[ignore]
+    fn fixture_summary() {
+        let out = std::env::var("WHOLESALE_SUMMARY_OUT").expect("WHOLESALE_SUMMARY_OUT");
+        let w = run_real(3, 1, 23_000);
+        let rt = Arc::new(Mutex::new(Runtime {
+            w, base: UsTotals::default(), started: Utc::now(), first_ms: Some(OPEN as i64), market_open: true, stream_live: true,
+            session: Some((OPEN as i64, CLOSE as i64)),
+        }));
+        let _ = RT.set(rt);
+        let entry = summary(None).unwrap();
+        std::fs::write(&out, serde_json::to_string(&json!({"product": "BTC-USD", "simulated": true, "books": {KEY: entry}})).unwrap()).unwrap();
+    }
+
+    /// The calibration report: `cargo test --release wholesale::tests::calibration_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn calibration_report() {
+        for seed in [3, 4, 5] {
+            let w = run_real(seed, 4, 23_000);
+            let (v, figs) = calib_figures(&w);
+            println!("seed {seed}: orders {} pnl {:.0} net¢/sh {:.3} pfof¢/sh {:.3} eff_bp {:.3} realized_bp {:.3} impact_bp {:.3} mk {:?} int% {:.3}",
+                w.tot.orders, w.tot.pnl, v["net_c_sh"].as_f64().unwrap_or(0.), v["pfof_c_sh"].as_f64().unwrap_or(0.), v["eff_bp"].as_f64().unwrap_or(0.),
+                v["realized_bp"].as_f64().unwrap_or(0.), v["impact_bp"].as_f64().unwrap_or(0.), v["markout_bp"], v["int_pct"].as_f64().unwrap_or(0.));
+            for ((k, x), (_, lo, hi)) in figs.iter().zip(TARGETS.iter()) {
+                println!("  {k:<20} {x:>8.3}   published {lo}–{hi} {}", if x >= lo && x <= hi { "OK" } else { "OUT" });
+            }
+            println!("  pfof_over_realized   {:>8.3}   (SEC S&P 500: 0.31–0.43, reported only)", figs[5].1);
+            println!("  brokers {}", v["by_broker"]);
+            println!("  routed why TOXIC/EDGE/LIMIT {:?}", w.routed_why);
+            for r in w.tot.symbol_rows(&HashMap::new()) {
+                println!("    {r}");
+            }
+            println!("  lost_sharp {:.0} hedge_vol {:.0} netted {:.0} shares {:.0}", w.tot.lost_sharp, w.tot.hedge_vol, w.tot.netted, w.tot.shares);
+            println!("  reg_fees {:.2} hedge {:.2} pfof {:.2} capture {:.2} mtm {:.2} sharp {}/{}", w.tot.reg_fees, w.tot.hedge_cost, w.tot.pfof, w.tot.capture,
+                v["mtm"].as_f64().unwrap(), w.tot.sharp_caught, w.tot.sharp_caught + w.tot.sharp_slipped);
+        }
     }
 
     /// Print a synthetic session's desk figures: `cargo test --release wholesale::tests::show -- --ignored --nocapture`.
