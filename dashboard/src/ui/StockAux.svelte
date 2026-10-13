@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
+  import Hero from "./Hero.svelte";
   import { spark, luckBand, type Bar } from "../charts";
   import {
     RANGES, et, fmtNum as f, signed as sg, money, tone as cl, getBars, loadView, applyQuote, fillMarkers, breakdown, decisionHistory,
@@ -13,9 +14,9 @@
 
   const statusStore = sStatus.store, quotesStore = sQuotes.store;
   const css = getComputedStyle(document.documentElement), v = (k: string) => css.getPropertyValue(k).trim();
-  const COLORS = { up: v("--up"), down: v("--down"), grid: "#1a1d23", axis: "#7f8592", axisLine: "#23272f", cross: "#7f8592",
-    crossTag: "#2a2f38", crossText: "#f4f5f7", tagText: "#fff", sma: v("--sma"), vwap: v("--vwap") };
-  const FONT = "Barlow";
+  const COLORS = { up: v("--up"), down: v("--down"), grid: "#161616", axis: "#6b6b6b", axisLine: "#262626", cross: "#9a9a9a",
+    crossTag: "#2a2a2a", crossText: "#fff", tagText: "#000", sma: v("--sma"), vwap: v("--vwap") };
+  const FONT = "IBM Plex Mono";
   const NAMES: Record<string, string> = { SPY: "SPDR S&P 500 ETF", QQQ: "Invesco QQQ Trust", IWM: "iShares Russell 2000", DIA: "SPDR Dow Jones", TLT: "iShares 20+ Yr Treasury",
     XLK: "Technology Select", XLF: "Financial Select", XLE: "Energy Select", XLV: "Health Care Select", XLY: "Consumer Discretionary", XLP: "Consumer Staples",
     XLI: "Industrial Select", XLU: "Utilities Select", XLB: "Materials Select", XLRE: "Real Estate Select", XLC: "Communication Services",
@@ -91,23 +92,32 @@
 
   // Equity card + standings
   const eqOpts: Obj = { tipLabel: (d: Date) => `${et(d).date} ${et(d).hm} ET`, colors: COLORS, font: FONT, fontSize: fs() * .9, axisW: 56, base: 10000, emptyText: "No snapshots yet",
-    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; } };
+    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; }, onPick: (k: string) => { focus = k; } };
+  // The selected book (shared idea with the main terminal): drawn as the main line; the headline follows it.
+  let focus = $state("ml");
+  $effect(() => { if (focus !== "ml" && hidden.has(focus)) focus = "ml"; });
   let eqSeries = $derived(equitySeries(eqPoints, eqRange));
   let eqChart = $derived.by(() => {
     if (!st) return { series: [], dates: [] as Date[] };
     eqOpts.fontSize = fs() * .9; eqOpts.base = st.capital || 10000;
     const es = eqSeries as Obj;
     const others = books(st).filter(b => b.key !== "ml" && !hidden.has(b.key) && es[b.key]?.length)
-      .map(b => ({ values: es[b.key], color: bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""), width: 1, opacity: .7 }));
+      .map(b => ({ key: b.key, values: es[b.key], color: bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""), width: 1, opacity: .7 }));
     const band = isDay(st) && !hidden.has("luck") && es.random?.length ? luckBand(es.random, es.ml?.[0] ?? eqOpts.base) : null;
     eqOpts.band = band ? { ...band, color: v("--vwap") } : null;
-    return { series: [{ values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge" }, ...others], dates: eqSeries.dates, band: !!band };
+    const series = [{ key: "ml", values: eqSeries.ml, color: COLORS.up, name: isDay(st) ? "Day bot" : "ML ridge", width: 1.4, opacity: .85 }, ...others];
+    const fi = series.findIndex(x => x.key === focus);
+    if (fi > 0) series.unshift(...series.splice(fi, 1));
+    return { series, dates: eqSeries.dates, band: !!band };
   });
-  let mlCard = $derived.by(() => {
+  let hero = $derived.by(() => {
     if (!st) return null;
-    const cap = st.capital || 10000, live = +st.portfolios?.ml?.equity || cap, i = eqHover;
-    const val = i >= 0 && eqSeries.ml[i] != null ? eqSeries.ml[i] : live;
-    return { cap, val, when: i >= 0 && eqSeries.dates[i] ? `${et(eqSeries.dates[i]).md} ${et(eqSeries.dates[i]).hm}` : "now" };
+    const b = books(st).find(x => x.key === focus) || books(st)[0], p = b?.p || {};
+    const live = +p.equity || null, s: (number | null)[] = (eqSeries as Obj)[b?.key] || [], i = eqHover;
+    const hovering = i >= 0 && i < s.length - 1 && s[i] != null;
+    return { name: b?.key === "ml" ? (isDay(st) ? "DAY BOT" : "ML BOT") : b?.id + (b?.sim && b?.key !== "benchmark" ? " (SIM)" : ""),
+      value: hovering ? s[i] : live, start: s.find(x => x != null) ?? live, at: hovering ? `${et(eqSeries.dates[i]).date.slice(5)} ${et(eqSeries.dates[i]).hm}` : null,
+      cash: hovering || p.cash == null ? null : +p.cash, color: b?.key === "ml" ? COLORS.up : bookColor(b?.key) };
   });
   let race = $derived.by(() => {
     if (!st) return [];
@@ -249,18 +259,17 @@
     <div class="card">
       <div class="ph" style="padding:12px 0 6px"><h3 class="cond">{isDay(st) ? "Day bot · paper account" : "ML Ridge · paper account"}</h3>
         <span class="eqr">{#each [["1D", "1D"], ["1W", "1W"], ["1M", "1M"], ["ALL", "All"]] as [k, label]}<button class:on={eqRange === k} onclick={() => (eqRange = k as any)}>{label}</button>{/each}</span></div>
-      <div class="bigv">{mlCard ? money(mlCard.val) : "—"}</div>
-      <div style="font-weight:600;margin-top:2px">{#if mlCard}<span class={cl(mlCard.val - mlCard.cap)}>{sg(mlCard.val - mlCard.cap)} ({sg((mlCard.val / mlCard.cap - 1) * 100)}%)</span>
-        <span class="muted" style="font-weight:400">{mlCard.when}</span>{/if}</div>
+      {#if hero && st}<div class="herobox"><Hero compact name={hero.name} color={hero.color} value={hero.value} start={hero.start} capital={st.capital || 10000} range={eqRange} at={hero.at} cash={hero.cash} /></div>{/if}
       <div class="eqbox"><Equity series={eqChart.series} dates={eqChart.dates} opts={eqOpts} /></div>
       {#if isDay(st)}<button class="luckkey" class:off={hidden.has("luck")} onclick={() => toggle("luck")}
         title="Where a random picker would land 90% of the time, from reshuffling the Random picks book's own moves 400 times. Above the band hints at skill; inside it looks like luck."><i></i>Luck range{#if !eqChart.band && !hidden.has("luck")}<span class="muted"> · needs more data</span>{/if}</button>{/if}
     </div>
     <div class="card">
-      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">since start</span></div>
+      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">click a book to see its numbers · ● shows/hides</span></div>
       <div class="race">
         {#each race as b, i (b.key)}
-          <span class="rank">{i + 1}</span><button class="nm" class:off={b.key !== "ml" && hidden.has(b.key)} title={b.desc || (b.key === "ml" ? "The real bot" : "Click to show or hide on the chart")} onclick={() => toggle(b.key)}><i style="background:{b.c}"></i>{b.name}{#if b.sim && b.key !== "benchmark"}<em> sim</em>{/if}</button><span class="hi">{money(b.e, 0)}</span><span class={cl(b.t)} style="font-weight:600">{sg(b.t * 100)}%</span>
+          <span class="rank">{i + 1}</span><button class="nm" class:focus={b.key === focus} class:off={b.key !== "ml" && hidden.has(b.key)} title={b.desc || (b.key === "ml" ? "The real bot" : b.name)} onclick={() => { if (b.key === "ml" || !hidden.has(b.key)) focus = b.key; }}><i style="background:{b.c}"></i>{b.name}{#if b.sim && b.key !== "benchmark"}<em> sim</em>{/if}</button><span class="hi">{money(b.e, 0)}</span><span class={cl(b.t)} style="font-weight:600">{sg(b.t * 100)}%</span>
+          <button class="eye" class:off={hidden.has(b.key)} disabled={b.key === "ml"} title={b.key === "ml" ? "The bot always shows" : hidden.has(b.key) ? "Show on chart" : "Hide from chart"} onclick={() => toggle(b.key)}>{hidden.has(b.key) ? "○" : "●"}</button>
         {/each}
       </div>
     </div>

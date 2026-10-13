@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import Candles from "./Candles.svelte";
   import Equity from "./Equity.svelte";
+  import Hero from "./Hero.svelte";
   import type { Bar } from "../charts";
   import { et, fmtNum as f, signed as sg, money, tone as cl, poll, shortOrderId, type Obj } from "../live";
   import { CRANGES, DEFAULT_PAIRS, COIN_NAMES, BOOKS, NotRunning, loadCView, applyCQuote, feedMarkers, cEquitySeries, feesOf, dpOf, base,
@@ -12,7 +13,7 @@
 
   const statusStore = cStatus.store, quotesStore = cQuotes.store, equityStore = cEquity.store;
   const css = getComputedStyle(document.documentElement), v = (k: string) => css.getPropertyValue(k).trim();
-  const COLORS = { up: v("--up"), down: v("--down"), grid: "#1a1d23", axis: "#7f8592", axisLine: "#23272f", cross: "#7f8592",
+  const COLORS = { up: v("--up"), down: v("--down"), grid: "#161616", axis: "#6b6b6b", axisLine: "#262626", cross: "#9a9a9a",
     crossTag: "#2a2f38", crossText: "#f4f5f7", tagText: "#fff", sma: v("--sma"), vwap: v("--vwap") };
   const fs = () => parseFloat(getComputedStyle(document.body).fontSize) * .92;
 
@@ -28,7 +29,7 @@
   const today = new Date().toISOString().slice(0, 10);
   $effect(() => { if (!pairs.includes(sel)) sel = pairs[0]; });
 
-  const opts: Obj = { colors: COLORS, font: "Barlow", fontSize: fs(), axisW: 80, markers: [], emptyText: "Loading", decimals: 2,
+  const opts: Obj = { colors: COLORS, font: "IBM Plex Mono", fontSize: fs(), axisW: 80, markers: [], emptyText: "Loading", decimals: 2,
     timeLabel: (b: Bar, i: number, full: boolean) => view ? view.label(b, i, full) : "",
     onHover: (b: Bar) => { hover = b ?? null; } };
   let viewKey = "";
@@ -69,12 +70,23 @@
 
   // Race + standings
   const eqOpts: Obj = { tipLabel: (d: Date) => new Date(d).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " ET",
-    colors: COLORS, font: "Barlow", fontSize: fs() * .9, axisW: 64, base: 1e6, emptyText: "No history yet",
-    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md };
+    colors: COLORS, font: "IBM Plex Mono", fontSize: fs() * .9, axisW: 64, base: 1e6, emptyText: "No history yet",
+    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; }, onPick: (k: string) => { focus = k; } };
+  let eqHover = $state(-1), focus = $state("slow");
   let race = $derived.by(() => {
     const { dates, series } = cEquitySeries(eqPoints, eqRange);
     eqOpts.base = st?.capital || 1e6; eqOpts.fontSize = fs() * .9;
-    return { dates, series: BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length) };
+    const list = BOOKS.map(b => ({ key: b.key, values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length);
+    const fi = list.findIndex(x => x.key === focus);
+    if (fi > 0) list.unshift(...list.splice(fi, 1));
+    return { dates, series: list };
+  });
+  let hero = $derived.by(() => {
+    const meta = BOOKS.find(b => b.key === focus) || BOOKS[0], bk = st?.books?.[meta.key], live = bk?.equity != null ? +bk.equity : null;
+    const s = race.series.find(x => x.key === meta.key)?.values || [], i = eqHover;
+    const hovering = i >= 0 && i < s.length - 1;
+    return { name: meta.id + (meta.key === "slow" ? "" : " (SIM)"), color: v(meta.color), value: hovering ? s[i] : live, start: s[0] ?? live,
+      at: hovering ? `${et(race.dates[i]).date.slice(5)} ${et(race.dates[i]).hm}` : null, cash: !hovering && bk?.cash != null ? +bk.cash : null };
   });
   let standings = $derived.by(() => {
     const cap = st?.capital || 1e6;
@@ -205,13 +217,14 @@
     <div class="card">
       <div class="ph" style="padding:12px 0 6px"><h3 class="cond">The race · from $1M</h3>
         <span class="eqr">{#each [["1D", "1D"], ["1W", "1W"], ["1M", "1M"], ["ALL", "All"]] as [k, label]}<button class:on={eqRange === k} onclick={() => (eqRange = k as any)}>{label}</button>{/each}</span></div>
+      <div class="herobox"><Hero compact name={hero.name} color={hero.color} value={hero.value} start={hero.start} capital={st?.capital || 1e6} range={eqRange} at={hero.at} cash={hero.cash} /></div>
       <div class="eqbox" style="height:clamp(160px, 22vh, 300px)"><Equity series={race.series} dates={race.dates} opts={eqOpts} /></div>
     </div>
     <div class="card">
-      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">return · fees</span></div>
+      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">click a book to see its numbers</span></div>
       <div class="race" style="grid-template-columns:auto 1fr auto auto auto">
         {#each standings as b, i (b.key)}
-          <span class="rank">{i + 1}</span><span class="nm"><i style="background:var({b.color})"></i>{b.name}</span>
+          <span class="rank">{i + 1}</span><button class="nm" class:focus={b.key === focus} onclick={() => (focus = b.key)}><i style="background:var({b.color})"></i>{b.name}</button>
           <span class="hi">{b.e == null ? "—" : money(b.e, 0)}</span><span class={b.t == null ? "muted" : cl(b.t)} style="font-weight:600">{b.t == null ? "" : sg(b.t * 100) + "%"}</span>
           <span class="muted" title={b.fees.sim ? "simulated fees" : "fees paid"}>{b.fees.value ? "−" + money(b.fees.value, 0) + (b.fees.sim ? " sim" : "") : ""}</span>
         {/each}
