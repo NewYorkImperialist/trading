@@ -118,3 +118,18 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
 .mm-stats.mm-scale { border-top: 1px solid var(--label); }
 .mm-stats.mm-scale span { color: var(--label); }
 @media (max-width: 1100px) { .mm-main.mm-us { grid-template-columns: 1fr; } .mm-sym { height: 360px; flex: none; } }
+/* FLOW SHARE (brokers' routers split flow among us and three rivals) and the WHOLESALERS scorecard */
+.mm-flow, .mm-riv { flex: none; padding: 2px 0 4px; border-bottom: 1px solid var(--grid); }
+.mm-flow div { display: grid; grid-template-columns: 1fr repeat(4, 10ch) 50px; gap: 4px; padding: 0 10px; height: 17px; align-items: center; white-space: nowrap; }
+.mm-flow div span:nth-child(n+2) { text-align: right; }
+.mm-flow i { font-style: normal; font-size: .85em; display: inline-block; min-width: 4ch; text-align: right; }
+.mm-flow .cit, .mm-riv .cit { color: var(--cit); }
+.mm-flow .tot { border-top: 1px solid var(--grid); color: var(--dim); }
+.mm-flow .sp svg { width: 48px; height: 12px; display: block; margin-left: auto; }
+.mm-flow .sp polyline { fill: none; stroke: var(--cit); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.mm-riv div { display: grid; grid-template-columns: 1fr 7ch 8ch 6ch 7ch 6ch 15ch; gap: 4px; padding: 0 10px; height: 17px; align-items: center; white-space: nowrap; }
+.mm-riv div span:nth-child(n+2) { text-align: right; }
+.mm-flow .hd, .mm-riv .hd { color: var(--dim); }
+.mm-flow [title], .mm-riv [title] { cursor: default; }
+.mm-h2 .r b { font-weight: 500; }
+@media (max-width: 1100px) { .mm-flow, .mm-riv { overflow-x: auto; } .mm-flow div, .mm-riv div { min-width: 540px; } }

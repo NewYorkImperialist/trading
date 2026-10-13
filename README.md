@@ -46,6 +46,9 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
   - CITADEL: a retail wholesaler with synthetic retail and informed flow, toxicity routing, a fair value with a Coinbase lead, payment for order flow, price improvement, netting and hedging.
   - REALISTIC: a Kraken maker with queue position, at 40ms, 1ms and 1µs.
 - **CITADEL · US STOCKS:** the wholesaler on live IEX stock quotes during market hours, reporting 605-style stats. These are internalization rate, price improvement per share, the effective-to-quoted spread ratio (E/Q) and net capture per share.
+  - It competes for flow with three simulated rival wholesalers (RIVAL X/Y/Z). Each broker's router splits its orders at random by share. Every hour of sim time the router re-scores each wholesaler on E/Q and PI per share and moves share toward the better ones.
+  - Starting shares come from Oct 2025 606 reports, and the elasticities from Ernst, Malenko, Spatt & Sun (SEC comment letter, 2023). Rivals raise or cut PI when they are behind or ahead.
+  - The 605 stats and REAL SCALE cover only the flow we win. The FLOW SHARE and WHOLESALERS blocks show the split. History lives in the existing `mm_sim_state` and `mm_sim_hour` JSON, with no new tables.
 - **Parity:** `dashboard/src/mm-sim.ts` is the same simulator for the in-browser LIVE SESSION mode. A fixture test keeps the TypeScript and Rust versions identical.
 
 **Nightly retraining.** On weekdays at 17:10 ET the service runs `python/retrain.py`, which uses numpy only and peaks at about 118MB. It trains both challenger recipes and writes them to `models/day-challenger*.json`. It never writes `models/day-active.json`. `python/promotion.py` gives read-only verdicts. **Promoting a model is a manual, user-confirmed step.**

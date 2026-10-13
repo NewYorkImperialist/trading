@@ -264,7 +264,7 @@
     const mk: URow[] = (a.markout_bp as (number | null)[]).map((x, j) => [`MKOUT ${[1, 5, 30, 60][j]}s bp`, bp(x), tone(x),
       `Average price move ${[1, 5, 30, 60][j]} s after our fills, in basis points of the fill price (realized half-spread). Negative = adverse selection.`]);
     return [
-      ["ORDERS RECV", n0(a.orders), "", "Customer orders brokers sent us."],
+      ["ORDERS RECV", n0(a.orders), "", "Customer orders brokers' routers sent us: the flow we won from rivals. Every figure here is for this flow."],
       ["INTERNALIZED", share(a.int_pct), "", "Orders we filled ourselves (share of orders received); the rest went to an exchange.", ...r("int_pct", v => "~" + Math.round(v * 100) + "%")],
       ["INT % $", share(a.int_notional_pct), "", "Dollars internalized ÷ dollars received.", ...r("int_notional_pct", v => "~" + Math.round(v * 100) + "%")],
       ["SHARES EXEC", n0(a.shares), "", "Shares we executed as principal."],
@@ -302,14 +302,15 @@
     return (x < 0 ? "−" : "") + (cur ? "$" : "") + (a / d).toFixed(a >= 1e3 ? (a / d >= 100 ? 0 : 1) : cur ? 2 : 0) + u;
   };
   const sgn = (x: number | null | undefined) => x == null || !isFinite(x) ? "—" : (x > 0 ? "+" : "") + abbr(x);
-  // k = Citadel's real shares per day ÷ our simulated shares received per day; every scaled figure is ours × k.
+  // k = Citadel's real shares per day ÷ the simulated shares we won per day (brokers' routers send the rest to
+  // rivals); every scaled figure is ours × k.
   function scaleView(u: any) {
     const R = u?.real; if (!R?.refs || !R.per_day) return null;
     const ref = R.refs, pd = R.per_day, days = R.days;
     const k = pd.shares_recv ? ref.shares_day.v / pd.shares_recv : null;
     const x = (v: number | null | undefined) => k == null || v == null ? null : v * k;
     const revDay = ref.rev_2025.v / R.trading_days, revDay24 = ref.rev_2024.v / R.trading_days;
-    const kTip = k == null ? "No simulated volume yet" : `k = ${abbr(ref.shares_day.v, false)} real shares/day ÷ ${n0(pd.shares_recv)} simulated shares received/day (${days.sessions} sessions) = ×${abbr(k, false)} · REAL: ${ref.shares_day.src}`;
+    const kTip = k == null ? "No simulated volume yet" : `k = ${abbr(ref.shares_day.v, false)} real shares/day ÷ ${n0(pd.shares_recv)} simulated shares won/day from brokers' routers (${days.sessions} sessions) = ×${abbr(k, false)} · REAL: ${ref.shares_day.src}`;
     const revTip = `${ref.rev_2025.src} ÷ ${R.trading_days} trading days. 2024: ${abbr(revDay24)}/day (${ref.rev_2024.src})`;
     const rows: URow[] = [
       ["SCALE k", k == null ? "—" : "×" + abbr(k, false), "", kTip],
@@ -328,6 +329,33 @@
   }
   let usScaled = $derived(usScale && us ? scaleView(us) : null);
 
+  // FLOW SHARE: brokers' routers split each broker's orders among us and three rivals by execution quality.
+  const fpct = (x: number | null | undefined, d = 1) => x == null || !isFinite(x) ? "—" : (x * 100).toFixed(d) + "%";
+  // Change in share, percentage points: ▲ gained, ▼ lost.
+  const chg = (now: number, was: number | null | undefined) => {
+    if (was == null) return { t: "", c: "dim" };
+    const d = (now - was) * 100;
+    return Math.abs(d) < 0.05 ? { t: "·", c: "dim" } : { t: (d > 0 ? "▲" : "▼") + Math.abs(d).toFixed(1), c: d > 0 ? "up" : "down" };
+  };
+  const FLOW_TIP = "Each broker's router sends every order to one wholesaler at random, in proportion to these shares (Ernst, Malenko, Spatt & Sun, SEC comment letter S7-32-22, 2023-11-29). Each hour of sim time it re-scores everyone on the trailing window's E/Q and PI ¢/share and moves shares toward the better ones (0.8–2.95% share per point of E/Q, 6–9.7% per rank). Starting shares: Oct 2025 606 reports (Robinhood, Schwab, Webull). PFOF is the same for every wholesaler at a broker, so they compete on price. ▲/▼ = change at the last rebalance, points.";
+  const WH_TIP = ["Us: the simulated Citadel desk.",
+    "Rival, starting at Virtu's 606 share. Invented policy: PI ×0.95 of the broker's target, mild fair-value noise, routes very large orders.",
+    "Rival, starting at Jane Street's 606 share. Invented policy: PI ×1.10, best fair value, strictest toxicity filter (routes the most).",
+    "Rival, starting at the combined 606 share of G1, HRT, Two Sigma and others. Invented policy: PI ×0.85, noisy fair value, routes almost nothing."];
+  function spark(pts: number[]): string {
+    if (pts.length < 2) return "";
+    const lo = Math.min(...pts), hi = Math.max(...pts), r = hi - lo || 1e-9;
+    return pts.map((v, i) => `${(i / (pts.length - 1) * 48).toFixed(1)},${(11 - (v - lo) / r * 10).toFixed(1)}`).join(" ");
+  }
+  function flowTip(f: any, b: any, k: number): string {
+    const w = f.wholesalers[k], c = b.card?.[k];
+    const d0 = b.day0 ? ` · since midnight ET ${chg(b.share[k], b.day0[k]).t || "·"}` : "";
+    return `${w.name} at ${b.name}: ${fpct(b.share[k])} now, ${fpct(b.prev[k])} before the last rebalance, ${fpct(b.start[k])} at the 606 start${d0}` +
+      (c?.orders ? ` · scorecard: PI ${cents(c.pi_c_sh, 3)}¢/sh, E/Q ${c.eq?.toFixed(3) ?? "—"}, ${n0(c.orders)} orders` : " · not enough orders to score") +
+      (k > 0 ? ` · PI ×${b.pi_adj[k - 1].toFixed(2)}` : "");
+  }
+  const signedPct = (x: number | null | undefined) => x == null || !isFinite(x) ? "—" : (x > 0 ? "+" : x < 0 ? "−" : "") + Math.abs(x * 100).toFixed(1) + "%";
+
   const DIFF_US = ["Customer orders are synthetic (real wholesalers receive millions of real retail orders a day)",
     "Quotes are IEX only (~3% of volume), not the full NBBO: the reference spread is capped at max(1¢, 2bp) around IEX's latest print",
     "No options, a large part of real retail wholesaling", "30 names, not ~8,000; real scale is billions of shares a day",
@@ -335,7 +363,9 @@
     "Large caps quoting ~1¢ only: wholesalers earn far more in wider small caps (SEC 34-96495 Table 7: realized 2.00bp non-S&P vs 0.42bp S&P 500)",
     "No non-marketable limit, fractional, extended-hours or options orders; hedges cross the spread instead of working passively",
     "REAL revenue covers all of Citadel Securities (options, rates, FX, institutional), not just US equity wholesaling",
-    "Best execution, capital and inventory financing aren't modelled; SEC Section 31 and FINRA TAF fees are"];
+    "Best execution, capital and inventory financing aren't modelled; SEC Section 31 and FINRA TAF fees are",
+    "Three rivals instead of six-plus real wholesalers; their policies are invented (only their starting shares come from 606 reports) and they carry no inventory or P&L beyond a 10 s markout",
+    "Routers rebalance hourly on a ~1-session window; real brokers re-allocate about monthly on ~30 days, per stock and size bucket, and also weigh speed and fill rates"];
 
   // P&L line on a canvas: green above zero, red below.
   function chart(cv: HTMLCanvasElement, arg: { hist: { t: number; v: number }[]; v: number }) {
@@ -470,6 +500,25 @@
       <span title="Price improvement target, share of the quoted spread">{Math.round(b.pi_frac * 100)}% PI</span>
       <span title="Orders internalized ÷ received">{share(s?.int_pct)}</span><span title="Effective ÷ quoted spread for this broker's orders">{s?.eq == null ? "—" : s.eq.toFixed(2)}</span>
       <span title="60 s price impact of this broker's orders, bp: how toxic its customers are (SEC 34-96495 Table 13: wholesalers give the most toxic broker quintile E/Q 0.88 and internalize 64%, vs 0.43–0.48 and 87–89%)" class={tone(-(s?.impact_bp ?? 0))}>{bp(s?.impact_bp ?? null)}</span></div>{/each}</div>
+    {#if us.flow}{@const F = us.flow}
+    <h2 class="mm-h2" title={FLOW_TIP}>FLOW SHARE<span class="r" title="Shares we won ÷ shares we'd have got at the 606 starting split · {n0(F.won_sh)} vs {n0(F.base_sh)}">WON <b class={tone(F.won_vs_606)}>{signedPct(F.won_vs_606)}</b> VS 606 · {n0(F.rebalances)} REBAL{F.next_rebalance ? " · NEXT " + et(new Date(F.next_rebalance)).hm : ""}</span></h2>
+    <div class="mm-flow">
+      <div class="hd"><span>BROKER</span>{#each F.wholesalers as w, k}<span title={WH_TIP[k]} class={k === 0 ? "cit" : ""}>{k === 0 ? "CITADEL" : w.name}</span>{/each}<span title="Our share at this broker, hourly, last 7 days">7D</span></div>
+      {#each F.brokers as b, i}<div>
+        <span title="{us.brokers[i]?.pfof_spread ? (us.brokers[i].pfof_spread * 100).toFixed(2) + '% of spread' : ((us.brokers[i]?.pfof ?? 0) * 100).toFixed(2) + '¢/sh'} PFOF, the same for every wholesaler">{b.name}</span>
+        {#each b.share as x, k}{@const d = chg(x, b.prev[k])}<span title={flowTip(F, b, k)} class={k === 0 ? "cit" : ""}>{fpct(x)} <i class={d.c}>{d.t}</i></span>{/each}
+        <span class="sp">{#if F.series?.length > 1}<svg viewBox="0 0 48 12" preserveAspectRatio="none"><polyline points={spark(F.series.map((r: number[]) => r[i + 1]))} /></svg>{/if}</span></div>{/each}
+      <div class="tot" title="Weighted by each broker's share of all simulated orders">
+        <span>ALL</span>{#each F.wholesalers as w, k}{@const d = chg(w.share, w.prev)}<span class={k === 0 ? "cit" : ""} title="{w.name}: {fpct(w.share)} of all orders · 606 start {fpct(w.start)}{w.day0 != null ? ' · since midnight ET ' + (chg(w.share, w.day0).t || '·') : ''}">{fpct(w.share)} <i class={d.c}>{d.t}</i></span>{/each}<span></span></div>
+    </div>
+    <h2 class="mm-h2" title="The brokers' scorecard over the trailing window (about one session), all orders each wholesaler received; routed-out orders count at the quote (no PI, E/Q 1). Hover a row for all-time figures.">WHOLESALERS<span class="r">SCORECARD · {F.window}H WINDOW</span></h2>
+    <div class="mm-riv">
+      <div class="hd"><span>NAME</span><span title="Share of all orders (broker-weighted)">SHARE</span><span title="Price improvement per share, cents (trailing window)">PI ¢/SH</span><span title="Effective ÷ quoted spread, all orders received (trailing window). Lower = better for customers.">E/Q</span><span title="Orders filled in-house ÷ received">INT%</span><span title="10 s markout on in-house fills, ¢/share: the edge kept after adverse selection">MK10</span><span title="PI policy: multiple of each broker's target, at brokers A B C. Rivals adapt: below their 606 start they raise it a notch while the flow still pays; well above it, or losing money, they cut.">PI × A B C</span></div>
+      {#each F.wholesalers as w, k}<div title="{WH_TIP[k]} All time: PI {cents(w.all.pi_c_sh, 3)}¢/sh · E/Q {w.all.eq?.toFixed(3) ?? '—'} · INT {share(w.all.int_pct)} · {n0(w.all.orders)} orders">
+        <span class={k === 0 ? "cit" : "hi"}>{w.name}</span><span>{fpct(w.share)}</span><span>{cents(w.card.pi_c_sh, 3)}</span><span>{w.card.eq == null ? "—" : w.card.eq.toFixed(3)}</span>
+        <span>{share(w.card.int_pct)}</span><span class={tone(w.card.mk10_c_sh)}>{cents(w.card.mk10_c_sh, 2, true)}</span><span>{w.pi_adj.map((x: number) => x.toFixed(2)).join(" ")}</span></div>{/each}
+    </div>
+    {/if}
     <h2 class="mm-h2">BLOTTER<span class="r">NEWEST FIRST · OUR SIDE</span></h2>
     <div class="mm-blot mm-ublot">
       <div class="hd"><span>TIME</span><span>SYM</span><span>SIDE</span><span>QTY</span><span>PX</span><span title="Price improvement, cents per share">PI ¢</span><span>TAG</span></div>
