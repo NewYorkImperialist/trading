@@ -22,13 +22,16 @@
 //                      pSharp = logistic(tox − toxBias 2.5); acct/broker = shrunk mean of past
 //                      customer-was-right markouts (horizon, normalised by mean |move|), known only once the
 //                      markout window has passed.
-//             price    reference best = venue best widened to ±refSpreadBp/2 (3 = stock-like, 0 = the venue's
-//                      real best); customer buy pays refAsk − improve 0.6·(refAsk − fair)+, never above refAsk
-//                      (sell symmetric, never below refBid).
-//             route    internalize if q·(edge vs fair − pSharp·sharpLoss 0.7·mean|move|)
+//             price    retail=true (default, RETAIL APPS): the customer pays the app's quote, mid ± custBp of the
+//                      broker (BROKERS) of the venue mid at arrival, no price improvement; the app keeps
+//                      (custBp − mmBp) of notional as PFOF, charged only on orders we fill, so we net mid ± mmBp.
+//                      retail=false (old comparison modes): reference best = venue best widened to ±refSpreadBp/2
+//                      (3 = stock-like, 0 = the venue's real best); customer buy pays refAsk − improve 0.6·(refAsk −
+//                      fair)+, never above refAsk (sell symmetric, never below refBid).
+//             route    internalize if q·(edge vs fair [− PFOF per unit when retail] − pSharp·sharpLoss 0.7·mean|move|)
 //                      − invPenaltyBp 2·mid·(inv_after² − inv²)/1e4 > 0 and |inv_after| ≤ invHard 0.6 (or it
-//                      reduces |inv|); otherwise route to the exchange (no P&L). PFOF paid on every order
-//                      received (per broker: pfofBp of notional + pfofSpread × (refAsk − refBid) per unit).
+//                      reduces |inv|); otherwise route to the exchange (no P&L). retail=false: PFOF paid on every
+//                      order received (per broker: pfofBp of notional + pfofSpread × (refAsk − refBid) per unit).
 //             hedge    after internal netting, if |inv| > hedgeAt 0.4: cross the venue for |inv| − hedgeAt/2
 //                      at bid/ask ∓ volBpSqrtS 0.85bp·√latency, plus takerBp 5. netting=false hedges every fill.
 //   REALISTIC quotes lot 0.05 at the best bid/ask seen as of t − latency, behind the shown queue (queue depletes
@@ -72,7 +75,8 @@ export type Config = {
   accuracy: number;       // how often an informed order picks the right side of the next move
   horizon: number;        // seconds: the move informed orders know about, and CITADEL's delay behind the market
   // CITADEL pricing, routing and hedging
-  refSpreadBp: number;    // spread customers are protected against: max(venue spread, this); 0 = the venue's real best
+  retail: boolean;        // RETAIL APPS pricing (sourced, see BROKERS); false = the refSpreadBp reference below
+  refSpreadBp: number;    // retail=false only: spread customers are protected against: max(venue spread, this); 0 = the venue's real best
   improve: number;        // share of (reference − fair) handed back to the customer as price improvement
   skewBp: number;         // fair value shift per BTC held, bp (pushes inventory back toward flat)
   invPenaltyBp: number;   // inventory cost per BTC², bp of mid, in the routing decision
@@ -101,27 +105,43 @@ export const DEFAULTS: Config = {
   // takerBp 5: Kraken Pro's top tier taker fee, 0.05% at $500M+ 30-day volume (kraken.com/features/fee-schedule, 2026-10-13).
   // retailMedian 0.01 BTC ≈ $1,100: close to the SEC's median US retail order, $1,019 (34-96495 Table 23). assumption:
   // retailSigma 1.1 (the equities fit is ≈2.5, but BTC limits here are sized to the narrower spread of sizes).
-  refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
+  retail: true, refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
   wSize: 0.8, wAcct: 3, wBroker: 2, wVol: 0.3, toxBias: 2.5, sharpLoss: 0.7, wImb: 0.3, wMom: 0.2, wLead: 0.5,
   makerBp: 16, invLimit: 0.25, guardMs: 60,
   volBpSqrtS: 0.85, latency: 0.04, tick: 0.1, seed: 7,
 };
 
-/** Brokers sending orders to CITADEL: share of flow, payment for order flow (flat bp of notional plus a share of the
- *  reference spread), share from sharp accounts. EXTRAPOLATED FROM US EQUITIES (no public BTC wholesaler contracts):
+/** Brokers sending orders to CITADEL: share of flow, share from sharp accounts, and two price models.
+ *
+ *  RETAIL APPS (retail=true, the default and the server book): custBp = the half-spread vs mid the customer pays
+ *  in the app (what the app shows as its buy/sell spread), mmBp = what the market maker keeps vs the venue mid; the
+ *  app is paid the rest, (custBp − mmBp) of notional, on each order we fill. We then hedge on the real venue at its
+ *  real (≈0.01bp) spread plus takerBp.
+ *  APP-A like Robinhood Crypto: "for every $100 of notional crypto order volume, Robinhood Crypto receives $0.95 from
+ *    its market maker"; "if you place a $100 buy order and the buy spread is 0.96%, Robinhood Crypto will receive $0.95
+ *    of the $0.96 buy spread"; buy spread = ask − mid; "orders are filled at the bid or ask price, not at the mid
+ *    price" (https://robinhood.com/us/en/support/articles/360022216832/, as of 2026-06-15, read 2026-10-13).
+ *    So custBp 96, mmBp 1.
+ *  APP-B like Cash App: the app widens its price by a spread of 0% to 1% "depending on market conditions", plus a
+ *    separate fee (https://cash.app/help/3103, read via search 2026-10-13; the page itself didn't render).
+ *    assumption: custBp 50 (middle of 0–1%) and the same 1bp market-maker keep as Robinhood's disclosed split.
+ *  PRO-X: assumption: an active-trader app with a tighter 10bp spread, market maker keeps 2bp (no public figure).
+ *  For scale: Coinbase's own simple-trade spread is "about 0.50%" plus a fee (Coinbase user agreement, quoted by
+ *    secondary sources 2026-10-13; coinbase.com returned 403), but Coinbase fills those itself, not via a wholesaler.
+ *  Fees are paid to the app, not the market maker, so they don't enter the market maker's P&L.
+ *
+ *  STOCK-LIKE / VENUE BEST (retail=false, old comparison modes): payment for order flow is a flat bp of notional
+ *  plus a share of the reference spread. EXTRAPOLATED FROM US EQUITIES (no public BTC wholesaler contracts):
  *  APP-A like Robinhood's stock contract, 12.35% of the NBBO spread (RHS 606 Q4 2025,
  *  https://cdn.finra.org/606/2025/287900_606_NMS_2025_Q4_V1.pdf); APP-B like Schwab's flat $0.001/share
  *  (606 Q4 2025, https://cdn.finra.org/606/2025/5393_606_NMS_2025_Q4_CHAS_V1.pdf), ≈0.1bp on a ~$100 share;
  *  PRO-X like Webull's 13% of the spread (606 Q4 2025, https://cdn.finra.org/606/2025/289063_606_NMS_2025_Q4_WBUL_V1.pdf).
- *  Real retail crypto is far richer: Robinhood Crypto receives $0.95 per $100 (95bp) from its market makers as of
- *  2026-06-15 (https://robinhood.com/us/en/support/articles/360022216832/), paid out of a markup ~300× the
- *  stock-like 3bp reference used here; that retail-crypto markup is not modelled.
  *  assumption: flow shares (B largest, as Citadel takes ~31% of Schwab's S&P 500 orders vs ~10% of Robinhood's in
  *  Oct 2025 per those 606s) and sharp shares (crypto app flow assumed sharper than stock flow). */
 export const BROKERS = [
-  { name: "APP-A", share: 0.30, pfofBp: 0, pfofSpread: 0.1235, sharp: 0.03 },
-  { name: "APP-B", share: 0.55, pfofBp: 0.10, pfofSpread: 0, sharp: 0.06 },
-  { name: "PRO-X", share: 0.15, pfofBp: 0, pfofSpread: 0.13, sharp: 0.40 },
+  { name: "APP-A", share: 0.30, pfofBp: 0, pfofSpread: 0.1235, sharp: 0.03, custBp: 96, mmBp: 1 },
+  { name: "APP-B", share: 0.55, pfofBp: 0.10, pfofSpread: 0, sharp: 0.06, custBp: 50, mmBp: 1 },
+  { name: "PRO-X", share: 0.15, pfofBp: 0, pfofSpread: 0.13, sharp: 0.40, custBp: 10, mmBp: 2 },
 ];
 const SHARP_ACCTS = 4, RETAIL_ACCTS = 600;
 
@@ -259,14 +279,21 @@ export function refQuotes(bid: number, ask: number, c: Config) {
   return { bid: Math.min(bid, mid - h), ask: Math.max(ask, mid + h), mid };
 }
 
-/** Internalize or route, and at what price. Pure: uses only the features, current inventory and the actual market's reference prices. */
-export function citDecide(o: Order, f: CitFeatures, ref: { bid: number; ask: number; mid: number }, inv: number, c: Config) {
+/** RETAIL APPS: the app's quote to its customer, venue mid ± custBp (never inside the venue's own best). */
+export function appQuotes(bid: number, ask: number, custBp: number) {
+  const mid = (bid + ask) / 2, h = mid * custBp / 1e4;
+  return { bid: Math.min(bid, mid - h), ask: Math.max(ask, mid + h), mid };
+}
+
+/** Internalize or route, and at what price. Pure: uses only the features, current inventory and the actual market's
+ *  reference prices. `cost`: PFOF per unit owed only if we fill (RETAIL APPS); retail fills at the app's quote. */
+export function citDecide(o: Order, f: CitFeatures, ref: { bid: number; ask: number; mid: number }, inv: number, c: Config, cost = 0) {
   const tox = c.wSize * f.sizeZ + c.wAcct * f.acct + c.wBroker * f.broker + c.wVol * f.volZ;
   const pSharp = 1 / (1 + Math.exp(-(tox - c.toxBias)));
   const fair = f.fair - c.skewBp / 1e4 * ref.mid * inv;
   const buy = o.side === "buy"; // the customer buys, we sell
-  const px = buy ? ref.ask - c.improve * Math.max(0, ref.ask - fair) : ref.bid + c.improve * Math.max(0, fair - ref.bid);
-  const edge = buy ? px - fair : fair - px, after = inv + (buy ? -o.qty : o.qty);
+  const px = c.retail ? (buy ? ref.ask : ref.bid) : buy ? ref.ask - c.improve * Math.max(0, ref.ask - fair) : ref.bid + c.improve * Math.max(0, fair - ref.bid);
+  const edge = (buy ? px - fair : fair - px) - cost, after = inv + (buy ? -o.qty : o.qty);
   const pen = c.invPenaltyBp / 1e4 * ref.mid * (after * after - inv * inv);
   const exp = o.qty * (edge - pSharp * c.sharpLoss * f.avgMove) - pen;
   const reduces = Math.abs(after) < Math.abs(inv);
@@ -484,12 +511,15 @@ export class MarketSim {
     const vm = view.venueMid(), km = view.mid();
     if (vm != null && km != null) this.basis = this.basis == null ? vm - km : this.basis + 0.01 * (vm - km - this.basis);
     const f = citFeatures(o, view, c, this.acct, this.broker, this.basis); if (!f) return;
-    const ref = refQuotes(now.bid, now.ask, c);
-    // Payment for order flow: owed to the broker for every order it sends us, kept or routed (flat bp + a share of
-    // the reference spread, like the stock contracts BROKERS cites).
-    const pfof = (BROKERS[o.broker].pfofBp / 1e4 * mid + BROKERS[o.broker].pfofSpread * (ref.ask - ref.bid)) * o.qty;
-    st.orders++; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof;
-    const d = citDecide(o, f, ref, s.inv, c);
+    const B = BROKERS[o.broker];
+    const ref = c.retail ? appQuotes(now.bid, now.ask, B.custBp) : refQuotes(now.bid, now.ask, c);
+    // Payment for order flow. RETAIL APPS: the app's share of its spread, (custBp − mmBp) of notional, owed only on
+    // orders we fill. Otherwise owed for every order the broker sends us, kept or routed (flat bp + a share of the
+    // reference spread, like the stock contracts BROKERS cites).
+    const unit = c.retail ? (B.custBp - B.mmBp) / 1e4 * mid : 0;
+    st.orders++;
+    if (!c.retail) { const pfof = (B.pfofBp / 1e4 * mid + B.pfofSpread * (ref.ask - ref.bid)) * o.qty; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof; }
+    const d = citDecide(o, f, ref, s.inv, c, unit);
     this.log?.push({ ...o, internal: d.internalize, future: (() => { const b = this.top.midAt(o.t + c.horizon * 1000); return b == null ? null : b - mid; })() });
     const us: "BUY" | "SELL" = o.side === "buy" ? "SELL" : "BUY";
     if (!d.internalize) {
@@ -498,6 +528,7 @@ export class MarketSim {
       this.pending.cit.push({ t: o.t, due: [c.horizon], side: us, q: o.qty, mid0: mid, kept: 0, acct: o.acct, broker: o.broker, informed: o.informed, internal: false });
       return;
     }
+    if (c.retail) { const pfof = unit * o.qty; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof; }
     const px = d.px, q = o.qty, before = s.inv;
     const gross = (o.side === "buy" ? ref.ask - mid : mid - ref.bid) * q, given = (o.side === "buy" ? ref.ask - px : px - ref.bid) * q, kept = gross - given;
     s.cash += us === "BUY" ? -px * q : px * q; s.inv += us === "BUY" ? q : -q;

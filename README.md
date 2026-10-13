@@ -43,7 +43,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 - **Recorder:** records Kraken's public BTC-USD book: 1-second top-10 snapshots kept 21 days, plus every L2 update kept 2–3 days.
 - **Simulated books, run 24/7 with all-time history:**
   - FANTASY: first in every queue.
-  - CITADEL: a retail wholesaler with synthetic retail and informed flow, toxicity routing, a fair value with a Coinbase lead, payment for order flow, price improvement, netting and hedging.
+  - CITADEL: a retail crypto wholesaler with synthetic retail and informed flow, toxicity routing, a fair value with a Coinbase lead, netting and hedging. Customers pay the app's spread (Robinhood Crypto 0.96%, of which the app receives 0.95%, as of 2026-06-15); the market maker keeps the rest and hedges on Kraken at its real spread plus taker fees. History from the old 3bp-reference model is kept as `citadel_ref3`. REAL SCALE uses Citadel's estimated retail crypto dollars per day (Robinhood app volume × an assumed 10% share).
   - REALISTIC: a Kraken maker with queue position, at 40ms, 1ms and 1µs.
 - **CITADEL · US STOCKS:** the wholesaler on live IEX stock quotes during market hours, reporting 605-style stats. These are internalization rate, price improvement per share, the effective-to-quoted spread ratio (E/Q) and net capture per share.
   - It competes for flow with three simulated rival wholesalers (RIVAL X/Y/Z). Each broker's router splits its orders at random by share. Every hour of sim time the router re-scores each wholesaler on E/Q and PI per share and moves share toward the better ones.

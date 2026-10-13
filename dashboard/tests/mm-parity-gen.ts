@@ -6,10 +6,12 @@ import { writeFileSync } from "node:fs";
 import { MarketSim, DemoFeed, midOf, MODE_KEYS, type ModeState } from "../src/mm-sim.ts";
 
 export const CONFIGS = [
-  { name: "lat40ms", latency: 0.04, makerBp: 16, refSpreadBp: 3, seed: 5 },
-  { name: "lat1ms", latency: 0.001, makerBp: 8, refSpreadBp: 3, seed: 5 },
-  { name: "lat1us", latency: 1e-6, makerBp: 0, refSpreadBp: 3, seed: 5 },
-  { name: "venuebest_nonet", latency: 0.04, makerBp: 16, refSpreadBp: 0, netting: false, seed: 9 },
+  { name: "lat40ms", latency: 0.04, makerBp: 16, retail: false, refSpreadBp: 3, seed: 5 },
+  { name: "lat1ms", latency: 0.001, makerBp: 8, retail: false, refSpreadBp: 3, seed: 5 },
+  { name: "lat1us", latency: 1e-6, makerBp: 0, retail: false, refSpreadBp: 3, seed: 5 },
+  { name: "venuebest_nonet", latency: 0.04, makerBp: 16, retail: false, refSpreadBp: 0, netting: false, seed: 9 },
+  { name: "retail_1us", latency: 1e-6, makerBp: 0, retail: true, refSpreadBp: 3, seed: 5 },
+  { name: "retail_40ms_nonet", latency: 0.04, makerBp: 16, retail: true, refSpreadBp: 3, netting: false, seed: 9 },
 ];
 const MINUTES = 30, EVERY = 5;
 /** Second-venue quote for a poll at `t` given the Kraken mid: a drifting basis plus a wobble. */

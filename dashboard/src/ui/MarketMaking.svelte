@@ -13,14 +13,15 @@
     { key: "fan", name: "FANTASY", color: "var(--fan)", sub: "TOUCH · FIRST IN QUEUE", limit: .05,
       tip: "Unrealistic on purpose: first in line at the best prices, filled by every trade on our side, flattened at mid for free, plus a rebate." },
     { key: "cit", name: "CITADEL", color: "var(--cit)", sub: "INTERNALIZER · RETAIL FLOW", limit: .6,
-      tip: "How a retail wholesaler earns: pay brokers for their customers' orders, fill them slightly better than the exchange's best price, route away the ones that look sharp, net buyers against sellers, hedge the rest. Customer orders are simulated (mostly uninformed retail, some informed); prices, spreads and hedges use the real book. Runs 10 s behind live so the simulator can create orders that know the next move; decisions never see it." },
+      tip: "How a retail crypto wholesaler earns: apps charge their customers a spread (Robinhood ~0.96% each way) and pass most of it back as payment (0.95%); we fill at the app's price, keep the ~1–2bp left, route away the orders that look sharp, net buyers against sellers and hedge the rest on Kraken at its real spread plus taker fees. Customer orders are simulated (mostly uninformed retail, some informed); prices, spreads and hedges use the real book. Runs 10 s behind live so the simulator can create orders that know the next move; decisions never see it." },
     { key: "real", name: "REALISTIC", color: "var(--real)", sub: "KRAKEN MAKER · QUEUE", limit: .25,
       tip: "Us quoting on the real book: behind the queue at our price, picked off when a burst moves the price before we move our quote. Faster firms also see moves on other venues first." },
   ];
   const FEES: [string, string][] = [["auto", "AUTO"], ["16", "16bp"], ["8", "8bp"], ["0", "0bp"]];
   // AUTO: firms that fast trade huge volume and sit in the exchange's lowest fee tiers.
   const autoFee = (lat: number) => lat >= 20e-3 ? 16 : lat >= 1e-3 ? 8 : lat >= 50e-6 ? 2 : 0;
-  const REFS: [string, string][] = [["3", "STOCK-LIKE 3bp"], ["0", "VENUE BEST"]];
+  const REFS: [string, string][] = [["retail", "RETAIL APPS"], ["3", "STOCK-LIKE 3bp"], ["0", "VENUE BEST"]];
+  const refCfg = (x: string) => x === "retail" ? { retail: true, refSpreadBp: 3 } : { retail: false, refSpreadBp: +x };
   const TAG_COLOR: Record<Tag, string> = { MAKER: "var(--dim)", PICKED: "var(--down)", RETAIL: "var(--up)", SHARP: "var(--down)", ROUTED: "var(--dim)", HEDGE: "var(--label)" };
 
   // ALL TIME: the same simulators running 24/7 on the server (src/mmsim.rs) with fixed settings; LIVE SESSION is
@@ -74,16 +75,21 @@
   let hUs = $derived(histSrc("citadel_us", range).store);
   // REAL SCALE: our results multiplied up to Citadel's size (shares per day), next to Citadel's published figures.
   let usScale = $state(new URLSearchParams(location.search).get("scale") === "real");
+  let cScale = $state(new URLSearchParams(location.search).get("scale") === "real");
+  // Crypto REAL SCALE (server only): Citadel's estimated retail crypto $/day (sourced app volume × an assumed share) ÷ ours.
+  let cReal = $derived(($sumStore.data?.books?.citadel?.real ?? null) as any);
+  const cRealTip = (R: any) => R ? `k = ${abbr(R.real_usd_day)}/day estimated Citadel retail crypto ÷ ${abbr(R.our_usd_day)}/day ours = ×${R.k == null ? "—" : abbr(R.k, false)} · crypto ≈ ${(R.crypto_vs_stock * 100).toFixed(2)}% of its retail stock dollars · ` +
+    Object.values(R.refs).map((x: any) => x.src).join(" · ") : "";
   let us = $derived(($sumStore.data?.books?.citadel_us ?? null) as any);
   let usHist = $derived(desk === "us" ? (($hUs.data?.points || []) as [number, number][]).map(([t, v]) => ({ t, v })) : []);
 
   const q = new URLSearchParams(location.search).get("lat");
   const initX = q != null && isFinite(+q) ? Math.max(0, Math.min(5, +q)) : 0.4; // ≈40 ms: about our real speed
-  let latX = $state(initX), feeSel = $state("auto"), refSel = $state("3"), info = $state(false);
+  let latX = $state(initX), feeSel = $state("auto"), refSel = $state("retail"), info = $state(false);
   let lat = $derived(latencyAt(latX));
   let makerBp = $derived(feeSel === "auto" ? autoFee(lat) : +feeSel);
 
-  const make = () => new MarketSim({ latency: lat, makerBp, refSpreadBp: +refSel });
+  const make = () => new MarketSim({ latency: lat, makerBp, ...refCfg(refSel) });
   let sim = new MarketSim({ latency: latencyAt(initX), makerBp: autoFee(latencyAt(initX)) });
   let v = $state(0), source: "wait" | "live" | "demo" = $state("wait"), stale = $state(false), feedErr = $state("");
   let venue: "off" | "connecting" | "live" = $state("off");
@@ -91,7 +97,7 @@
 
   function applySpeed() { sim.cfg.makerBp = makerBp; sim.setLatency(lat); v++; } // a new speed restarts REALISTIC only
   function changeFee() { sim.cfg.makerBp = makerBp; sim.reset(["real"]); v++; }
-  function changeRef() { sim.cfg.refSpreadBp = +refSel; sim.reset(["cit"]); v++; }
+  function changeRef() { Object.assign(sim.cfg, refCfg(refSel)); sim.reset(["cit"]); v++; }
   function reset() { sim.reset(); v++; }
   $effect(() => { void makerBp; sim.cfg.makerBp = makerBp; });
 
@@ -236,7 +242,7 @@
         ...common,
         ["NETTED BTC", c.netted.toFixed(3), "", "Customer buys offset against customer sells: inventory that never had to be hedged."],
         ["HEDGED BTC", c.hedgeVol.toFixed(3)],
-        ["PFOF PAID", money(-c.pfof), "down", "Payment for order flow: paid to brokers for every order they send."],
+        ["PFOF PAID", money(-c.pfof), "down", "Payment for order flow. RETAIL APPS: the app's share of the spread its customer paid (Robinhood: 0.95% of the 0.96%), on each order we fill. Other REF modes: paid to brokers for every order they send."],
         ["PX IMPROVEMENT", money(-c.given), "", "Given back to customers: how much better than the reference best price they got."],
         ["HEDGE COST", money(-c.hedgeCost), "down", "Crossing the spread on the exchange to lay off inventory, plus the taker fee."],
         ["INV MTM", money(c.mtm), tone(c.mtm), "Gain or loss from price moves on the inventory we held."],
@@ -415,6 +421,8 @@
   {#if span === "all" && allModes}
     <div class="mm-rng" title="P&L chart range"><span>RANGE</span>{#each RANGES as r}<button class:on={range === r} onclick={() => (range = r)}>{r}</button>{/each}</div>
     <div title="When the server simulators started keeping history"><span>SINCE</span><b>{histSince ? `${et(histSince).date.slice(5)} ${et(histSince).hm}` : "—"}</b></div>
+    <div class="mm-span" title="OUR SIZE: the simulated books as they run. REAL SCALE: CITADEL's results × k, where k = Citadel's estimated retail crypto dollars per day ÷ ours. Crypto is a small business next to its stocks.">
+      <button class:on={!cScale} onclick={() => (cScale = false)}>OUR SIZE</button><button class:on={cScale} onclick={() => (cScale = true)}>REAL SCALE</button></div>
     <div title="Coinbase ticker on the server, CITADEL's lead signal"><span>2ND VENUE</span><b class={$sumStore.data?.venue?.live ? "up" : "dim"}>{$sumStore.data?.venue?.live ? "CB ●" : "OFF"}</b></div>
   {/if}
   <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>{source === "live" ? "LIVE BOOK" : source === "demo" ? "DEMO FEED" : "CONNECTING"}</span></div>
@@ -423,7 +431,7 @@
     <input type="range" min="0" max="5" step="0.01" bind:value={latX} oninput={applySpeed}><b class="val">{latText(lat)}</b><span>{whoAt(lat).replace("≈ ", "")}</span></div>
   <div title="REALISTIC's maker fee per fill. AUTO assumes the fee tier improves with speed, since fast firms trade huge volume."><span>FEE</span>
     <select bind:value={feeSel} onchange={changeFee}>{#each FEES as [k, label]}<option value={k}>{label}</option>{/each}</select><b>{makerBp}bp</b></div>
-  <div title="CITADEL's reference price: the best price customers are protected against. STOCK-LIKE widens Kraken's $0.10 spread to a typical US stock's ~3bp; VENUE BEST uses Kraken's real best bid/ask (very tight, so a wholesaler earns almost nothing)."><span>REF</span>
+  <div title="How CITADEL's customers are priced. RETAIL APPS (sourced): the customer pays the app's spread (Robinhood 0.96%, Cash App 0–1%), the app keeps most of it as payment, we keep 1–2bp of the venue mid. STOCK-LIKE (old): Kraken's $0.10 spread widened to a US stock's ~3bp. VENUE BEST: Kraken's real best bid/ask (so tight a wholesaler earns almost nothing)."><span>REF</span>
     <select bind:value={refSel} onchange={changeRef}>{#each REFS as [k, label]}<option value={k}>{label}</option>{/each}</select></div>
   <div title="Coinbase's live ticker, used by CITADEL as a lead signal for fair value (fast firms watch other venues). Only with the live Kraken book."><span>2ND VENUE</span><b class={venue === "live" ? "up" : "dim"}>{venue === "live" ? "CB ●" : venue === "connecting" ? "CB …" : "OFF"}</b></div>
   <div><button class="reset" onclick={reset}>RESET</button></div>
@@ -566,9 +574,14 @@
       <section class="mm-mode">
         <h2 class="mm-h2" title={m.tip}><i style="background:{m.color}"></i>{m.name}<span class="r">{#if ax}{m.sub} · {latText(ax.lat).replace(" ", "")}{#if m.key === "real"} · {ax.maker}bp{/if}{:else}{m.sub}{#if m.key === "cit" && view.citLag != null} · T−{Math.round(view.citLag)}s{/if}{/if}</span>
           {#if ax && m.key === "real"}<span class="mm-speed" title="Which server book to show: REALISTIC at 40 ms (≈ us), 1 ms, or 1 µs (≈ Citadel speed)">{#each REAL_KEYS as [k, label]}<button class:on={realKey === k} onclick={() => (realKey = k)}>{label}</button>{/each}</span>{/if}</h2>
+        {#if ax && cScale && cReal && (m.key === "cit")}
+        <div class="mm-pnl"><b class={(cReal.pnl_day ?? 0) >= 0 ? "up" : "down"} title={cRealTip(cReal)}>{cReal.pnl_day == null ? "—" : sgn(cReal.pnl_day)}</b><span>P&L / DAY · REAL SCALE</span>
+          <span class="pace" title={cRealTip(cReal)}><span>k</span> <b>{cReal.k == null ? "—" : "×" + abbr(cReal.k, false)}</b> · {abbr(cReal.real_usd_day)}/DAY · {(cReal.crypto_vs_stock * 100).toFixed(2)}% OF STOCK $</span></div>
+        {:else}
         <div class="mm-pnl"><b class={s.pnl >= 0 ? "up" : "down"}>{money(s.pnl)}</b><span>{ax ? "ALL-TIME P&L" : "SESSION P&L"}</span>
           {#if ax}<span class="pace" title="Today (since midnight ET) and the average P&L per day since history began"><span>TODAY</span> <b class={tone(ax.today)}>{money(ax.today)}</b> · {ax.pace != null ? money(ax.pace) : "—"}/DAY</span>
           {:else}<span class="pace" title="P&L pace per hour since this book started">{x.pace ? money(x.pace) + "/H" : ""}</span>{/if}</div>
+        {/if}
         <div class="mm-chart"><canvas use:chart={{ hist: s.hist, v }}></canvas></div>
         <div class="mm-stats">
           {#each rows(m.key, x) as [label, val, cls, tip]}<div title={tip || ""}><span>{label}</span><b class={cls || ""}>{val}</b></div>{/each}

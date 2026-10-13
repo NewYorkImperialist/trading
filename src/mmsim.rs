@@ -7,7 +7,7 @@
 // as CITADEL's second venue. Simulated only: nothing here places orders or touches an account.
 // Server books (fixed settings, since a server can't follow the browser's latency slider):
 //   fantasy    FANTASY (latency doesn't matter)
-//   citadel    CITADEL at 1 µs, reference STOCK-LIKE 3bp
+//   citadel    CITADEL at 1 µs, RETAIL APPS pricing (sourced app spreads and PFOF; see BROKERS in mm-sim.ts)
 //   real_40ms  REALISTIC at 40 ms, maker fee 16bp (AUTO tier)   ≈ us
 //   real_1ms   REALISTIC at 1 ms,  maker fee 8bp
 //   real_1us   REALISTIC at 1 µs,  maker fee 0bp                ≈ Citadel speed
@@ -189,6 +189,7 @@ pub struct Config {
     pub informed_rate: f64,
     pub accuracy: f64,
     pub horizon: f64,
+    pub retail: bool,
     pub ref_spread_bp: f64,
     pub improve: f64,
     pub skew_bp: f64,
@@ -219,7 +220,7 @@ impl Default for Config {
         Config {
             lot: 0.05, rebate_bp: 0.2,
             retail_rate: 3., retail_median: 0.01, retail_sigma: 1.1, sharp_median: 0.04, informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
-            ref_spread_bp: 3., improve: 0.6, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 5., netting: true,
+            retail: true, ref_spread_bp: 3., improve: 0.6, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 5., netting: true,
             w_size: 0.8, w_acct: 3., w_broker: 2., w_vol: 0.3, tox_bias: 2.5, sharp_loss: 0.7, w_imb: 0.3, w_mom: 0.2, w_lead: 0.5,
             maker_bp: 16., inv_limit: 0.25, guard_ms: 60.,
             vol_bp_sqrt_s: 0.85, latency: 0.04, tick: 0.1, seed: 7,
@@ -227,18 +228,22 @@ impl Default for Config {
     }
 }
 
-// Sources and assumptions: see BROKERS in dashboard/src/mm-sim.ts (equity 606 contracts extrapolated to BTC).
+// Sources and assumptions: see BROKERS in dashboard/src/mm-sim.ts. RETAIL APPS (cust_bp/mm_bp): Robinhood Crypto's
+// disclosed 0.96% spread of which it receives 0.95% (robinhood.com/us/en/support/articles/360022216832/, as of
+// 2026-06-15); Cash App's 0–1% spread (assumption: 50bp); PRO-X assumption. Old modes: equity 606 contracts.
 struct Broker {
     name: &'static str,
     share: f64,
     pfof_bp: f64,
     pfof_spread: f64,
     sharp: f64,
+    cust_bp: f64,
+    mm_bp: f64,
 }
 const BROKERS: [Broker; 3] = [
-    Broker { name: "APP-A", share: 0.30, pfof_bp: 0., pfof_spread: 0.1235, sharp: 0.03 },
-    Broker { name: "APP-B", share: 0.55, pfof_bp: 0.10, pfof_spread: 0., sharp: 0.06 },
-    Broker { name: "PRO-X", share: 0.15, pfof_bp: 0., pfof_spread: 0.13, sharp: 0.40 },
+    Broker { name: "APP-A", share: 0.30, pfof_bp: 0., pfof_spread: 0.1235, sharp: 0.03, cust_bp: 96., mm_bp: 1. },
+    Broker { name: "APP-B", share: 0.55, pfof_bp: 0.10, pfof_spread: 0., sharp: 0.06, cust_bp: 50., mm_bp: 1. },
+    Broker { name: "PRO-X", share: 0.15, pfof_bp: 0., pfof_spread: 0.13, sharp: 0.40, cust_bp: 10., mm_bp: 2. },
 ];
 const SHARP_ACCTS: f64 = 4.;
 const RETAIL_ACCTS: f64 = 600.;
@@ -586,18 +591,31 @@ fn ref_quotes(bid: f64, ask: f64, c: &Config) -> Ref {
     let h = mid * c.ref_spread_bp / 2e4;
     Ref { bid: bid.min(mid - h), ask: ask.max(mid + h), mid }
 }
+/// RETAIL APPS: the app's quote to its customer, venue mid ± cust_bp (never inside the venue's own best).
+fn app_quotes(bid: f64, ask: f64, cust_bp: f64) -> Ref {
+    let mid = (bid + ask) / 2.;
+    let h = mid * cust_bp / 1e4;
+    Ref { bid: bid.min(mid - h), ask: ask.max(mid + h), mid }
+}
 
 struct Decision {
     internalize: bool,
     px: f64,
     p_sharp: f64,
 }
-fn cit_decide(o: &Order, f: &CitFeatures, r: Ref, inv: f64, c: &Config) -> Decision {
+/// `cost`: PFOF per unit owed only if we fill (RETAIL APPS, which also fill at the app's own quote).
+fn cit_decide(o: &Order, f: &CitFeatures, r: Ref, inv: f64, c: &Config, cost: f64) -> Decision {
     let tox = c.w_size * f.size_z + c.w_acct * f.acct + c.w_broker * f.broker + c.w_vol * f.vol_z;
     let p_sharp = 1. / (1. + (-(tox - c.tox_bias)).exp());
     let fair = f.fair - c.skew_bp / 1e4 * r.mid * inv;
-    let px = if o.buy { r.ask - c.improve * (r.ask - fair).max(0.) } else { r.bid + c.improve * (fair - r.bid).max(0.) };
-    let edge = if o.buy { px - fair } else { fair - px };
+    let px = if c.retail {
+        if o.buy { r.ask } else { r.bid }
+    } else if o.buy {
+        r.ask - c.improve * (r.ask - fair).max(0.)
+    } else {
+        r.bid + c.improve * (fair - r.bid).max(0.)
+    };
+    let edge = (if o.buy { px - fair } else { fair - px }) - cost;
     let after = inv + if o.buy { -o.qty } else { o.qty };
     let pen = c.inv_penalty_bp / 1e4 * r.mid * (after * after - inv * inv);
     let exp = o.qty * (edge - p_sharp * c.sharp_loss * f.avg_move) - pen;
@@ -979,14 +997,19 @@ impl MarketSim {
             });
         }
         let Some(f) = cit_features(&o, &mut view, &c, &self.acct, &self.broker, self.basis) else { return };
-        let r = ref_quotes(now.bid, now.ask, &c);
-        let pfof = (BROKERS[o.broker].pfof_bp / 1e4 * mid + BROKERS[o.broker].pfof_spread * (r.ask - r.bid)) * o.qty;
+        let b = &BROKERS[o.broker];
+        let r = if c.retail { app_quotes(now.bid, now.ask, b.cust_bp) } else { ref_quotes(now.bid, now.ask, &c) };
+        // PFOF: RETAIL APPS owe the app (cust_bp − mm_bp) of notional on fills only; otherwise every order received.
+        let unit = if c.retail { (b.cust_bp - b.mm_bp) / 1e4 * mid } else { 0. };
         let s = &mut self.modes[1];
         s.cit.orders += 1.;
-        s.cit.pfof += pfof;
-        s.cash -= pfof;
-        s.fees -= pfof;
-        let d = cit_decide(&o, &f, r, s.inv, &c);
+        if !c.retail {
+            let pfof = (b.pfof_bp / 1e4 * mid + b.pfof_spread * (r.ask - r.bid)) * o.qty;
+            s.cit.pfof += pfof;
+            s.cash -= pfof;
+            s.fees -= pfof;
+        }
+        let d = cit_decide(&o, &f, r, s.inv, &c, unit);
         let us_buy = !o.buy;
         let note = format!("{} p{}", BROKERS[o.broker].name, (d.p_sharp * 100.).round());
         if !d.internalize {
@@ -1000,6 +1023,12 @@ impl MarketSim {
             push_fill(s, Fill { t: o.t, side: side(us_buy), px, qty: o.qty, note, edge: 0., tag: "ROUTED", vs_mid_bp: 0. });
             self.pending[1].push(Pending { t: o.t, due: vec![c.horizon], buy: us_buy, q: o.qty, mid0: mid, kept: 0., acct: Some(o.acct), broker: Some(o.broker), informed: o.informed, internal: false });
             return;
+        }
+        if c.retail {
+            let pfof = unit * o.qty;
+            s.cit.pfof += pfof;
+            s.cash -= pfof;
+            s.fees -= pfof;
         }
         let (px, q, before) = (d.px, o.qty, s.inv);
         let gross = (if o.buy { r.ask - mid } else { mid - r.bid }) * q;
@@ -1287,7 +1316,7 @@ struct Engine {
 }
 impl Engine {
     fn new(seed: u32) -> Engine {
-        let cfg = |lat: f64, maker: f64| Config { latency: lat, maker_bp: maker, ref_spread_bp: 3., seed, ..Config::default() };
+        let cfg = |lat: f64, maker: f64| Config { latency: lat, maker_bp: maker, retail: true, seed, ..Config::default() };
         Engine {
             sims: vec![
                 MarketSim::with(cfg(0.04, 16.), &[Mode::Fan, Mode::Real]),
@@ -1334,6 +1363,23 @@ fn db_init(c: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS mm_sim_hour(book TEXT NOT NULL, t INTEGER NOT NULL, pnl REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(book, t));
          CREATE TABLE IF NOT EXISTS mm_sim_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
     )
+}
+
+/// CITADEL's history from before RETAIL APPS pricing (the STOCK-LIKE 3bp reference) is kept, not mixed into the new
+/// book: once, its rows move to `citadel_ref3` and `citadel` starts fresh. Returns rows moved (0 when already done).
+pub fn migrate_pricing(c: &Connection) -> rusqlite::Result<usize> {
+    let done: Option<String> = c.query_row("SELECT v FROM mm_sim_meta WHERE k='citadel_pricing'", [], |r| r.get(0)).ok();
+    if done.as_deref() == Some("retail_apps_v1") {
+        return Ok(0);
+    }
+    let tx = c.unchecked_transaction()?;
+    let mut n = 0;
+    for t in ["mm_sim_state", "mm_sim_pts", "mm_sim_hour"] {
+        n += tx.execute(&format!("UPDATE OR REPLACE {t} SET book='citadel_ref3' WHERE book='citadel'"), [])?;
+    }
+    tx.execute("INSERT OR REPLACE INTO mm_sim_meta(k, v) VALUES ('citadel_pricing', 'retail_apps_v1')", [])?;
+    tx.commit()?;
+    Ok(n)
 }
 
 fn load_base(c: &Connection) -> HashMap<String, Totals> {
@@ -1408,6 +1454,11 @@ async fn run(rt: Shared, lives: Lives, venue_q: Arc<Mutex<Vec<(f64, f64, f64)>>>
         }
     };
     if let Some(c) = &db {
+        match migrate_pricing(c) {
+            Ok(n) if n > 0 => println!("mm sim: CITADEL now prices like retail crypto apps; {n} rows of 3bp-reference history kept as citadel_ref3"),
+            Err(e) => println!("mm sim: pricing migration failed: {e}"),
+            _ => {}
+        }
         let base = load_base(c);
         let first: Option<i64> = c.query_row("SELECT v FROM mm_sim_meta WHERE k='first_ms'", [], |r| r.get::<_, String>(0)).ok().and_then(|v| v.parse().ok());
         let mut r = rt.lock().unwrap();
@@ -1525,6 +1576,44 @@ fn start_of_today(c: &Connection, book: &str) -> Option<Totals> {
         .and_then(|d| serde_json::from_str(&d).ok())
 }
 
+/// REAL SCALE for the crypto CITADEL book: crypto is a small business for Citadel Securities next to stocks. Each
+/// figure is sourced or marked as an assumption; k = Citadel's (estimated) retail crypto $/day ÷ ours.
+pub struct CryptoRef {
+    pub key: &'static str,
+    pub value: f64,
+    pub src: &'static str,
+}
+pub const CRYPTO_REAL: [CryptoRef; 5] = [
+    CryptoRef { key: "app_usd_month", value: 7.4e9, src: "Robinhood app crypto notional volume, Aug 2026: $7.4B (Bitstamp $10.1B more, institutional/exchange, not app flow): Robinhood August 2026 operating data, 2026-09-10 (finviz.com/news/391000)" },
+    CryptoRef { key: "equity_usd_month", value: 335e9, src: "Robinhood equity notional volume, Aug 2026: $335B, same release" },
+    CryptoRef { key: "days_month", value: 31., src: "Crypto trades every day of August" },
+    // assumption: Citadel Securities only began crypto market making in 2025, starting outside the US (Bloomberg,
+    // 2025-02-24, bloomberg.com/news/articles/2025-02-24/crypto-citadel-securities-plans-to-trade-digital-coins-on-exchanges),
+    // and Robinhood routes crypto among several market makers on price and availability (Robinhood S-1, 2021). No
+    // public figure gives its share of app crypto flow.
+    CryptoRef { key: "citadel_share", value: 0.10, src: "assumption: Citadel's share of US app crypto flow (entered crypto market making 2025, Bloomberg 2025-02-24; no public share)" },
+    CryptoRef { key: "citadel_equity_share", value: 0.35, src: "Citadel executes ~35% of US retail equity volume: Bloomberg Law, 2026-06-17" },
+];
+fn crypto_ref(k: &str) -> f64 {
+    CRYPTO_REAL.iter().find(|r| r.key == k).map(|r| r.value).unwrap_or(0.)
+}
+/// Citadel's estimated retail crypto dollars per day, and that as a share of its retail stock dollars.
+pub fn crypto_real_day() -> (f64, f64) {
+    let day = crypto_ref("app_usd_month") / crypto_ref("days_month") * crypto_ref("citadel_share");
+    let vs_stock = crypto_ref("app_usd_month") / crypto_ref("equity_usd_month") * crypto_ref("citadel_share") / crypto_ref("citadel_equity_share");
+    (day, vs_stock)
+}
+fn crypto_scale(tot: &Totals, days: f64) -> Value {
+    let (real_day, vs_stock) = crypto_real_day();
+    let ours = (days >= 1. / 24.).then(|| tot.notional / days);
+    let k = ours.filter(|x| *x > 0.).map(|x| real_day / x);
+    json!({
+        "real_usd_day": real_day, "crypto_vs_stock": vs_stock, "our_usd_day": ours, "k": k,
+        "pnl_day": k.map(|k| tot.pnl / days * k),
+        "refs": CRYPTO_REAL.iter().map(|r| (r.key.to_string(), json!({"v": r.value, "src": r.src}))).collect::<serde_json::Map<String, Value>>(),
+    })
+}
+
 fn summary(rt: &Shared, db_path: &str) -> Value {
     let db = Connection::open(db_path).ok();
     let r = rt.lock().unwrap();
@@ -1540,13 +1629,16 @@ fn summary(rt: &Shared, db_path: &str) -> Value {
         let feed: Vec<&Fill> = ms.feed.iter().take(40).collect();
         books.insert(k.to_string(), json!({
             "name": BOOKS.iter().find(|b| b.0 == *k).map(|b| b.1),
-            "latency_s": sim.cfg.latency, "maker_bp": sim.cfg.maker_bp, "ref_spread_bp": sim.cfg.ref_spread_bp,
+            "latency_s": sim.cfg.latency, "maker_bp": sim.cfg.maker_bp, "pricing": if sim.cfg.retail { "retail_apps" } else { "ref" }, "ref_spread_bp": sim.cfg.ref_spread_bp,
             "all": tot.view(), "today": today.view(),
             // A per-day pace from a few minutes of history is noise; wait for an hour.
             "pace_day": (days >= 1. / 24.).then(|| tot.pnl / days),
             "live": {"inv": ms.inv, "mid": sim.mark_mid(m), "fps": sim.fps(m), "session_pnl": ms.pnl},
             "feed": feed,
         }));
+        if *k == "citadel" {
+            books.get_mut(*k).unwrap()["real"] = crypto_scale(tot, days);
+        }
     }
     // The simulated US-stock wholesaler (wholesale.rs), when the day service runs it.
     if let Some(us) = crate::wholesale::summary(db.as_ref()) {
@@ -1774,6 +1866,7 @@ mod tests {
             let cfg = Config {
                 latency: c["latency"].as_f64().unwrap(),
                 maker_bp: c["makerBp"].as_f64().unwrap(),
+                retail: c["retail"].as_bool().unwrap(),
                 ref_spread_bp: c["refSpreadBp"].as_f64().unwrap(),
                 netting: c["netting"].as_bool().unwrap_or(true),
                 seed: c["seed"].as_u64().unwrap() as u32,
@@ -1852,6 +1945,34 @@ mod tests {
         assert_eq!(d.cit.unwrap().orders, 1.);
         let v = c.view();
         assert!((v["spread_bp"].as_f64().unwrap() - 2.5 / 1100. * 1e4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mmsim_pricing_migration_keeps_old_history_once() {
+        let c = Connection::open_in_memory().unwrap();
+        db_init(&c).unwrap();
+        let rows = vec![("citadel", Totals { pnl: 3., ..Default::default() }), ("fantasy", Totals { pnl: 1., ..Default::default() })];
+        save_minute(&c, 60_000, &rows, true).unwrap();
+        assert_eq!(migrate_pricing(&c).unwrap(), 3, "state + point + hourly row moved");
+        let n = |q: &str| c.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM mm_sim_pts WHERE book='citadel'"), 0);
+        assert_eq!(n("SELECT COUNT(*) FROM mm_sim_hour WHERE book='citadel_ref3'"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM mm_sim_pts WHERE book='fantasy'"), 1);
+        assert!(!load_base(&c).contains_key("citadel"));
+        save_minute(&c, 120_000, &rows, true).unwrap();
+        assert_eq!(migrate_pricing(&c).unwrap(), 0, "runs once");
+        assert_eq!(load_base(&c)["citadel"].pnl, 3.);
+    }
+
+    #[test]
+    fn mmsim_crypto_is_small_next_to_stocks() {
+        let (day, vs) = crypto_real_day();
+        assert!((day - 7.4e9 / 31. * 0.1).abs() < 1.);
+        assert!(vs > 0.001 && vs < 0.02, "crypto ≈ {vs} of Citadel's retail stock dollars");
+        let t = Totals { pnl: 10., notional: 2e6, ..Default::default() };
+        let v = crypto_scale(&t, 2.);
+        assert!((v["k"].as_f64().unwrap() - day / 1e6).abs() < 1e-9);
+        assert!((v["pnl_day"].as_f64().unwrap() - 5. * day / 1e6).abs() < 1e-6);
     }
 
     #[test]
