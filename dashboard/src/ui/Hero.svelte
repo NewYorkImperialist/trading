@@ -3,8 +3,8 @@
   // the gain/loss over the selected range, and the all-time result against starting capital.
   import { fmtNum as f, signed as sg, tone as cl } from "../live";
 
-  let { value, start, capital, range, at = null, cash = null, name }: {
-    value: number | null; start: number | null; capital: number; range: string; at?: string | null; cash?: number | null; name: string;
+  let { value, start, capital, range, at = null, cash = null, name, color = "", hint = "" }: {
+    value: number | null; start: number | null; capital: number; range: string; at?: string | null; cash?: number | null; name: string; color?: string; hint?: string;
   } = $props();
 
   const LABEL: Record<string, string> = { "1D": "past day", "1W": "past week", "1M": "past month", ALL: "all time" };
@@ -15,7 +15,7 @@
 </script>
 
 <div class="hero">
-  <div class="v"><span class="nm">{name}</span><b>{value != null ? money(value) : "—"}</b></div>
+  <div class="v"><span class="nm">{#if color}<i style="background:{color}"></i>{/if}{name}</span><b>{value != null ? money(value) : "—"}</b>{#if hint}<em>{hint}</em>{/if}</div>
   {#if rng}
     <div class="c {cl(rng.usd)}">{rng.usd > 0 ? "▲" : rng.usd < 0 ? "▼" : "■"} {change(rng.usd)} ({sg(rng.pct)}%)<span>{at ? `at ${at} ET · vs start of ${LABEL[range] || range}` : LABEL[range] || range}</span></div>
   {/if}
@@ -29,7 +29,9 @@
   .hero { padding: 10px 12px 8px; border-bottom: 1px solid var(--grid); display: flex; flex-direction: column; gap: 3px; }
   .v { display: flex; align-items: baseline; gap: 12px; }
   .v b { font-size: 2.6em; font-weight: 600; color: #fff; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
-  .nm { color: var(--dim); }
+  .nm { color: var(--dim); display: inline-flex; align-items: center; gap: 6px; }
+  .nm i { width: 10px; height: 10px; display: inline-block; }
+  .v em { margin-left: auto; color: var(--dim); font-style: normal; font-size: .85em; opacity: .7; }
   .c { font-size: 1.25em; font-weight: 600; font-variant-numeric: tabular-nums; }
   .c span { color: var(--dim); font-weight: 400; font-size: .8em; margin-left: 10px; }
   .s { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-variant-numeric: tabular-nums; }

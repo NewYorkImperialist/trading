@@ -84,15 +84,20 @@
   // Equity chart and books
   const eqOpts: Obj = { tipLabel: (d: Date) => `${et(d).date} ${et(d).hm} ET`, colors: COLORS, font: FONT, fontSize: fs(), axisW: 74, base: 10000,
     percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, emptyText: "NO SNAPSHOTS YET · FIRST AFTER A DECISION SLOT",
-    onHover: (i: number) => { eqHover = i; } };
+    onHover: (i: number) => { eqHover = i; }, onPick: (k: string) => { focus = k; } };
+  // The selected book: its line is drawn as the main (filled) line and the big headline follows it.
+  let focus = $state("ml");
+  $effect(() => { if (focus !== "ml" && hidden.has(focus)) focus = "ml"; });
   let eqSeries = $derived(equitySeries(eqPoints, eqRange));
   let eqChartData = $derived.by(() => {
     if (!st) return { series: [], dates: [] as Date[] };
     eqOpts.fontSize = fs(); eqOpts.base = st.capital || 10000;
     const all = books(st), es = eqSeries as Obj;
     const series = all.filter(b => b.key === "ml" || (!hidden.has(b.key) && es[b.key]?.length)).map(b => ({
-      values: es[b.key] || [], color: b.key === "ml" ? COLORS.up : bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""),
-      width: b.key === "random" || b.key === "benchmark" || b.key === "rule" ? 1.2 : .9, opacity: b.key === "random" || b.key === "benchmark" ? .85 : .7 }));
+      key: b.key, values: es[b.key] || [], color: b.key === "ml" ? COLORS.up : bookColor(b.key), name: b.name + (b.sim && b.key !== "benchmark" ? " (sim)" : ""),
+      width: b.key === "ml" ? 1.4 : b.key === "random" || b.key === "benchmark" || b.key === "rule" ? 1.2 : .9, opacity: b.key === "ml" || b.key === "random" || b.key === "benchmark" ? .85 : .7 }));
+    const fi = series.findIndex(x => x.key === focus);
+    if (fi > 0) series.unshift(...series.splice(fi, 1));
     const band = isDay(st) && !hidden.has("luck") && es.random?.length ? luckBand(es.random, es.ml?.[0] ?? eqOpts.base) : null;
     eqOpts.band = band ? { ...band, color: v("--vwap") } : null;
     return { series, dates: eqSeries.dates, band: !!band };
@@ -118,10 +123,12 @@
   // Hover past the last point (or off the chart) shows the live value.
   let hero = $derived.by(() => {
     if (!st) return null;
-    const live = +st.portfolios?.ml?.equity || null, s = eqSeries.ml || [], i = eqHover;
-    const hovering = i >= 0 && i < s.length - 1;
-    return { value: hovering ? s[i] : live, start: s[0] ?? live, at: hovering ? `${et(eqSeries.dates[i]).date.slice(5)} ${et(eqSeries.dates[i]).hm}` : null,
-      cash: hovering ? null : +st.portfolios?.ml?.cash };
+    const b = books(st).find(x => x.key === focus) || books(st)[0], p = b?.p || {};
+    const live = +p.equity || null, s: (number | null)[] = (eqSeries as Obj)[b?.key] || [], i = eqHover;
+    const hovering = i >= 0 && i < s.length - 1 && s[i] != null;
+    return { name: b?.key === "ml" ? (isDay(st) ? "DAY BOT" : "ML BOT") : b?.id + (b?.sim && b?.key !== "benchmark" ? " (SIM)" : ""),
+      value: hovering ? s[i] : live, start: s.find(x => x != null) ?? live, at: hovering ? `${et(eqSeries.dates[i]).date.slice(5)} ${et(eqSeries.dates[i]).hm}` : null,
+      cash: hovering || p.cash == null ? null : +p.cash, color: b?.key === "ml" ? COLORS.up : bookColor(b?.key) };
   });
   let eqDateLabel = $derived(eqHover >= 0 && eqSeries.dates[eqHover] ? `${et(eqSeries.dates[eqHover]).date} ${et(eqSeries.dates[eqHover]).hm}` : "LIVE");
 
@@ -217,11 +224,11 @@
           onclick={() => toggle(b.key)}><i style="background:{bookColor(b.key)}"></i>{b.id.replace(" PICKS", "").replace(" HOLD", "")}{#if b.sim && b.key !== "benchmark" && b.key !== "random"}<em>SIM</em>{/if}</button>{/each}
         {#if isDay(st)}<button class="luck" class:off={hidden.has("luck")} title={LUCK_TIP} onclick={() => toggle("luck")}><i></i>LUCK RANGE{#if !eqChartData.band && !hidden.has("luck")}<em>NEEDS DATA</em>{/if}</button>{/if}{/if}</span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span><span class="r">{eqDateLabel}</span></h2>
-    {#if hero && st}<Hero name={isDay(st) ? "DAY BOT" : "ML BOT"} value={hero.value} start={hero.start} capital={st.capital || 10000} range={eqRange} at={hero.at} cash={hero.cash} />{/if}
+    {#if hero && st}<Hero name={hero.name} color={hero.color} hint={focus === "ml" ? "click any line to see its numbers" : "click the bot's line or row to go back"} value={hero.value} start={hero.start} capital={st.capital || 10000} range={eqRange} at={hero.at} cash={hero.cash} />{/if}
     <div class="headline">
       {#if headline}
         {#each headline.rows as r (r.b.key)}
-          <span class="h"><span><span class="sw" style="background:{bookColor(r.b.key)}"></span>{r.b.id} TODAY</span>
+          <span class="h pick" class:focus={r.b.key === focus} role="button" tabindex="0" onclick={() => (focus = r.b.key)} onkeydown={e => e.key === "Enter" && (focus = r.b.key)}><span><span class="sw" style="background:{bookColor(r.b.key)}"></span>{r.b.id} TODAY</span>
             <b class={cl(r.chg)}>{sg(r.chg * 100)}%</b><span class={cl(r.usd)}>{sg(r.usd)}</span></span>
         {/each}
         {#if headline.gap != null}<span class="h gap"><span>VS RANDOM</span><b class={cl(headline.gap)}>{sg(headline.gap * 100)}%</b></span>{/if}
@@ -233,7 +240,7 @@
           <thead><tr><th>BOOK</th><th>EQUITY</th><th>TOTAL%</th><th>MAX DD</th><th>CASH</th><th>TURN</th></tr></thead>
           <tbody>
             {#each bookRows as r (r.b.key)}
-              <tr class:dimrow={r.b.key !== "ml" && hidden.has(r.b.key)} title={r.b.desc}><td><span class="sw" style="background:{r.color}"></span>{r.b.id}{#if r.b.sim && r.b.key !== "benchmark"}<span class="dim">&nbsp;(sim)</span>{/if}</td><td class="hi">{f(r.val)}</td>
+              <tr class="pick" class:focus={r.b.key === focus} class:dimrow={r.b.key !== "ml" && hidden.has(r.b.key)} title={r.b.desc} onclick={() => { if (r.b.key === "ml" || !hidden.has(r.b.key)) focus = r.b.key; }}><td><span class="sw" style="background:{r.color}"></span>{r.b.id}{#if r.b.sim && r.b.key !== "benchmark"}<span class="dim">&nbsp;(sim)</span>{/if}</td><td class="hi">{f(r.val)}</td>
                 <td class={cl(r.val - r.cap)}>{sg((r.val / r.cap - 1) * 100)}%</td><td class="down">{sg((+r.b.p.drawdown || 0) * 100)}%</td>
                 <td>{f(+r.b.p.cash || 0)}</td><td>{f(+r.b.p.turnover || 0)}x</td></tr>
             {/each}

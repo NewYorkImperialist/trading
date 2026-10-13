@@ -137,3 +137,12 @@ body.view-portfolio .headline { padding: 10px 12px 8px; gap: 8px 30px; }
 .legend.books em { font-style: normal; color: var(--dim); font-size: .8em; margin-left: 4px; }
 .legend.books .luck i { height: 7px; vertical-align: 0; background: color-mix(in srgb, var(--vwap) 22%, transparent); border-top: 1px dashed var(--vwap); border-bottom: 1px dashed var(--vwap); }
 tr.dimrow td { opacity: .45; }
+
+/* Selectable books: click a headline number, a table row or a chart line to make it the selected book. */
+.pick { cursor: pointer; }
+tr.pick:hover td { background: #121212; }
+tr.pick.focus td { background: #161616; }
+tr.pick.focus td:first-child { box-shadow: inset 2px 0 0 var(--label); }
+.headline .h.pick { padding: 2px 6px; margin: -2px -6px; border: 1px solid transparent; }
+.headline .h.pick:hover { border-color: var(--grid); }
+.headline .h.pick.focus { border-color: #3a3a3a; background: #111; }

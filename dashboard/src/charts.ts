@@ -289,6 +289,18 @@ export function equity(svg, series, dates, o) {
       tip.show(mx, my, plotW, plotH, lines);
     };
     svg.onmouseleave = () => { ch.setAttribute("visibility", "hidden"); tip.hide(); o.onHover && o.onHover(n - 1); };
+    // Click: select the line closest to the pointer at that moment (the caller re-orders it to be the main line).
+    if (o.onPick) {
+      svg.style.cursor = "pointer";
+      svg.onclick = e => {
+        const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+        if (mx > plotW) return;
+        const i = nearest(Math.max(0, mx));
+        let best = -1, dist = Infinity;
+        S.forEach((s, k) => { const v = s.values[i]; if (v == null || !s.key) return; const d = Math.abs(y(v) - my); if (d < dist) { dist = d; best = k; } });
+        if (best >= 0 && dist < 40) o.onPick(S[best].key);
+      };
+    }
     o.onHover && o.onHover(n - 1);
   }
   new ResizeObserver(draw).observe(svg);

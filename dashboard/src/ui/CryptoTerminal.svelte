@@ -66,20 +66,26 @@
   // The race
   const eqOpts: Obj = { tipLabel: (d: Date) => new Date(d).toLocaleString("en-US", { timeZone: "America/New_York", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " ET",
     colors: COLORS, font: FONT, fontSize: fs(), axisW: 86, base: 1e6, emptyText: "NO HISTORY YET · FIRST POINT AFTER A DECISION SLOT",
-    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; } };
+    percent: true, dateLabel: (d: Date, span = 0) => span < 36 * 36e5 ? et(d).hm : et(d).md, onHover: (i: number) => { eqHover = i; }, onPick: (k: string) => { focus = k; } };
   let eqHover = $state(-1);
+  // The selected book: drawn as the main (filled) line, and the big headline follows it.
+  let focus = $state("slow");
   let race = $derived.by(() => {
     const { dates, series } = cEquitySeries(eqPoints, eqRange);
     eqOpts.base = st?.capital || 1e6; eqOpts.fontSize = fs();
     // Luck range vs Random picks; empty while the random book is still in cash (no moves to reshuffle).
     const band = series.random?.length && series.slow?.length ? luckBand(series.random, series.slow[0]) : null;
     eqOpts.band = band ? { ...band, color: v("--rand") } : null;
-    return { band: !!band, dates, series: BOOKS.map(b => ({ values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length) };
+    const list = BOOKS.map(b => ({ key: b.key, values: series[b.key] || [], color: v(b.color), name: b.name })).filter((s, i) => i === 0 || s.values.length);
+    const fi = list.findIndex(x => x.key === focus);
+    if (fi > 0) list.unshift(...list.splice(fi, 1));
+    return { band: !!band, dates, series: list };
   });
   let hero = $derived.by(() => {
-    const bk = st?.books?.slow, live = bk?.equity != null ? +bk.equity : null, s = race.series[0]?.values || [], i = eqHover;
+    const meta = BOOKS.find(b => b.key === focus) || BOOKS[0], bk = st?.books?.[meta.key], live = bk?.equity != null ? +bk.equity : null;
+    const s = race.series.find(x => x.key === meta.key)?.values || [], i = eqHover;
     const hovering = i >= 0 && i < s.length - 1;
-    return { value: hovering ? s[i] : live, start: s[0] ?? live, at: hovering ? `${et(race.dates[i]).date.slice(5)} ${et(race.dates[i]).hm}` : null,
+    return { name: meta.id + (meta.key === "slow" ? "" : " (SIM)"), color: v(meta.color), value: hovering ? s[i] : live, start: s[0] ?? live, at: hovering ? `${et(race.dates[i]).date.slice(5)} ${et(race.dates[i]).hm}` : null,
       cash: !hovering && bk?.cash != null ? +bk.cash : null };
   });
   let board = $derived.by(() => {
@@ -167,13 +173,13 @@
     <h2>THE RACE <span class="legend">{#each BOOKS as b}<span><i style="background:var({b.color})"></i>{legendName(b.id)}</span>{/each}{#if race.band}<span title="Where a random picker would land 90% of the time, from reshuffling the Random picks book's own moves 400 times."><i style="height:7px;vertical-align:0;background:color-mix(in srgb, var(--rand) 22%, transparent);border-top:1px dashed var(--rand);border-bottom:1px dashed var(--rand)"></i>LUCK</span>{/if}</span>
       <span class="seg">{#each ["1D", "1W", "1M", "ALL"] as r}<button class:on={eqRange === r} onclick={() => (eqRange = r as any)}>{r}</button>{/each}</span>
       <span class="r">from $1,000,000</span></h2>
-    <Hero name="SLOW BREAKOUT" value={hero.value} start={hero.start} capital={st?.capital || 1e6} range={eqRange} at={hero.at} cash={hero.cash} />
+    <Hero name={hero.name} color={hero.color} hint={focus === "slow" ? "click any line or row to see its numbers" : "click Slow breakout to go back"} value={hero.value} start={hero.start} capital={st?.capital || 1e6} range={eqRange} at={hero.at} cash={hero.cash} />
     <div class="body" style="flex:none;overflow:visible;padding-bottom:2px">
       <table>
         <thead><tr><th>#</th><th style="text-align:left">BOOK</th><th>EQUITY</th><th>RETURN</th><th>FEES PAID</th><th>BEFORE FEES</th><th>TRADES</th></tr></thead>
         <tbody>
           {#each board as b, i (b.key)}
-            <tr><td class="dim">{i + 1}</td><td style="text-align:left"><span class="sw" style="background:var({b.color})"></span>{b.id}</td>
+            <tr class="pick" class:focus={b.key === focus} onclick={() => (focus = b.key)}><td class="dim">{i + 1}</td><td style="text-align:left"><span class="sw" style="background:var({b.color})"></span>{b.id}</td>
               {#if b.e == null}<td class="dim">—</td><td></td><td></td><td></td><td></td>
               {:else}
                 <td class="hi">{f(b.e, 0)}</td><td class={cl(b.r)}>{sg(b.r * 100)}%</td>

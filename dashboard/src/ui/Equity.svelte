@@ -3,7 +3,7 @@
   import { onMount } from "svelte";
   import { equity } from "../charts";
 
-  type Series = { values: number[]; color: string; name?: string };
+  type Series = { values: (number | null)[]; color: string; name?: string; key?: string; width?: number; opacity?: number };
   let { series = [], dates = [], opts }: { series: Series[]; dates: Date[]; opts: Record<string, any> } = $props();
   let svg: SVGSVGElement;
   let chart: { set: (s: Series[], d: Date[]) => void } | null = null;
