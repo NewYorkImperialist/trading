@@ -255,6 +255,24 @@ Net per contract = edge − PFOF − fees − hedge cost + inventory.
 
 ## 5. Rust `options_wholesale` module on the Fly machine (integration spec)
 
+**Status (2026-10-13): implemented** in `src/options_wholesale.rs` (book `citadel_opt`, MARKET MAKING → OPTIONS).
+Differences from the plan below:
+
+- Polls every 30 s per underlying with at least 4 s between requests, so there is no faster SPY/QQQ poll. Discovery
+  runs at the first poll of each session (expiries within 7 days, strikes ±6%, up to 3 pages), or again when spot
+  leaves the window, at most every 30 minutes.
+- State lives in the existing `data/mm_sim.sqlite` tables, not the engine SQLite. Positions and the previous marks
+  go in the one `mm_sim_state` row (so they survive restarts); hourly rows hold only totals.
+- Expiry is the session close from the XNYS calendar. Settlement happens at the close, with no 16:15 extension for
+  SPY/QQQ.
+- Quotes that come back without both sides keep the previous poll's quote, as `frames_from_recording` does.
+- The Rust port matches Python on `tests/fixtures/options_golden.json`. Pricing/greeks agree to a worst relative gap
+  of 4e-14. The snapshot pipeline (forward, smile fits, theo, greeks, fills, hedge, mark, ledger) agrees to 1e-7.
+- Measured live, read only (2026-10-13 04:57 ET, market closed):
+  - SPY discovery returned 988 contracts in one page; the window was 80 contracts. TSLA: 108 and 72.
+  - One poll step takes 0.4–1.1 ms.
+  - About 24 KB per underlying with no positions.
+
 **Placement.** A new task in the existing process, like the MM recorder. It needs no new machine and no scheduler. It runs only during the XNYS session (calendar already in the engine) plus 15 minutes for SPY/QQQ.
 
 **Polling and rate budget.** Basic allows 200 requests/min per key, and the IEX stream plus the engine's existing REST already share that key.

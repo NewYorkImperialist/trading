@@ -134,5 +134,24 @@ class AuctionRules(unittest.TestCase):
         self.assertEqual(W.auction(self.rng, +1, 2.0, 2.1, 2.05, .05, 1.2, False, 5)[0] in ("auction", "lost"), True)
 
 
+class Golden(unittest.TestCase):
+    """tests/fixtures/options_golden.json (the Rust port's reference, `cargo test options`) is what this code writes."""
+    def test_fixture_is_current(self):
+        import json, tempfile, types
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "g.json"
+            W.cmd_golden(types.SimpleNamespace(out=str(out)))
+            self.assertEqual(json.loads(out.read_text()), json.loads((ROOT / "tests/fixtures/options_golden.json").read_text()))
+
+    def test_snapshot_frame_forward_and_ledger(self):
+        import json
+        g = json.loads((ROOT / "tests/fixtures/options_golden.json").read_text())["pipeline"]
+        self.assertAlmostEqual(g["equity"], g["total"], places=6)                  # cash + positions at theo = ledger
+        fr = W.frame_from_snapshot(g["snapshots"][0], 660.0, g["polls"][0]["t"], g["texp"])
+        F = fr["F"][0]
+        self.assertTrue(all(abs(f - 660.0) < 2.0 for f in F))                      # carry is small over ~1 day
+        self.assertEqual(len(set(np.round(F[fr["exps"] == "2027-01-15"], 9))), 1)  # one forward per expiry
+
+
 if __name__ == "__main__":
     unittest.main()

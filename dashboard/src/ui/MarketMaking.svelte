@@ -82,8 +82,38 @@
   // stock bot's IEX quotes; wholesale.rs). ?desk=us|crypto overrides the remembered choice.
   const DESK_KEY = "tl-mm-desk";
   const qd = new URLSearchParams(location.search).get("desk");
-  let desk: "crypto" | "us" = $state(qd === "us" || qd === "crypto" ? qd : (() => { try { return localStorage.getItem(DESK_KEY) === "us" ? "us" : "crypto"; } catch { return "crypto"; } })());
-  function pickDesk(x: "crypto" | "us") { desk = x; try { localStorage.setItem(DESK_KEY, x); } catch { /* private window */ } }
+  type Desk = "crypto" | "us" | "opt";
+  const isDesk = (x: any): x is Desk => x === "us" || x === "crypto" || x === "opt";
+  let desk: Desk = $state(isDesk(qd) ? qd : (() => { try { const x = localStorage.getItem(DESK_KEY); return isDesk(x) ? x : "crypto"; } catch { return "crypto"; } })());
+  function pickDesk(x: Desk) { desk = x; try { localStorage.setItem(DESK_KEY, x); } catch { /* private window */ } }
+  // OPTIONS desk (server only, options_wholesale.rs): indicative option quotes for five underlyings during the session.
+  let hOpt = $derived(histSrc("citadel_opt", range).store);
+  let opt = $derived(($sumStore.data?.books?.citadel_opt ?? null) as any);
+  let optHist = $derived(desk === "opt" ? (($hOpt.data?.points || []) as [number, number][]).map(([t, v]) => ({ t, v })) : []);
+  let optScale = $state(new URLSearchParams(location.search).get("scale") === "real");
+  const usd0 = (x: number | null | undefined) => x == null || !isFinite(x) ? "—" : (x < 0 ? "−" : "") + "$" + Math.abs(x).toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const pc = (x: number | null | undefined, signed = false) => x == null || !isFinite(x) ? "—" : (signed && x > 0 ? "+" : x < 0 ? "−" : "") + "$" + Math.abs(x).toFixed(3);
+  const age = (s: number | null | undefined) => s == null || !isFinite(s) ? "—" : s < 120 ? Math.round(s) + "s" : s < 7200 ? Math.round(s / 60) + "m" : (s / 3600).toFixed(1) + "h";
+  // Attribution: what the P&L is made of (sums exactly to the total, see docs/options-wholesaler.md §3).
+  const ATTR: [string, (l: any) => number, string][] = [
+    ["EDGE", l => l.edge, "Edge at fill vs our theo: Σ −qty × (price − theo) × 100"],
+    ["Δ OPT+STK", l => l.opt_delta + l.stock, "Option delta × spot move plus the stock hedge × spot move (≈ 0 when hedged)"],
+    ["GAMMA", l => l.gamma, "½ Γ dS² on the option book: short options lose when the underlying moves"],
+    ["THETA", l => l.theta, "Time decay of the book (sequential revaluation at the old spot and vol)"],
+    ["VEGA", l => l.vega, "Smile changes on the book, sticky strike"],
+    ["RESID", l => l.residual, "Higher-order terms, new strikes and settlement at intrinsic"],
+    ["PFOF", l => l.pfof, "Payment for order flow, $0.41/contract (Robinhood 606 Jun 2026: 34.94¢ market, 41.73¢ marketable limit)"],
+    ["FEES", l => l.fees, "Cboe AIM contra $0.07 or lit $0.48, OCC $0.025, FINRA TAF and Section 31 on sales"],
+    ["HEDGE", l => l.hedge_cost, "Half a cent per share on stock hedges plus Section 31 on sales"]];
+  const ROUTES: [string, string, string][] = [["auction", "AUCTION", "var(--cit)"], ["lit", "LIT", "var(--label)"], ["decline", "DECLINE", "var(--dim)"], ["lost", "LOST", "var(--down)"], ["limit", "LIMIT", "#7a4fe8"]];
+  const ROUTE_TIP = "AUCTION: we stop the order in an exchange price-improvement auction (Cboe AIM / PIXL / PIP, 100 ms) and keep it, or 50% if a responder improves. LIT: penny-wide NBBO and ≤ 49 contracts, where the one-tick rule would give away the whole spread, so it trades on the lit book and our quote gets 25%. DECLINE: theo outside the touch. LOST: an improver beat our floor. LIMIT: the order adds vega or gamma past a limit.";
+  const DIFF_OPT = ["Indicative feed, not OPRA: Alpaca's free derivative of the real quotes; trades (and so the flow volume) are 15 minutes late",
+    "Customer orders are synthetic: sizes and sides from 2019–2021 retail data (Bryzgalova, Pavlova & Sikorskaya), contract mix from the real tape",
+    "No information content in the flow: retail orders don't know the next move", "Five underlyings, nearest 2 expiries, ±10 strikes, polled every 30 s",
+    "One quadratic smile per expiry (Black-76, European); no early exercise, events or term structure",
+    "Auction outcomes are rule-based (Cboe 5.37) plus an assumed improver rate; the real responders aren't visible",
+    "No multi-leg, index or 101+ contract orders; no marketing-fee rebates, break-up credits or capital charge",
+    "Expiring contracts settle at intrinsic in cash (really: exercise/assignment into stock)"];
   let hUs = $derived(histSrc("citadel_us", range).store);
   // REAL SCALE: our results multiplied up to Citadel's size (shares per day), next to Citadel's published figures.
   let usScale = $state(new URLSearchParams(location.search).get("scale") === "real");
@@ -427,8 +457,18 @@
   <div class="name">TRADING LAB</div>
   <div class="modes"><b data-mode="stocks">STOCKS</b><b data-mode="crypto">CRYPTO</b><b data-mode="mm">MARKET MAKING</b></div>
   <div class="mm-span" title="Which desk: the crypto book (Kraken BTC-USD) or the simulated US-stock wholesaler (IEX quotes)">
-    <button class:on={desk === "crypto"} onclick={() => pickDesk("crypto")}>CRYPTO · BTC-USD</button><button class:on={desk === "us"} onclick={() => pickDesk("us")}>US STOCKS</button></div>
-  {#if desk === "us"}
+    <button class:on={desk === "crypto"} onclick={() => pickDesk("crypto")}>CRYPTO · BTC-USD</button><button class:on={desk === "us"} onclick={() => pickDesk("us")}>US STOCKS</button><button class:on={desk === "opt"} onclick={() => pickDesk("opt")}>OPTIONS</button></div>
+  {#if desk === "opt"}
+    <div class="mm-rng" title="P&L chart range"><span>RANGE</span>{#each RANGES as r}<button class:on={range === r} onclick={() => (range = r)}>{r}</button>{/each}</div>
+    <div title="When the options desk started keeping history"><span>SINCE</span><b>{opt?.since ? `${et(new Date(opt.since)).date.slice(5)} ${et(new Date(opt.since)).hm}` : "—"}</b></div>
+    <div title="US market session (polls only while open)"><span>MKT</span><b class={opt?.live?.market_open ? "up" : "dim"}>{opt ? (opt.live.market_open ? "OPEN" : "CLOSED") : "—"}</b></div>
+    <div title="Alpaca's indicative options feed: a free derivative of OPRA, not the real NBBO; trades 15 minutes delayed (docs.alpaca.markets/docs/historical-option-data)"><b class="mm-ind">INDICATIVE</b></div>
+    <div title="Average of each underlying's median quote age (now − latestQuote.t) at its last poll"><span>QUOTE AGE</span><b class={(opt?.live?.quote_age_s ?? 0) > 60 ? "down" : ""}>{age(opt?.live?.quote_age_s)}</b></div>
+    <div title="This module's Alpaca requests in the last minute ÷ its cap (the key is shared with the live stock bot, 200/min in all). {opt?.live?.n429 ?? 0} rate-limit replies so far.{opt?.live?.backoff_s > 0 ? ` Paused ${Math.round(opt.live.backoff_s)} s.` : ''}"><span>REQ/MIN</span><b class={opt?.live?.status === "backoff" || opt?.live?.status === "auth" ? "down" : ""}>{opt ? `${opt.live.req_min}/${opt.live.req_cap}` : "—"}</b></div>
+    <div class="mm-span" title="OUR SIZE: the simulated desk as it runs. REAL SCALE: our results × k, k = Citadel's estimated retail marketable contracts per day ÷ ours.">
+      <button class:on={!optScale} onclick={() => (optScale = false)}>OUR SIZE</button><button class:on={optScale} onclick={() => (optScale = true)}>REAL SCALE</button></div>
+    <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>OPTIONS WHOLESALER</span></div>
+  {:else if desk === "us"}
     <div class="mm-rng" title="P&L chart range"><span>RANGE</span>{#each RANGES as r}<button class:on={range === r} onclick={() => (range = r)}>{r}</button>{/each}</div>
     <div title="When the stock wholesaler started keeping history"><span>SINCE</span><b>{us?.since ? `${et(new Date(us.since)).date.slice(5)} ${et(new Date(us.since)).hm}` : "—"}</b></div>
     <div title="US market session"><span>MKT</span><b class={us?.live?.market_open ? "up" : "dim"}>{us ? (us.live.market_open ? "OPEN" : "CLOSED") : "—"}</b></div>
@@ -461,13 +501,25 @@
   {/if}
   {/if}
   <div class="grow"></div>
-  {#if desk === "us"}
+  {#if desk === "opt"}
+    <div title="Last options poll (now: {et($now).hms} ET)"><span>POLL</span><b>{opt?.live?.last_poll ? et(new Date(opt.live.last_poll)).hms : "—"}</b></div>
+  {:else if desk === "us"}
     <div title="The desk's simulated clock (now: {et($now).hms} ET)"><span>DESK</span><b>{us?.live?.clock ? et(new Date(us.live.clock)).hms : "—"}</b></div>
   {:else}
     <div title="Time of the latest book update (now: {et($now).hms} ET)"><span>BOOK</span><b>{view.t ? et(new Date(view.t)).hms : "—"}</b></div>
   {/if}
 </div>
-{#if desk === "us"}
+{#if desk === "opt"}
+  {#if !opt}
+    <div class="mm-banner"><b>OPTIONS WHOLESALER NOT DEPLOYED YET</b> this release has no options desk · switch to CRYPTO · BTC-USD</div>
+  {:else if opt.live.status === "auth"}
+    <div class="mm-banner"><b>MARKET DATA REFUSED</b> options snapshots not authorised · retrying hourly</div>
+  {:else if opt.live.status === "backoff"}
+    <div class="mm-banner"><b>RATE LIMITED</b> shared key busy · options polls paused {Math.round(opt.live.backoff_s)} s · trading unaffected</div>
+  {:else if !opt.live.market_open}
+    <div class="mm-banner"><b>MARKET CLOSED</b> positions carry at theo · expiries settled · resumes at the open</div>
+  {/if}
+{:else if desk === "us"}
   {#if !us}
     <div class="mm-banner"><b>US WHOLESALER NOT DEPLOYED YET</b> this release has no stock wholesaler · switch to CRYPTO · BTC-USD</div>
   {:else if !us.live.market_open}
@@ -481,7 +533,91 @@
   <div class="mm-banner"><b>BOOK STALE</b> no update in the last few seconds · simulators paused</div>
 {/if}
 
-{#if desk === "us"}
+{#if desk === "opt"}
+<div class="mm-main mm-us mm-opt">
+  <section class="mm-p">
+    <h2 class="mm-h2" title="Per underlying, all time. Δ/vega/gamma are the live book's.">UNDERLYINGS<span class="r">NEAREST 2 EXPIRIES · ±10 STRIKES</span></h2>
+    <div class="mm-und">
+      <div class="hd"><span>UND</span><span>SPOT</span><span title="Contracts traded, all time">CTS</span><span title="Edge vs theo per contract">EDGE/CT</span><span title="Net P&L per contract">NET/CT</span><span>P&L</span><span title="ATM implied vol of the nearest expiry (our smile)">ATM IV</span><span title="Median quote age at the last poll">AGE</span></div>
+      {#each opt?.unders ?? [] as x (x.u)}
+        <div title="{x.n} contracts tracked · expiries {(x.exps || []).join(', ') || '—'} · {n0(x.orders)} orders · open {n0(x.open)} contracts"><span class="hi">{x.u}</span><span>{x.spot ? usd(x.spot, 2) : "—"}</span><span>{n0(x.contracts)}</span>
+          <span>{pc(x.edge_pc)}</span><span class={tone(x.net_pc)}>{pc(x.net_pc, true)}</span><span class={tone(x.pnl)}>{usd0(x.pnl)}</span><span>{x.atm_iv == null ? "—" : (x.atm_iv * 100).toFixed(1) + "%"}</span><span class={(x.quote_age_s ?? 0) > 60 ? "down" : "dim"}>{age(x.quote_age_s)}</span></div>
+      {:else}
+        <div><span class="dim">no polls yet</span></div>
+      {/each}
+    </div>
+    <h2 class="mm-h2" title="Net greeks per underlying against the desk's limits (vega $250k per vol point, gamma $2M per 1% move; both assumptions). Δ is hedged with the stock once past 100 shares.">RISK<span class="r">Δ $ · VEGA $/PT · GAMMA $/1%</span></h2>
+    <div class="mm-risk">
+      {#each opt?.unders ?? [] as x (x.u)}
+        <div title="{x.u}: Δ {n0(x.delta_sh)} sh ({usd0(x.delta_usd)}) · vega {usd0(x.vega)}/pt ({Math.round(x.vega_util * 100)}% of limit) · gamma {usd0(x.gamma)}/1% ({Math.round(x.gamma_util * 100)}%)">
+          <span class="hi">{x.u}</span><span>{usd0(x.delta_usd)}</span><span>{usd0(x.vega)}</span><span class="g"><b style="width:{Math.min(1, x.vega_util) * 100}%;background:{x.vega_util > .8 ? 'var(--down)' : x.vega_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></span>
+          <span>{usd0(x.gamma)}</span><span class="g"><b style="width:{Math.min(1, x.gamma_util) * 100}%;background:{x.gamma_util > .8 ? 'var(--down)' : x.gamma_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></span></div>
+      {/each}
+      {#if opt}<div class="tot" title="All underlyings"><span>ALL</span><span>{usd0(opt.risk.delta_usd)}</span><span>{usd0(opt.risk.vega)}</span><span></span><span>{usd0(opt.risk.gamma)}</span><span></span></div>{/if}
+    </div>
+  </section>
+  {#if opt}{@const a = opt.all}{@const L = opt.live}{@const R = opt.real}{@const mx = Math.max(1e-9, ...ATTR.map(([, f]) => Math.abs(f(a.ledger))))}
+  {@const rt = a.routes}{@const tot = Math.max(1, ROUTES.reduce((s, [k]) => s + (rt[k] ?? 0), 0))}
+  <section class="mm-mode">
+    <h2 class="mm-h2" title="A retail options wholesaler: brokers send marketable option orders and get paid PFOF; options can't be internalized, so we stop each order in an exchange price-improvement auction (or trade it on the lit book), keep the edge vs our smile theo, and delta-hedge with the stock. Quotes are real (indicative); customer orders are simulated."><i style="background:var(--cit)"></i>CITADEL · OPTIONS<span class="r">SPY QQQ AAPL NVDA TSLA · AUCTION / LIT</span></h2>
+    {#if optScale && R}
+    <div class="mm-pnl"><b class={(R.pnl_day ?? 0) >= 0 ? "up" : "down"} title="Our average P&L per session × k">{R.pnl_day == null ? "—" : sgn(R.pnl_day)}</b><span>P&L / DAY · REAL SCALE</span>
+      <span class="pace" title="k = {abbr(R.real_contracts_day, false)} contracts/day ÷ {opt.contracts_day == null ? '—' : n0(opt.contracts_day)} ours · {R.src}"><span>k</span> <b>{R.k == null ? "—" : "×" + abbr(R.k, false)}</b> · {abbr(R.real_contracts_day, false)} CTS/DAY</span></div>
+    {:else}
+    <div class="mm-pnl"><b class={a.pnl >= 0 ? "up" : "down"}>{money(a.pnl)}</b><span>ALL-TIME P&L</span>
+      <span class="pace" title="This session (or the last one) and today since midnight ET"><span>SESSION</span> <b class={tone(L.session_pnl)}>{money(L.session_pnl)}</b> · <span>TODAY</span> <b class={tone(opt.today.pnl)}>{money(opt.today.pnl)}</b></span></div>
+    {/if}
+    <div class="mm-chart"><canvas use:chart={{ hist: optHist, v: $sumStore.at }}></canvas></div>
+    <div class="mm-stats">
+      <div title="Contracts we traded per session (all time ÷ sessions)"><span>CONTRACTS / DAY</span><b>{opt.contracts_day == null ? "—" : n0(opt.contracts_day)}</b></div>
+      <div title="Contracts traded, all time (auction fills count our allocation)"><span>CONTRACTS</span><b>{n0(a.contracts)}</b></div>
+      <div title="Customer orders received"><span>ORDERS</span><b>{n0(a.orders)}</b></div>
+      <div title="Today: contracts traded since midnight ET"><span>TODAY CTS</span><b>{n0(opt.today.contracts)}</b></div>
+      <div title="Edge captured vs theo, per contract"><span>EDGE / CT</span><b class={tone(a.edge_pc)}>{pc(a.edge_pc, true)}</b></div>
+      <div title="Payment for order flow per contract traded (auctions pay on the whole order)"><span>PFOF / CT</span><b class="down">{pc(a.pfof_pc)}</b></div>
+      <div title="Exchange, OCC, TAF and Section 31 fees per contract"><span>FEES / CT</span><b class="down">{pc(a.fees_pc)}</b></div>
+      <div title="Stock hedging cost per contract"><span>HEDGE / CT</span><b class="down">{pc(a.hedge_pc)}</b></div>
+      <div title="Inventory P&L per contract: Δ, gamma, theta, vega and residual"><span>INV / CT</span><b class={tone(a.inv_pc)}>{pc(a.inv_pc, true)}</b></div>
+      <div title="Net P&L per contract = edge − PFOF − fees − hedge + inventory"><span>NET / CT</span><b class={tone(a.net_pc)}>{pc(a.net_pc, true)}</b></div>
+      <div title="Share of our auctions where an outside responder improved on our stop and we kept 50% (Phlx PIXL: 11–23%, SEC 34-105854)"><span>AUCT IMPROVED</span><b>{a.improved_share == null ? "—" : (a.improved_share * 100).toFixed(1) + "%"}</b></div>
+      <div title="Average P&L per session since history began"><span>P&L / DAY</span><b class={tone(opt.pace_day)}>{opt.pace_day == null ? "—" : money(opt.pace_day)}</b></div>
+    </div>
+    <h2 class="mm-h2" title="Where the all-time P&L comes from; the parts sum exactly to the total">ATTRIBUTION<span class="r">ALL TIME</span></h2>
+    <div class="mm-attr">
+      {#each ATTR as [label, f, tip]}{@const val = f(a.ledger)}
+        <div title={tip}><span>{label}</span><span class="bar"><b class={val >= 0 ? "pos" : "neg"} style="width:{Math.abs(val) / mx * 50}%"></b></span><b class={tone(val)}>{money(val)}</b></div>
+      {/each}
+    </div>
+  </section>
+  <section class="mm-mode">
+    <h2 class="mm-h2" title={ROUTE_TIP}>ROUTING<span class="r">ORDERS · ALL TIME</span></h2>
+    <div class="mm-route" title={ROUTE_TIP}>{#each ROUTES as [k, label, c]}{#if rt[k] > 0}<b style="width:{rt[k] / tot * 100}%;background:{c}" title="{label}: {n0(rt[k])} orders ({(rt[k] / tot * 100).toFixed(1)}%)"></b>{/if}{/each}</div>
+    <div class="mm-rleg">{#each ROUTES as [k, label, c]}<span title="{n0(rt[k] ?? 0)} orders"><i style="background:{c}"></i>{label} {((rt[k] ?? 0) / tot * 100).toFixed(1)}%</span>{/each}</div>
+    <h2 class="mm-h2" title="Rate budget and data health: the Alpaca key is shared with the live stock bot (200 req/min in all); this module keeps ≥ 4 s between its requests and pauses on 429.">DATA<span class="r">INDICATIVE FEED</span></h2>
+    <div class="mm-stats">
+      <div title="Requests in the last minute ÷ this module's cap"><span>REQ / MIN</span><b>{L.req_min} / {L.req_cap}</b></div>
+      <div title="All requests since start"><span>REQUESTS</span><b>{n0(L.requests)}</b></div>
+      <div title="Rate-limit replies (429) since start"><span>429s</span><b class={L.n429 ? "down" : ""}>{n0(L.n429)}</b></div>
+      <div title={L.last_error ?? "no errors"}><span>ERRORS</span><b class={L.errors ? "down" : ""}>{n0(L.errors)}</b></div>
+      <div title="Underlyings are polled every {L.poll_s} s"><span>STATUS</span><b class={L.status === "ok" ? "up" : L.status === "idle" ? "dim" : "down"}>{(L.status || "—").toUpperCase()}</b></div>
+      <div title="Approximate memory held by the options book"><span>MEM</span><b>{L.mem_kb.toFixed(0)} KB</b></div>
+    </div>
+    <h2 class="mm-h2">BLOTTER<span class="r">NEWEST FIRST · OUR SIDE</span></h2>
+    <div class="mm-blot mm-oblot">
+      <div class="hd"><span>TIME</span><span>CONTRACT</span><span>SIDE</span><span>QTY</span><span>PX</span><span title="Edge vs theo, $ per contract">EDGE</span><span>ROUTE</span></div>
+      {#each opt.fills ?? [] as f}
+        <div title="theo {f.theo.toFixed(3)}{f.improved ? ' · improved by a responder, we kept 50%' : ''}"><span class="dim">{hms(f.t)}</span><span class="hi">{f.sym}</span><span class={f.side === "BUY" ? "up" : "down"}>{f.side}</span>
+          <span>{f.qty % 1 ? f.qty.toFixed(2) : f.qty}</span><span>{f.px.toFixed(2)}</span><span class={tone((f.side === "BUY" ? f.theo - f.px : f.px - f.theo))}>{((f.side === "BUY" ? f.theo - f.px : f.px - f.theo) * 100).toFixed(1)}</span>
+          <span style="color:{f.route === 'auction' ? 'var(--cit)' : 'var(--label)'}">{f.route.toUpperCase()}{f.improved ? "½" : ""}</span></div>
+      {/each}
+    </div>
+  </section>
+  {:else}
+  <section class="mm-mode"><div class="mm-pnl"><span>waiting for the server options desk…</span></div></section>
+  <section class="mm-mode"></section>
+  {/if}
+</div>
+{:else if desk === "us"}
 <div class="mm-main mm-us">
   <section class="mm-p">
     <h2 class="mm-h2" title="All-time per name, most shares first">BY SYMBOL<span class="r">ALL TIME · {us?.symbols?.length ?? 0} NAMES</span></h2>
@@ -632,13 +768,15 @@
 {/if}
 
 <div class="mm-status">
-  {#if desk === "us"}<div>PI = price improvement · E/Q = effective ÷ quoted spread · CITADEL fills off-exchange</div>
+  {#if desk === "opt"}<div>Δ delta · vega $/vol pt · gamma $ per 1% move · theo = our smile, Black-76</div>
+  {:else if desk === "us"}<div>PI = price improvement · E/Q = effective ÷ quoted spread · CITADEL fills off-exchange</div>
   {:else}<div>F FANTASY · R REALISTIC quote · CITADEL fills off-exchange</div>{/if}
   <div>1bp = 0.01%</div>
-  {#if desk === "us"}<div title="Real IEX quotes and prints; the NBBO is approximated (IEX only)">QUOTES IEX · NBBO PROXY</div>
+  {#if desk === "opt"}<div title="Alpaca indicative option snapshots every 30 s; spot from the stock bot's IEX stream">QUOTES INDICATIVE · SPOT IEX</div>
+  {:else if desk === "us"}<div title="Real IEX quotes and prints; the NBBO is approximated (IEX only)">QUOTES IEX · NBBO PROXY</div>
   {:else}<div title="Book snapshots arrive about once a second; trades carry exchange timestamps. Sub-second latencies are approximate.">BOOK ~1/s · TRADES EXCH-TS</div>{/if}
   <div class="info"><button onclick={() => (info = !info)} title="What's still different from real Citadel">ⓘ vs real Citadel</button>
-    {#if info}<div class="pop"><b>STILL DIFFERENT FROM REAL CITADEL{desk === "us" ? " · US STOCKS" : " · CRYPTO"}</b>{#each desk === "us" ? DIFF_US : DIFF as d}<span>· {d}</span>{/each}</div>{/if}</div>
+    {#if info}<div class="pop"><b>STILL DIFFERENT FROM REAL CITADEL{desk === "opt" ? " · OPTIONS" : desk === "us" ? " · US STOCKS" : " · CRYPTO"}</b>{#each desk === "opt" ? DIFF_OPT : desk === "us" ? DIFF_US : DIFF as d}<span>· {d}</span>{/each}</div>{/if}</div>
   <div class="grow"></div>
   <div>SIMULATED ONLY · NO ORDERS</div>
 </div>

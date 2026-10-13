@@ -24,6 +24,7 @@ mod calendar;
 mod intraday;
 mod mm;
 mod mmsim;
+mod options_wholesale;
 mod stream;
 mod wholesale;
 const PAPER: &str = "https://paper-api.alpaca.markets";
@@ -1298,6 +1299,9 @@ async fn main() -> Result<()> {
             stream::spawn(a.feed.clone(), a.cfg.universe.clone(), (k, sec));
             // Simulated retail wholesaler (MARKET MAKING → US STOCKS) on the same stream's ticks; no orders.
             wholesale::start(a.feed.clone(), a.cfg.universe.iter().take(stream::MAX_SYMBOLS).cloned().collect());
+            // Simulated retail options wholesaler (MARKET MAKING → OPTIONS): indicative option quotes, ≤ 15 req/min of
+            // the shared key, spot read from the same stream; no orders, isolated from the trading loop.
+            options_wholesale::start(a.feed.clone());
         }
     }
     let worker = a.clone();

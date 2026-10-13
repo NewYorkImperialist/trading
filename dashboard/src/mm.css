@@ -123,6 +123,34 @@ body.mmode .up { color: var(--up); } body.mmode .down { color: var(--down); } bo
 .mm-stats.mm-scale { border-top: 1px solid var(--label); }
 .mm-stats.mm-scale span { color: var(--label); }
 @media (max-width: 1100px) { .mm-main.mm-us { grid-template-columns: 1fr; } .mm-sym { height: 360px; flex: none; } }
+/* OPTIONS desk: underlyings table, risk vs limits, attribution bars, routing split, blotter */
+.mm-ind { color: #000 !important; background: var(--label); padding: 0 4px; font-weight: 600; font-size: .85em; }
+.mm-und { flex: none; padding-bottom: 4px; border-bottom: 1px solid var(--grid); }
+.mm-und div { display: grid; grid-template-columns: 6ch 1fr 1fr 8ch 8ch 1fr 7ch 5ch; gap: 6px; padding: 0 10px; height: 17px; align-items: center; white-space: nowrap; }
+.mm-und div span:nth-child(n+2) { text-align: right; }
+.mm-und .hd, .mm-risk .hd { color: var(--dim); border-bottom: 1px solid var(--rule); background: var(--bar); height: 18px; }
+.mm-risk { flex: 1; min-height: 0; padding: 2px 0; }
+.mm-risk div { display: grid; grid-template-columns: 6ch 1fr 1fr 60px 1fr 60px; gap: 6px; padding: 0 10px; height: 18px; align-items: center; white-space: nowrap; }
+.mm-risk div span:nth-child(2), .mm-risk div span:nth-child(3), .mm-risk div span:nth-child(5) { text-align: right; }
+.mm-risk .g { position: relative; height: 5px; background: var(--grid); }
+.mm-risk .g b { position: absolute; top: 0; bottom: 0; left: 0; }
+.mm-risk .tot { border-top: 1px solid var(--grid); color: var(--dim); }
+.mm-attr { flex: 1; min-height: 0; padding: 4px 10px; }
+.mm-attr div { display: grid; grid-template-columns: 10ch 1fr 12ch; gap: 8px; height: 18px; align-items: center; cursor: help; }
+.mm-attr div > span:first-child { color: var(--dim); }
+.mm-attr div > b { text-align: right; font-weight: 500; color: var(--hi); } .mm-attr div > b.up { color: var(--up); } .mm-attr div > b.down { color: var(--down); }
+.mm-attr .bar { position: relative; height: 8px; border-left: 1px solid transparent; }
+.mm-attr .bar::before { content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; border-left: 1px solid var(--rule); }
+.mm-attr .bar b { position: absolute; top: 0; bottom: 0; }
+.mm-attr .bar b.pos { left: 50%; background: var(--up); opacity: .75; } .mm-attr .bar b.neg { right: 50%; background: var(--down); opacity: .75; }
+.mm-route { display: flex; height: 10px; margin: 6px 10px 2px; background: var(--grid); cursor: help; }
+.mm-route b { display: block; height: 100%; }
+.mm-rleg { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 10px 6px; color: var(--dim); border-bottom: 1px solid var(--grid); }
+.mm-rleg i { display: inline-block; width: 8px; height: 8px; margin-right: 4px; }
+.mm-blot.mm-oblot div { grid-template-columns: 11ch 19ch 4.5ch 1fr 7ch 6ch 9ch; }
+.mm-blot.mm-oblot div span:nth-child(n+4):nth-child(-n+6) { text-align: right; }
+.mm-blot.mm-oblot div span:nth-child(3) { text-align: left; }
+
 /* FLOW SHARE (brokers' routers split flow among us and three rivals) and the WHOLESALERS scorecard */
 .mm-flow, .mm-riv { flex: none; padding: 2px 0 4px; border-bottom: 1px solid var(--grid); }
 .mm-flow div { display: grid; grid-template-columns: 1fr repeat(4, 10ch) 50px; gap: 4px; padding: 0 10px; height: 17px; align-items: center; white-space: nowrap; }

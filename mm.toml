@@ -20,3 +20,7 @@ sim = true
 # Simulated US-stock retail wholesaler (MARKET MAKING → US STOCKS, src/wholesale.rs): synthetic customer orders on the
 # stock bot's live IEX quotes during market hours, history in the same data/mm_sim.sqlite. Simulated only.
 us_sim = true
+# Simulated retail OPTIONS wholesaler (MARKET MAKING → OPTIONS, src/options_wholesale.rs): Alpaca indicative option
+# snapshots for SPY QQQ AAPL NVDA TSLA every 30 s during market hours (≤ 15 req/min of the shared stock key), synthetic
+# retail flow, auction/lit routing, delta hedging; history in the same data/mm_sim.sqlite. Simulated only.
+options_sim = true
