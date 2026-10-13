@@ -3,6 +3,14 @@
 products = ["BTC-USD"]
 out = "/app/var"
 keep_days = 21
-max_gb = 1.5
+# Total cap across everything below. The Fly volume is 1 GB (also holds data/ and models/), so stay well under it.
+max_gb = 0.8
 enabled = true
 source = "kraken"
+# Every websocket book update (L2 deltas) + trades, for queue/latency research (Citadel-mode speed slider).
+# Measured 2026-10-12 evening: depth 10 ≈ 94 msgs/s ≈ 176 MB/day; depth 25 ≈ 150 msgs/s ≈ 257 MB/day.
+# Written to <out>/mm/BTC-USD-l2/; kept for l2_keep_days or l2_max_gb, whichever is hit first (~2–3 days).
+l2 = true
+l2_depth = 10
+l2_keep_days = 3
+l2_max_gb = 0.5

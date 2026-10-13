@@ -3,10 +3,19 @@
 //   <out>/mm/<product>/<YYYY-MM-DD>/<HH>.jsonl.gz, one gzip member appended per minute
 //   {"k":"b","t":<ms>,"b":[["px","sz"],...],"a":[["px","sz"],...]}   book snapshot
 //   {"k":"t","t":<ms>,"p":"px","s":"sz","side":"buy"|"sell","id":<trade id>}   trade (taker side)
+// With `l2` on (default), every Kraken websocket book update is also recorded, for queue/latency research, under
+// a sibling product dir <out>/mm/<product>-l2/<YYYY-MM-DD>/<HH>.jsonl.gz (hour by our receive time):
+//   {"k":"s","r":<recv µs>,"b":[["px","qty","kraken ts"],...],"a":[...]}            book snapshot (each (re)connect)
+//   {"k":"d","r":<recv µs>,"b":[...],"a":[...],"c":"<crc32>"}                       delta; qty "0.00000000" removes
+//                                                                                     a level; a 4th "r" = republish
+//   {"k":"t","t":<kraken ms>,"r":<recv µs>,"p":"px","s":"sz","side":"buy"|"sell","id":null}   trade (taker side)
+// Kraken's v1 websocket is used because it sends prices, sizes and timestamps as strings (exact, as on the wire).
 // Runs as an independent task: network or disk errors back off and are reported in /api/mm/status, never
 // touching the trading workers. Kraken is the default source because Coinbase's REST book has no top-N depth
 // (level=2 returns the whole book, ~1 MB per request), as found when building the Python recorder.
 use axum::{routing::get, Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
 use chrono::{TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +31,7 @@ const UA: &str = "trading-lab-mm-recorder/1.0 (research; public market data only
 const KRAKEN: &str = "https://api.kraken.com/0/public";
 const COINBASE: &str = "https://api.exchange.coinbase.com";
 const LEVELS: usize = 10;
+const KRAKEN_WS: &str = "wss://ws.kraken.com";
 
 fn default_source() -> String {
     "kraken".into()
@@ -34,6 +44,15 @@ fn default_trade_every() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_l2_depth() -> u32 {
+    10
+}
+fn default_l2_keep() -> i64 {
+    3
+}
+fn default_l2_max_gb() -> f64 {
+    0.5
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -52,6 +71,17 @@ pub struct MmConfig {
     pub interval_ms: u64,
     #[serde(default = "default_trade_every")]
     pub trade_every: u64,
+    /// Record every websocket book update (Kraken only) next to the 1-second snapshots.
+    #[serde(default = "default_true")]
+    pub l2: bool,
+    /// Kraken book depth for the L2 stream: 10, 25, 100, 500 or 1000.
+    #[serde(default = "default_l2_depth")]
+    pub l2_depth: u32,
+    /// L2 data is large (~180 MB/day at depth 10), so it has its own, shorter retention inside max_gb.
+    #[serde(default = "default_l2_keep")]
+    pub l2_keep_days: i64,
+    #[serde(default = "default_l2_max_gb")]
+    pub l2_max_gb: f64,
 }
 fn default_keep() -> i64 {
     21
@@ -73,6 +103,10 @@ struct Status {
     consecutive_errors: u64,
     last_error: Option<String>,
     pruned: u64,
+    l2_connected: bool,
+    l2_messages_today: u64,
+    l2_reconnects: u64,
+    l2_last_error: Option<String>,
 }
 
 type Shared = Arc<Mutex<Status>>;
@@ -261,10 +295,21 @@ impl Store {
     }
 }
 
+fn is_l2(product_dir: &str) -> bool {
+    product_dir.ends_with("-l2")
+}
+
 fn hour_files(root: &Path) -> Vec<PathBuf> {
+    hour_files_where(root, |_| true)
+}
+
+fn hour_files_where(root: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = vec![];
     let Ok(products) = std::fs::read_dir(root.join("mm")) else { return out };
     for p in products.flatten() {
+        if !keep(&p.file_name().to_string_lossy()) {
+            continue;
+        }
         let Ok(days) = std::fs::read_dir(p.path()) else { continue };
         for d in days.flatten() {
             let Ok(files) = std::fs::read_dir(d.path()) else { continue };
@@ -282,10 +327,20 @@ fn hour_files(root: &Path) -> Vec<PathBuf> {
 
 /// Delete date dirs older than keep_days, then the oldest hour files until the total fits max_bytes.
 pub fn prune(root: &Path, keep_days: i64, max_bytes: u64, today: chrono::NaiveDate) -> u64 {
+    prune_where(root, keep_days, max_bytes, today, |_| true)
+}
+
+/// Prune: the L2 dirs first under their own limits, then everything under the overall limits.
+pub fn prune_all(root: &Path, cfg: &MmConfig, today: chrono::NaiveDate) -> u64 {
+    let gb = |g: f64| (g * 1024f64.powi(3)) as u64;
+    prune_where(root, cfg.l2_keep_days, gb(cfg.l2_max_gb), today, is_l2) + prune(root, cfg.keep_days, gb(cfg.max_gb), today)
+}
+
+fn prune_where(root: &Path, keep_days: i64, max_bytes: u64, today: chrono::NaiveDate, keep: fn(&str) -> bool) -> u64 {
     let mut removed = 0;
     let cutoff = today - chrono::Duration::days(keep_days);
     if let Ok(products) = std::fs::read_dir(root.join("mm")) {
-        for p in products.flatten() {
+        for p in products.flatten().filter(|p| keep(&p.file_name().to_string_lossy())) {
             if let Ok(days) = std::fs::read_dir(p.path()) {
                 for d in days.flatten() {
                     let name = d.file_name().to_string_lossy().to_string();
@@ -296,7 +351,7 @@ pub fn prune(root: &Path, keep_days: i64, max_bytes: u64, today: chrono::NaiveDa
             }
         }
     }
-    let files = hour_files(root);
+    let files = hour_files_where(root, keep);
     let mut total: u64 = files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
     for f in &files {
         if total <= max_bytes {
@@ -324,6 +379,120 @@ fn dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+
+// ---------- L2 websocket (every book update) ----------
+
+pub fn kraken_ws_pair(product: &str) -> String {
+    let (base, quote) = product.split_once('-').unwrap_or((product, "USD"));
+    format!("{}/{}", if base == "BTC" { "XBT" } else { base }, quote)
+}
+
+/// Turn one Kraken v1 websocket message into recorder lines. Event/heartbeat messages give nothing.
+/// Book messages are `[chan, {"as"/"bs"}, name, pair]` (snapshot) or `[chan, {"a"}, {"b","c"}?, name, pair]` (update).
+pub fn l2_lines(raw: &str, recv_us: i64) -> Vec<String> {
+    let Ok(Value::Array(m)) = serde_json::from_str::<Value>(raw) else { return vec![] };
+    let name = m.iter().rev().nth(1).and_then(|v| v.as_str()).unwrap_or("");
+    let side = |k: &str| -> Value { m.iter().filter_map(|x| x.get(k)).flat_map(|v| v.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>().into() };
+    if name.starts_with("book") {
+        if m.iter().any(|x| x.get("as").is_some() || x.get("bs").is_some()) {
+            return vec![format!(r#"{{"k":"s","r":{recv_us},"b":{},"a":{}}}"#, side("bs"), side("as"))];
+        }
+        let crc = m.iter().find_map(|x| x.get("c").and_then(|c| c.as_str())).unwrap_or("");
+        return vec![format!(r#"{{"k":"d","r":{recv_us},"b":{},"a":{},"c":{}}}"#, side("b"), side("a"), Value::from(crc))];
+    }
+    if name == "trade" {
+        let rows = m.get(1).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        return rows
+            .iter()
+            .map(|x| {
+                let ms = text(&x[2]).and_then(|s| s.parse::<f64>().ok()).map(|f| (f * 1000.) as i64).unwrap_or(recv_us / 1000);
+                let t = trade_line(ms, &text(&x[0]).unwrap_or_default(), &text(&x[1]).unwrap_or_default(), if x[3] == "b" { "buy" } else { "sell" }, None);
+                // Insert our receive time after the exchange time.
+                t.replacen(&format!(r#""t":{ms},"#), &format!(r#""t":{ms},"r":{recv_us},"#), 1)
+            })
+            .collect();
+    }
+    vec![]
+}
+
+fn now_us() -> i64 {
+    Utc::now().timestamp_micros()
+}
+
+async fn l2_session(product: &str, depth: u32, store: &mut Store, st: &Shared) -> Result<(), String> {
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(KRAKEN_WS))
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect: {e}"))?;
+    let pair = kraken_ws_pair(product);
+    for sub in [json!({"name":"book","depth":depth}), json!({"name":"trade"})] {
+        ws.send(Message::text(json!({"event":"subscribe","pair":[pair],"subscription":sub}).to_string())).await.map_err(|e| format!("send: {e}"))?;
+    }
+    st.lock().unwrap().l2_connected = true;
+    let mut last_flush = Instant::now();
+    loop {
+        // Kraken sends a heartbeat every second when quiet; 30 s of silence means a dead link.
+        let next = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.map_err(|_| "silent for 30s".to_string())?;
+        let msg = next.ok_or("closed")?.map_err(|e| format!("read: {e}"))?;
+        let text = match msg {
+            Message::Text(t) => t.to_string(),
+            Message::Ping(p) => {
+                ws.send(Message::Pong(p)).await.map_err(|e| format!("send: {e}"))?;
+                continue;
+            }
+            Message::Close(_) => return Err("closed by server".into()),
+            _ => continue,
+        };
+        if text.contains(r#""status":"error""#) {
+            return Err(format!("kraken: {text}"));
+        }
+        let recv = now_us();
+        let lines = l2_lines(&text, recv);
+        if !lines.is_empty() {
+            let n = lines.len() as u64;
+            for l in lines {
+                store.add(recv / 1000, l).map_err(|e| format!("disk: {e}"))?;
+            }
+            let mut s = st.lock().unwrap();
+            let today = Utc::now().format("%Y-%m-%d").to_string();
+            if s.day != today {
+                s.day = today;
+                s.books_today = 0;
+                s.trades_today = 0;
+                s.l2_messages_today = 0;
+            }
+            s.l2_messages_today += n;
+        }
+        if last_flush.elapsed() >= Duration::from_secs(60) {
+            store.flush().map_err(|e| format!("flush: {e}"))?;
+            last_flush = Instant::now();
+        }
+    }
+}
+
+/// Keep an L2 websocket session open for `product`, reconnecting with backoff; never touches the trading workers.
+async fn run_l2(product: String, depth: u32, root: PathBuf, st: Shared) {
+    let mut store = Store::new(&root, &format!("{product}-l2"));
+    let mut fails = 0u32;
+    loop {
+        let t0 = Instant::now();
+        let err = l2_session(&product, depth, &mut store, &st).await.err().unwrap_or_default();
+        let _ = store.flush();
+        {
+            let mut s = st.lock().unwrap();
+            s.l2_connected = false;
+            s.l2_reconnects += 1;
+            s.l2_last_error = Some(format!("{} {product}: {err}", Utc::now().to_rfc3339()));
+        }
+        // A session that ran for a while resets the backoff.
+        fails = if t0.elapsed() > Duration::from_secs(300) { 1 } else { fails + 1 };
+        if fails <= 1 || fails % 10 == 0 {
+            println!("mm recorder: {product} L2 stream ended ({err}); reconnecting");
+        }
+        tokio::time::sleep(Duration::from_secs(2u64.pow(fails.min(6)).min(60))).await;
+    }
+}
+
 // ---------- loop ----------
 
 async fn run(cfg: MmConfig, root: PathBuf, st: Shared) {
@@ -338,8 +507,7 @@ async fn run(cfg: MmConfig, root: PathBuf, st: Shared) {
         .map(|p| Source { product: p.to_uppercase(), kind: cfg.source.clone(), since: None, last_id: None })
         .collect();
     let mut stores: Vec<Store> = sources.iter().map(|s| Store::new(&root, &s.product)).collect();
-    let max_bytes = (cfg.max_gb * 1024f64.powi(3)) as u64;
-    let pruned = prune(&root, cfg.keep_days, max_bytes, Utc::now().date_naive());
+    let pruned = prune_all(&root, &cfg, Utc::now().date_naive());
     st.lock().unwrap().pruned += pruned;
     println!("mm recorder: {:?} from {} to {}; pruned {pruned} on start", cfg.products, cfg.source, root.join("mm").display());
     let (mut last_flush, mut last_prune) = (Instant::now(), Instant::now());
@@ -404,7 +572,7 @@ async fn run(cfg: MmConfig, root: PathBuf, st: Shared) {
             last_flush = Instant::now();
         }
         if last_prune.elapsed() >= Duration::from_secs(600) {
-            let n = prune(&root, cfg.keep_days, max_bytes, Utc::now().date_naive());
+            let n = prune_all(&root, &cfg, Utc::now().date_naive());
             st.lock().unwrap().pruned += n;
             last_prune = Instant::now();
         }
@@ -435,6 +603,11 @@ pub fn start() -> Option<Router> {
     let root = PathBuf::from(std::env::var("MM_OUT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.out.clone()));
     let st: Shared = Arc::new(Mutex::new(Status { started: Utc::now().to_rfc3339(), ..Default::default() }));
     tokio::spawn(run(cfg.clone(), root.clone(), st.clone()));
+    if cfg.l2 && cfg.source == "kraken" {
+        for p in &cfg.products {
+            tokio::spawn(run_l2(p.to_uppercase(), cfg.l2_depth, root.clone(), st.clone()));
+        }
+    }
     let status = move || {
         let st = st.clone();
         let cfg = cfg.clone();
@@ -442,6 +615,7 @@ pub fn start() -> Option<Router> {
         async move {
             let today = Utc::now().format("%Y-%m-%d").to_string();
             let bytes_today: u64 = cfg.products.iter().map(|p| dir_size(&root.join("mm").join(p.to_uppercase()).join(&today))).sum();
+            let l2_bytes_today: u64 = cfg.products.iter().map(|p| dir_size(&root.join("mm").join(format!("{}-l2", p.to_uppercase())).join(&today))).sum();
             let total: u64 = hour_files(&root).iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
             let s = st.lock().unwrap();
             Json(json!({
@@ -451,6 +625,10 @@ pub fn start() -> Option<Router> {
                 "bytes_today": bytes_today, "total_bytes": total, "max_bytes": (cfg.max_gb * 1024f64.powi(3)) as u64,
                 "keep_days": cfg.keep_days, "last_write": s.last_write, "errors": s.errors,
                 "consecutive_errors": s.consecutive_errors, "last_error": s.last_error, "pruned": s.pruned,
+                "l2": {"enabled": cfg.l2 && cfg.source == "kraken", "depth": cfg.l2_depth, "keep_days": cfg.l2_keep_days,
+                    "max_bytes": (cfg.l2_max_gb * 1024f64.powi(3)) as u64, "connected": s.l2_connected,
+                    "messages_today": s.l2_messages_today, "bytes_today": l2_bytes_today, "reconnects": s.l2_reconnects,
+                    "last_error": s.l2_last_error},
             }))
         }
     };
@@ -471,6 +649,74 @@ mod tests {
         assert!(trade_line(1, "1", "1", "sell", None).ends_with(r#""id":null}"#));
         assert_eq!(kraken_pair("BTC-USD"), "XBTUSD");
         assert_eq!(kraken_pair("ETH-USD"), "ETHUSD");
+    }
+
+    #[test]
+    fn l2_lines_snapshot_delta_trade() {
+        assert_eq!(kraken_ws_pair("BTC-USD"), "XBT/USD");
+        assert!(l2_lines(r#"{"event":"heartbeat"}"#, 1).is_empty());
+        let snap = r#"[336,{"as":[["100.2","1.5","1700000000.123456"]],"bs":[["100.1","2.0","1700000000.100000"]]},"book-25","XBT/USD"]"#;
+        assert_eq!(l2_lines(snap, 7), vec![r#"{"k":"s","r":7,"b":[["100.1","2.0","1700000000.100000"]],"a":[["100.2","1.5","1700000000.123456"]]}"#.to_string()]);
+        // An update can carry asks and bids in two separate objects, with the checksum in the last one.
+        let upd = r#"[336,{"a":[["100.3","0.00000000","1700000001.000001"]]},{"b":[["100.0","3.0","1700000001.000002","r"]],"c":"12345"},"book-25","XBT/USD"]"#;
+        assert_eq!(l2_lines(upd, 8), vec![r#"{"k":"d","r":8,"b":[["100.0","3.0","1700000001.000002","r"]],"a":[["100.3","0.00000000","1700000001.000001"]],"c":"12345"}"#.to_string()]);
+        let tr = r#"[337,[["100.15","0.01","1700000002.500000","b","l",""],["100.10","0.2","1700000002.600000","s","m",""]],"trade","XBT/USD"]"#;
+        let t = l2_lines(tr, 9);
+        assert_eq!(t[0], r#"{"k":"t","t":1700000002500,"r":9,"p":"100.15","s":"0.01","side":"buy","id":null}"#);
+        assert!(t[1].contains(r#""side":"sell""#));
+    }
+
+    #[test]
+    fn l2_store_writes_sibling_dir_and_counts_toward_cap() {
+        let root = std::env::temp_dir().join(format!("mml2-{}", uuid::Uuid::new_v4()));
+        let mut s = Store::new(&root, "BTC-USD-l2");
+        let t = Utc.with_ymd_and_hms(2026, 10, 12, 17, 5, 0).unwrap().timestamp_millis();
+        for l in l2_lines(r#"[1,{"a":[["1","1","1.0"]],"c":"1"},"book-25","XBT/USD"]"#, t * 1000) {
+            s.add(t, l).unwrap();
+        }
+        s.flush().unwrap();
+        let path = root.join("mm/BTC-USD-l2/2026-10-12/17.jsonl.gz");
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(&path).unwrap()).read_to_string(&mut text).unwrap();
+        assert!(text.starts_with(r#"{"k":"d""#));
+        // The L2 cap only touches -l2 dirs: a snapshot file survives an L2 prune to zero.
+        let snap = root.join("mm/BTC-USD/2026-10-12/17.jsonl.gz");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(&snap, b"x").unwrap();
+        let cfg: MmConfig = toml::from_str("products=[\"BTC-USD\"]\nout=\"x\"\nl2_max_gb=0.0").unwrap();
+        assert_eq!((cfg.l2_depth, cfg.l2_keep_days), (10, 3));
+        prune_all(&root, &cfg, chrono::NaiveDate::from_ymd_opt(2026, 10, 12).unwrap());
+        assert!(!path.exists() && snap.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Read-only size measurement against Kraken's public websocket (no keys):
+    /// `MM_L2_SECS=300 MM_L2_DEPTH=25 cargo test --release -- --ignored l2_measure --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn l2_measure() {
+        let secs: u64 = std::env::var("MM_L2_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+        let depth: u32 = std::env::var("MM_L2_DEPTH").ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+        let root = std::env::temp_dir().join(format!("mml2m-{}", uuid::Uuid::new_v4()));
+        let st: Shared = Arc::new(Mutex::new(Status::default()));
+        let task = tokio::spawn(run_l2("BTC-USD".into(), depth, root.clone(), st.clone()));
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        task.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Flushes happen every 60 s, so measure only the flushed bytes and the messages they hold.
+        let files = hour_files(&root);
+        let bytes: u64 = files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
+        let mut lines = 0usize;
+        for f in &files {
+            let mut t = String::new();
+            let _ = flate2::read::MultiGzDecoder::new(std::fs::File::open(f).unwrap()).read_to_string(&mut t);
+            lines += t.lines().count();
+        }
+        let s = st.lock().unwrap();
+        println!("L2 depth {depth}: {secs}s, {} msgs seen, {lines} flushed lines, {bytes} bytes flushed, reconnects {}, err {:?}", s.l2_messages_today, s.l2_reconnects, s.l2_last_error);
+        let per_line = bytes as f64 / lines.max(1) as f64;
+        println!("≈ {:.1} MB/day (at {:.0} B/line compressed, {:.1} msgs/s)", s.l2_messages_today as f64 / secs as f64 * 86400. * per_line / 1e6, per_line, s.l2_messages_today as f64 / secs as f64);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
