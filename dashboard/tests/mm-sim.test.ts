@@ -1,6 +1,6 @@
 // Unit tests for src/mm-sim.ts. Run: node --experimental-strip-types tests/mm-sim.test.ts
 import assert from "node:assert/strict";
-import { MarketSim, OrderFlow, DemoFeed, parseBook, latencyAt, citFeatures, refQuotes, DEFAULTS, BROKERS, type Book, type Trade, type Order } from "../src/mm-sim.ts";
+import { MarketSim, OrderFlow, DemoFeed, parseBook, latencyAt, citFeatures, refQuotes, appQuotes, DEFAULTS, BROKERS, type Book, type Trade, type Order } from "../src/mm-sim.ts";
 
 const book = (t: number, bid: number, ask: number, bidSz = 1, askSz = 1): Book =>
   ({ t, bids: [[bid, bidSz], [bid - .1, 1], [bid - .2, 1]], asks: [[ask, askSz], [ask + .1, 1], [ask + .2, 1]] });
@@ -45,7 +45,7 @@ const demoRun = (cfg: Partial<typeof DEFAULTS> = {}, minutes = 40) => {
   for (let t = 1000; t <= minutes * 60000; t += 1000) { const p = d.poll(t); s.feed(p.book, p.trades); }
   return s;
 };
-const base = demoRun({ refSpreadBp: 0 });
+const base = demoRun({ retail: false, refSpreadBp: 0 });
 
 test("informed orders lean the right way on the NEXT move; retail orders don't", () => {
   const agree = (xs: { side: string; future: number | null }[]) => { const v = xs.filter(o => o.future); return v.filter(o => (o.future! > 0) === (o.side === "buy")).length / v.length; };
@@ -72,7 +72,7 @@ test("decisions only use the past: the same features with the future cut off", (
 
 test("the toxicity model routes away more informed orders than retail ones", () => {
   // On the stock-like reference: at the venue's own best there's almost no spread to earn, so nearly everything routes.
-  const run = demoRun(), st = run.modes.cit.cit!;
+  const run = demoRun({ retail: false }), st = run.modes.cit.cit!;
   const inf = run.log!.filter(o => o.informed), ret = run.log!.filter(o => !o.informed);
   const routedInf = inf.filter(o => !o.internal).length / inf.length, routedRet = ret.filter(o => !o.internal).length / ret.length;
   assert.ok(routedInf > routedRet + .1, `routed informed ${routedInf} vs retail ${routedRet}`);
@@ -81,13 +81,13 @@ test("the toxicity model routes away more informed orders than retail ones", () 
 });
 
 test("netting buyers against sellers needs far less hedging than hedging every order", () => {
-  const net = base.modes.cit.cit!, each = demoRun({ refSpreadBp: 0, netting: false }).modes.cit.cit!;
+  const net = base.modes.cit.cit!, each = demoRun({ retail: false, refSpreadBp: 0, netting: false }).modes.cit.cit!;
   assert.ok(net.hedgeVol < each.hedgeVol * .5, `hedged ${net.hedgeVol} BTC with netting vs ${each.hedgeVol} without`);
   assert.ok(net.netted > 0);
 });
 
 test("customers never get a worse price than the reference best, and the P&L sums reconcile", () => {
-  for (const cfg of [{ refSpreadBp: 0 }, { refSpreadBp: 3 }]) {
+  for (const cfg of [{ retail: false, refSpreadBp: 0 }, { retail: false, refSpreadBp: 3 }]) {
     const s = cfg.refSpreadBp ? demoRun(cfg, 15) : base, c = s.modes.cit, st = c.cit!;
     assert.ok(st.given >= -1e-9, "price improvement is never negative");
     close(st.gross, st.kept + st.given, 1e-6);
@@ -99,6 +99,24 @@ test("customers never get a worse price than the reference best, and the P&L sum
   // Price check on its own: buy at or below the reference ask, sell at or above the reference bid.
   const ref = refQuotes(100, 100.1, { ...DEFAULTS, refSpreadBp: 3 });
   assert.ok(ref.ask >= 100.1 && ref.bid <= 100);
+});
+
+test("retail apps: customers pay the app's quote, the app gets custBp − mmBp on our fills only, we net ≈ mmBp", () => {
+  const s = demoRun({}, 20), c = s.modes.cit, st = c.cit!;
+  assert.ok(st.internal > 100, `internalized ${st.internal}`);
+  assert.equal(st.given, 0, "apps fill at their bid/ask: no price improvement");
+  // Each fill sits exactly custBp from the mid (for its broker).
+  for (const f of c.feed.filter(f => f.tag === "RETAIL" || f.tag === "SHARP")) {
+    const b = BROKERS.find(b => f.note.startsWith(b.name))!;
+    close(f.vsMidBp, b.custBp, 1e-6);
+  }
+  const bp = (st.kept - st.pfof) / c.notional * 1e4; // what we keep vs mid before hedging and markouts
+  assert.ok(bp > 0.9 && bp < 2.1, `net keep ${bp} bp should be between the brokers' mmBp (1–2)`);
+  close(st.gross, st.kept + st.given, 1e-6);
+  const mid = s.markMid("cit")!;
+  close(c.cash + c.inv * mid, st.kept - st.pfof - st.hedgeCost + st.mtm, 1e-6);
+  const q = appQuotes(100, 100.1, 96);
+  close(q.ask, 100.05 * 1.0096, 1e-9); close(q.bid, 100.05 * (1 - 0.0096), 1e-9);
 });
 
 test("payment for order flow is paid on every order received, per broker", () => {

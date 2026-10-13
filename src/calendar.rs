@@ -23,6 +23,12 @@ impl Calendar {
         (!sessions.is_empty()).then_some(Calendar { sessions })
     }
 
+    /// The session close (epoch seconds UTC) on `date` (YYYY-MM-DD), if that date is a session.
+    pub fn close_of(&self, date: &str) -> Option<i64> {
+        let i = self.sessions.partition_point(|s| s.0.as_str() < date);
+        self.sessions.get(i).filter(|s| s.0 == date).map(|s| s.2)
+    }
+
     /// Same JSON as lab.py: open, session, open_at, close_at, slot (30-minute index or −1), next, previous_session.
     pub fn at(&self, now: DateTime<Utc>) -> Option<Value> {
         let day = now.with_timezone(&New_York).date_naive().to_string();

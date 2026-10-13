@@ -22,13 +22,16 @@
 //                      pSharp = logistic(tox − toxBias 2.5); acct/broker = shrunk mean of past
 //                      customer-was-right markouts (horizon, normalised by mean |move|), known only once the
 //                      markout window has passed.
-//             price    reference best = venue best widened to ±refSpreadBp/2 (3 = stock-like, 0 = the venue's
-//                      real best); customer buy pays refAsk − improve 0.6·(refAsk − fair)+, never above refAsk
-//                      (sell symmetric, never below refBid).
-//             route    internalize if q·(edge vs fair − pSharp·sharpLoss 0.7·mean|move|)
+//             price    retail=true (default, RETAIL APPS): the customer pays the app's quote, mid ± custBp of the
+//                      broker (BROKERS) of the venue mid at arrival, no price improvement; the app keeps
+//                      (custBp − mmBp) of notional as PFOF, charged only on orders we fill, so we net mid ± mmBp.
+//                      retail=false (old comparison modes): reference best = venue best widened to ±refSpreadBp/2
+//                      (3 = stock-like, 0 = the venue's real best); customer buy pays refAsk − improve 0.6·(refAsk −
+//                      fair)+, never above refAsk (sell symmetric, never below refBid).
+//             route    internalize if q·(edge vs fair [− PFOF per unit when retail] − pSharp·sharpLoss 0.7·mean|move|)
 //                      − invPenaltyBp 2·mid·(inv_after² − inv²)/1e4 > 0 and |inv_after| ≤ invHard 0.6 (or it
-//                      reduces |inv|); otherwise route to the exchange (no P&L). PFOF paid on every order
-//                      received (per broker: pfofBp of notional + pfofSpread × (refAsk − refBid) per unit).
+//                      reduces |inv|); otherwise route to the exchange (no P&L). retail=false: PFOF paid on every
+//                      order received (per broker: pfofBp of notional + pfofSpread × (refAsk − refBid) per unit).
 //             hedge    after internal netting, if |inv| > hedgeAt 0.4: cross the venue for |inv| − hedgeAt/2
 //                      at bid/ask ∓ volBpSqrtS 0.85bp·√latency, plus takerBp 5. netting=false hedges every fill.
 //   REALISTIC quotes lot 0.05 at the best bid/ask seen as of t − latency, behind the shown queue (queue depletes
@@ -36,6 +39,9 @@
 //             can't re-post until t_fill + latency; skew 1 tick per invLimit/3 held, invLimit 0.25; burst guard
 //             guardMs 60; maker fee makerBp (16 retail tier). Server port: latencies 40 ms, 1 ms, 1 µs.
 // Markouts for every book: signed (mid(t+h) − mid at fill) per fill, at 1 s / 5 s / 30 s.
+//   CITADEL + MODEL (fv set): the same CITADEL, but fair = mid·(1 + ŷ/1e4) from the learned ridge model
+//             (models/fv-btc-v1.json, 5 s horizon, 26 features as of t − latency; docs/fair-value-models.md §2).
+//             fv = null leaves every number above unchanged, bit for bit.
 
 export type Level = [number, number];
 export type Book = { t: number; bids: Level[]; asks: Level[] };
@@ -72,7 +78,8 @@ export type Config = {
   accuracy: number;       // how often an informed order picks the right side of the next move
   horizon: number;        // seconds: the move informed orders know about, and CITADEL's delay behind the market
   // CITADEL pricing, routing and hedging
-  refSpreadBp: number;    // spread customers are protected against: max(venue spread, this); 0 = the venue's real best
+  retail: boolean;        // RETAIL APPS pricing (sourced, see BROKERS); false = the refSpreadBp reference below
+  refSpreadBp: number;    // retail=false only: spread customers are protected against: max(venue spread, this); 0 = the venue's real best
   improve: number;        // share of (reference − fair) handed back to the customer as price improvement
   skewBp: number;         // fair value shift per BTC held, bp (pushes inventory back toward flat)
   invPenaltyBp: number;   // inventory cost per BTC², bp of mid, in the routing decision
@@ -91,6 +98,7 @@ export type Config = {
   latency: number;        // reaction time, seconds
   tick: number;
   seed: number;
+  fv: FvModel | null;     // CITADEL + MODEL: learned fair value (null = the hand-set formula above)
 };
 
 export const DEFAULTS: Config = {
@@ -101,27 +109,43 @@ export const DEFAULTS: Config = {
   // takerBp 5: Kraken Pro's top tier taker fee, 0.05% at $500M+ 30-day volume (kraken.com/features/fee-schedule, 2026-10-13).
   // retailMedian 0.01 BTC ≈ $1,100: close to the SEC's median US retail order, $1,019 (34-96495 Table 23). assumption:
   // retailSigma 1.1 (the equities fit is ≈2.5, but BTC limits here are sized to the narrower spread of sizes).
-  refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
+  retail: true, refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
   wSize: 0.8, wAcct: 3, wBroker: 2, wVol: 0.3, toxBias: 2.5, sharpLoss: 0.7, wImb: 0.3, wMom: 0.2, wLead: 0.5,
   makerBp: 16, invLimit: 0.25, guardMs: 60,
-  volBpSqrtS: 0.85, latency: 0.04, tick: 0.1, seed: 7,
+  volBpSqrtS: 0.85, latency: 0.04, tick: 0.1, seed: 7, fv: null,
 };
 
-/** Brokers sending orders to CITADEL: share of flow, payment for order flow (flat bp of notional plus a share of the
- *  reference spread), share from sharp accounts. EXTRAPOLATED FROM US EQUITIES (no public BTC wholesaler contracts):
+/** Brokers sending orders to CITADEL: share of flow, share from sharp accounts, and two price models.
+ *
+ *  RETAIL APPS (retail=true, the default and the server book): custBp = the half-spread vs mid the customer pays
+ *  in the app (what the app shows as its buy/sell spread), mmBp = what the market maker keeps vs the venue mid; the
+ *  app is paid the rest, (custBp − mmBp) of notional, on each order we fill. We then hedge on the real venue at its
+ *  real (≈0.01bp) spread plus takerBp.
+ *  APP-A like Robinhood Crypto: "for every $100 of notional crypto order volume, Robinhood Crypto receives $0.95 from
+ *    its market maker"; "if you place a $100 buy order and the buy spread is 0.96%, Robinhood Crypto will receive $0.95
+ *    of the $0.96 buy spread"; buy spread = ask − mid; "orders are filled at the bid or ask price, not at the mid
+ *    price" (https://robinhood.com/us/en/support/articles/360022216832/, as of 2026-06-15, read 2026-10-13).
+ *    So custBp 96, mmBp 1.
+ *  APP-B like Cash App: the app widens its price by a spread of 0% to 1% "depending on market conditions", plus a
+ *    separate fee (https://cash.app/help/3103, read via search 2026-10-13; the page itself didn't render).
+ *    assumption: custBp 50 (middle of 0–1%) and the same 1bp market-maker keep as Robinhood's disclosed split.
+ *  PRO-X: assumption: an active-trader app with a tighter 10bp spread, market maker keeps 2bp (no public figure).
+ *  For scale: Coinbase's own simple-trade spread is "about 0.50%" plus a fee (Coinbase user agreement, quoted by
+ *    secondary sources 2026-10-13; coinbase.com returned 403), but Coinbase fills those itself, not via a wholesaler.
+ *  Fees are paid to the app, not the market maker, so they don't enter the market maker's P&L.
+ *
+ *  STOCK-LIKE / VENUE BEST (retail=false, old comparison modes): payment for order flow is a flat bp of notional
+ *  plus a share of the reference spread. EXTRAPOLATED FROM US EQUITIES (no public BTC wholesaler contracts):
  *  APP-A like Robinhood's stock contract, 12.35% of the NBBO spread (RHS 606 Q4 2025,
  *  https://cdn.finra.org/606/2025/287900_606_NMS_2025_Q4_V1.pdf); APP-B like Schwab's flat $0.001/share
  *  (606 Q4 2025, https://cdn.finra.org/606/2025/5393_606_NMS_2025_Q4_CHAS_V1.pdf), ≈0.1bp on a ~$100 share;
  *  PRO-X like Webull's 13% of the spread (606 Q4 2025, https://cdn.finra.org/606/2025/289063_606_NMS_2025_Q4_WBUL_V1.pdf).
- *  Real retail crypto is far richer: Robinhood Crypto receives $0.95 per $100 (95bp) from its market makers as of
- *  2026-06-15 (https://robinhood.com/us/en/support/articles/360022216832/), paid out of a markup ~300× the
- *  stock-like 3bp reference used here; that retail-crypto markup is not modelled.
  *  assumption: flow shares (B largest, as Citadel takes ~31% of Schwab's S&P 500 orders vs ~10% of Robinhood's in
  *  Oct 2025 per those 606s) and sharp shares (crypto app flow assumed sharper than stock flow). */
 export const BROKERS = [
-  { name: "APP-A", share: 0.30, pfofBp: 0, pfofSpread: 0.1235, sharp: 0.03 },
-  { name: "APP-B", share: 0.55, pfofBp: 0.10, pfofSpread: 0, sharp: 0.06 },
-  { name: "PRO-X", share: 0.15, pfofBp: 0, pfofSpread: 0.13, sharp: 0.40 },
+  { name: "APP-A", share: 0.30, pfofBp: 0, pfofSpread: 0.1235, sharp: 0.03, custBp: 96, mmBp: 1 },
+  { name: "APP-B", share: 0.55, pfofBp: 0.10, pfofSpread: 0, sharp: 0.06, custBp: 50, mmBp: 1 },
+  { name: "PRO-X", share: 0.15, pfofBp: 0, pfofSpread: 0.13, sharp: 0.40, custBp: 10, mmBp: 2 },
 ];
 const SHARP_ACCTS = 4, RETAIL_ACCTS = 600;
 
@@ -155,14 +179,14 @@ export class TopHistory {
   get first() { return this.t.length ? this.t[0] : null; }
 }
 
-/** Second venue (e.g. Coinbase) mids over time. */
+/** Second venue (e.g. Coinbase) mids over time, with each ticker's last trade size and taker side (0/false if unknown). */
 export class VenueHistory {
-  t: number[] = []; mid: number[] = [];
-  push(t: number, bid: number, ask: number) {
+  t: number[] = []; mid: number[] = []; qty: number[] = []; buy: boolean[] = [];
+  push(t: number, bid: number, ask: number, qty = 0, buy = false) {
     if (!(bid > 0 && ask > 0)) return;
     const n = this.t.length; if (n && t < this.t[n - 1]) t = this.t[n - 1];
-    this.t.push(t); this.mid.push((bid + ask) / 2);
-    if (n > 4000 && this.t[0] < t - KEEP_MS) { const k = lastAtOrBefore(this.t, t - KEEP_MS) + 1; this.t.splice(0, k); this.mid.splice(0, k); }
+    this.t.push(t); this.mid.push((bid + ask) / 2); this.qty.push(qty); this.buy.push(buy);
+    if (n > 4000 && this.t[0] < t - KEEP_MS) { const k = lastAtOrBefore(this.t, t - KEEP_MS) + 1; for (const a of [this.t, this.mid, this.qty, this.buy]) a.splice(0, k); }
   }
   at(t: number, maxAge: number) { const k = lastAtOrBefore(this.t, t); return k < 0 || t - this.t[k] > maxAge ? null : this.mid[k]; }
 }
@@ -200,6 +224,25 @@ export class PastView {
 }
 
 export type Order = { t: number; side: "buy" | "sell"; qty: number; broker: number; acct: number; sharp: boolean; informed: boolean };
+
+// ---- Learned fair value (docs/fair-value-models.md §1–2; Python reference python/research_fairvalue.py) ----------
+export const FV_FEATURES = ["spread_bp", "micro1_bp", "wmid3_bp", "wmid5_bp", "wmid10_bp", "imb1", "imb3", "imb5", "imb10",
+  "tfi1", "tfi5", "tfi30", "tfisv5", "tfisv30", "last_trade_bp", "ret1", "ret5", "ret30", "ret120", "rv60", "ofi5", "ofi30",
+  "cb_lead_bp", "cb_ret1", "cb_ret5", "cb_tfi5"];
+export const FV_BASIS_ALPHA = 0.03;
+export type FvModel = { mean: number[]; std: number[]; coef: number[]; zclip: number };
+/** One horizon of a models/fv-*.json file; null if its features aren't the 26 above. */
+export function loadFv(j: any, horizon = "5"): FvModel | null {
+  const h = j?.horizons?.[horizon];
+  if (!h || JSON.stringify(j.features) !== JSON.stringify(FV_FEATURES)) return null;
+  return { mean: h.mean, std: h.std, coef: h.coef, zclip: j.zclip };
+}
+/** ŷ in bp: coef[0] + Σ coef[i+1]·clamp((x_i − mean_i)/std_i, ±zclip). */
+export function fvPredict(m: FvModel, x: number[]) {
+  let y = m.coef[0];
+  for (let i = 0; i < x.length; i++) y += m.coef[i + 1] * Math.max(-m.zclip, Math.min(m.zclip, (x[i] - m.mean[i]) / m.std[i]));
+  return y;
+}
 
 /**
  * Order stream for CITADEL. Arrival times, brokers, accounts and sizes come only from the seeded generator, a
@@ -259,14 +302,21 @@ export function refQuotes(bid: number, ask: number, c: Config) {
   return { bid: Math.min(bid, mid - h), ask: Math.max(ask, mid + h), mid };
 }
 
-/** Internalize or route, and at what price. Pure: uses only the features, current inventory and the actual market's reference prices. */
-export function citDecide(o: Order, f: CitFeatures, ref: { bid: number; ask: number; mid: number }, inv: number, c: Config) {
+/** RETAIL APPS: the app's quote to its customer, venue mid ± custBp (never inside the venue's own best). */
+export function appQuotes(bid: number, ask: number, custBp: number) {
+  const mid = (bid + ask) / 2, h = mid * custBp / 1e4;
+  return { bid: Math.min(bid, mid - h), ask: Math.max(ask, mid + h), mid };
+}
+
+/** Internalize or route, and at what price. Pure: uses only the features, current inventory and the actual market's
+ *  reference prices. `cost`: PFOF per unit owed only if we fill (RETAIL APPS); retail fills at the app's quote. */
+export function citDecide(o: Order, f: CitFeatures, ref: { bid: number; ask: number; mid: number }, inv: number, c: Config, cost = 0) {
   const tox = c.wSize * f.sizeZ + c.wAcct * f.acct + c.wBroker * f.broker + c.wVol * f.volZ;
   const pSharp = 1 / (1 + Math.exp(-(tox - c.toxBias)));
   const fair = f.fair - c.skewBp / 1e4 * ref.mid * inv;
   const buy = o.side === "buy"; // the customer buys, we sell
-  const px = buy ? ref.ask - c.improve * Math.max(0, ref.ask - fair) : ref.bid + c.improve * Math.max(0, fair - ref.bid);
-  const edge = buy ? px - fair : fair - px, after = inv + (buy ? -o.qty : o.qty);
+  const px = c.retail ? (buy ? ref.ask : ref.bid) : buy ? ref.ask - c.improve * Math.max(0, ref.ask - fair) : ref.bid + c.improve * Math.max(0, fair - ref.bid);
+  const edge = (buy ? px - fair : fair - px) - cost, after = inv + (buy ? -o.qty : o.qty);
   const pen = c.invPenaltyBp / 1e4 * ref.mid * (after * after - inv * inv);
   const exp = o.qty * (edge - pSharp * c.sharpLoss * f.avgMove) - pen;
   const reduces = Math.abs(after) < Math.abs(inv);
@@ -301,6 +351,9 @@ export class MarketSim {
   private citMid: number | null = null;
   private cache = new Map<string, number>();
   private pending: Record<ModeKey, Pending[]> = { fan: [], cit: [], real: [] };
+  // CITADEL + MODEL: Coinbase−Kraken basis EWMA, updated once per Kraken snapshot, as it stood after each snapshot.
+  private basisFv: number | null = null;
+  private basisRing: { t: number; b: number | null }[] = [];
   log: (Order & { internal: boolean; future: number | null })[] | null = null; // set to [] to record CITADEL's orders (tests)
 
   constructor(cfg: Partial<Config> = {}) {
@@ -317,7 +370,7 @@ export class MarketSim {
   setLatency(s: number) { if (s !== this.cfg.latency) { this.cfg.latency = s; this.reset(["real"]); } }
 
   /** A quote from a second venue (e.g. Coinbase), with its exchange timestamp. */
-  feedVenue(t: number, bid: number, ask: number) { this.venue.push(t, bid, ask); }
+  feedVenue(t: number, bid: number, ask: number, qty = 0, buy = false) { this.venue.push(t, bid, ask, qty, buy); }
 
   /**
    * Feed one poll's worth of data: new trades (any order, duplicates ignored by seq) and the latest snapshot.
@@ -332,6 +385,7 @@ export class MarketSim {
       this.book = copy(); // the live book, moved by trades until the next snapshot
       this.books.push(copy()); if (this.books.length > 30) this.books.shift(); // snapshots as they were, for the delayed view
       this.record(this.clock ?? book.t);
+      if (this.cfg.fv) this.updateBasisFv(book.t);
       this.requote(this.clock ?? book.t);
     }
     if (this.clock != null) this.citAdvance(this.clock - this.cfg.horizon * 1000);
@@ -342,6 +396,64 @@ export class MarketSim {
   resync() { this.lastSeq = -1; }
 
   private record(t: number) { const b = best(this.book); if (b) this.top.push(t, b.bid, b.ask, b.bidSz, b.askSz); }
+
+  private updateBasisFv(bt: number) {
+    const vm = this.venue.at(bt, 5000), km = this.top.midAt(bt);
+    if (vm != null && km != null) this.basisFv = this.basisFv == null ? vm - km : this.basisFv + FV_BASIS_ALPHA * (vm - km - this.basisFv);
+    this.basisRing.push({ t: bt, b: this.basisFv }); if (this.basisRing.length > 30) this.basisRing.shift();
+  }
+
+  /** The 26 fair-value features as of `asOf` (every input clamped to t ≤ asOf), the reference mid and basis. */
+  fvFeatures(asOf: number): { x: number[]; mid: number; basis: number | null } | null {
+    const s = this.top.at(asOf); if (!s) return null;
+    let snap: Book | null = null;
+    for (let i = this.books.length - 1; i >= 0; i--) if (this.books[i].t <= asOf) { snap = this.books[i]; break; }
+    if (!snap || !snap.bids.length || !snap.asks.length) return null;
+    const m = (s.bid + s.ask) / 2, bp = (x: number) => (x - m) / m * 1e4, ratio = (a: number, b: number) => a + b > 0 ? (a - b) / (a + b) : 0;
+    const w = s.bSz + s.aSz, micro = w > 0 ? (s.bid * s.aSz + s.ask * s.bSz) / w : m;
+    const ms = (snap.bids[0][0] + snap.asks[0][0]) / 2, wmid: number[] = [], imb: number[] = [];
+    for (const k of [3, 5, 10]) {
+      let qb = 0, pb = 0, qa = 0, pa = 0;
+      for (let i = 0; i < Math.min(k, snap.bids.length); i++) { qb += snap.bids[i][1]; pb += snap.bids[i][0] * snap.bids[i][1]; }
+      for (let i = 0; i < Math.min(k, snap.asks.length); i++) { qa += snap.asks[i][1]; pa += snap.asks[i][0] * snap.asks[i][1]; }
+      const vb = qb > 0 ? pb / qb : snap.bids[0][0], va = qa > 0 ? pa / qa : snap.asks[0][0];
+      const wm = qb + qa > 0 ? (vb * qa + va * qb) / (qb + qa) : ms;
+      wmid.push(bp(ms * (1 + (wm - ms) / ms * 1e4 / 1e4))); imb.push(ratio(qb, qa)); // via the snapshot mid, as the Python
+    }
+    // Kraken trades in (asOf − w, asOf], newest first.
+    const B = [0, 0, 0], S = [0, 0, 0], W = [1000, 5000, 30000];
+    let last: number | null = null;
+    for (let i = this.trades.length - 1; i >= 0; i--) {
+      const x = this.trades[i]; if (x.t > asOf) continue; if (x.t <= asOf - 30000) break;
+      if (last == null) last = x.px;
+      for (let j = 0; j < 3; j++) if (x.t > asOf - W[j]) { if (x.side === "buy") B[j] += x.qty; else S[j] += x.qty; }
+    }
+    if (last == null) { for (let i = this.trades.length - 1; i >= 0; i--) { const x = this.trades[i]; if (x.t <= asOf) { if (asOf - x.t <= 30000) last = x.px; break; } } }
+    const ret = (L: number) => { const a = this.top.midAt(asOf - L * 1000); return a != null ? (m - a) / a * 1e4 : 0; };
+    let acc = 0;
+    for (let j = 0; j < 60; j++) { const a = this.top.midAt(asOf - j * 1000), b = this.top.midAt(asOf - (j + 1) * 1000); const r = a != null && b != null ? (a - b) / b * 1e4 : 0; acc += r * r; }
+    const T = this.top, hi = lastAtOrBefore(T.t, asOf);
+    const ofi = (wms: number) => {
+      let e = 0;
+      for (let k = lastAtOrBefore(T.t, asOf - wms) + 1; k <= hi; k++) if (k > 0)
+        e += (T.bid[k] >= T.bid[k - 1] ? T.bSz[k] : 0) - (T.bid[k] <= T.bid[k - 1] ? T.bSz[k - 1] : 0) - (T.ask[k] <= T.ask[k - 1] ? T.aSz[k] : 0) + (T.ask[k] >= T.ask[k - 1] ? T.aSz[k - 1] : 0);
+      return e;
+    };
+    // Coinbase: lead vs the basis as of the newest snapshot ≤ asOf, past returns, taker flow.
+    const V = this.venue, vi = lastAtOrBefore(V.t, asOf), vm = V.at(asOf, 5000);
+    let basis: number | null = null;
+    for (let i = this.basisRing.length - 1; i >= 0; i--) if (this.basisRing[i].t <= asOf) { basis = this.basisRing[i].b; break; }
+    const cbRet = (L: number) => { if (vm == null) return 0; const j = lastAtOrBefore(V.t, asOf - L * 1000); return j >= 0 ? (V.mid[vi] - V.mid[j]) / V.mid[j] * 1e4 : 0; };
+    let cb = 0, cs = 0;
+    for (let i = vi; i >= 0 && V.t[i] > asOf - 5000; i--) { if (V.buy[i]) cb += V.qty[i]; else cs += V.qty[i]; }
+    const x = [(s.ask - s.bid) / m * 1e4, bp(micro), wmid[0], wmid[1], wmid[2], ratio(s.bSz, s.aSz), imb[0], imb[1], imb[2],
+      ratio(B[0], S[0]), ratio(B[1], S[1]), ratio(B[2], S[2]), B[1] - S[1], B[2] - S[2], last != null ? bp(last) : 0,
+      ret(1), ret(5), ret(30), ret(120), Math.sqrt(acc / 60), ofi(5000), ofi(30000),
+      vm != null && basis != null ? bp(vm - basis) : 0, cbRet(1), cbRet(5), ratio(cb, cs)];
+    return { x, mid: m, basis };
+  }
+  /** CITADEL + MODEL's fair value as of `asOf`: mid · (1 + ŷ/1e4), or null without enough data. */
+  fvFair(asOf: number, fv: FvModel) { const f = this.fvFeatures(asOf); return f ? f.mid * (1 + fvPredict(fv, f.x) / 1e4) : null; }
 
   // Advance the market clock to t and let REALISTIC re-quote.
   private until(t: number) {
@@ -484,12 +596,16 @@ export class MarketSim {
     const vm = view.venueMid(), km = view.mid();
     if (vm != null && km != null) this.basis = this.basis == null ? vm - km : this.basis + 0.01 * (vm - km - this.basis);
     const f = citFeatures(o, view, c, this.acct, this.broker, this.basis); if (!f) return;
-    const ref = refQuotes(now.bid, now.ask, c);
-    // Payment for order flow: owed to the broker for every order it sends us, kept or routed (flat bp + a share of
-    // the reference spread, like the stock contracts BROKERS cites).
-    const pfof = (BROKERS[o.broker].pfofBp / 1e4 * mid + BROKERS[o.broker].pfofSpread * (ref.ask - ref.bid)) * o.qty;
-    st.orders++; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof;
-    const d = citDecide(o, f, ref, s.inv, c);
+    if (c.fv) { const fv = this.fvFair(o.t - c.latency * 1000, c.fv); if (fv != null) f.fair = fv; }
+    const B = BROKERS[o.broker];
+    const ref = c.retail ? appQuotes(now.bid, now.ask, B.custBp) : refQuotes(now.bid, now.ask, c);
+    // Payment for order flow. RETAIL APPS: the app's share of its spread, (custBp − mmBp) of notional, owed only on
+    // orders we fill. Otherwise owed for every order the broker sends us, kept or routed (flat bp + a share of the
+    // reference spread, like the stock contracts BROKERS cites).
+    const unit = c.retail ? (B.custBp - B.mmBp) / 1e4 * mid : 0;
+    st.orders++;
+    if (!c.retail) { const pfof = (B.pfofBp / 1e4 * mid + B.pfofSpread * (ref.ask - ref.bid)) * o.qty; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof; }
+    const d = citDecide(o, f, ref, s.inv, c, unit);
     this.log?.push({ ...o, internal: d.internalize, future: (() => { const b = this.top.midAt(o.t + c.horizon * 1000); return b == null ? null : b - mid; })() });
     const us: "BUY" | "SELL" = o.side === "buy" ? "SELL" : "BUY";
     if (!d.internalize) {
@@ -498,6 +614,7 @@ export class MarketSim {
       this.pending.cit.push({ t: o.t, due: [c.horizon], side: us, q: o.qty, mid0: mid, kept: 0, acct: o.acct, broker: o.broker, informed: o.informed, internal: false });
       return;
     }
+    if (c.retail) { const pfof = unit * o.qty; st.pfof += pfof; s.cash -= pfof; s.fees -= pfof; }
     const px = d.px, q = o.qty, before = s.inv;
     const gross = (o.side === "buy" ? ref.ask - mid : mid - ref.bid) * q, given = (o.side === "buy" ? ref.ask - px : px - ref.bid) * q, kept = gross - given;
     s.cash += us === "BUY" ? -px * q : px * q; s.inv += us === "BUY" ? q : -q;
