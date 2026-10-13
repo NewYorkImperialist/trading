@@ -22,6 +22,12 @@
 //   Calibration: see the sourced block below Config and tests::calibration_matches_published_605.
 //   6. Reporting. SEC Rule 605/606-style numbers: shares executed, % internalized, price improvement per share and
 //      per order, effective/quoted spread (E/Q), PFOF paid, net capture per share, markouts 1/5/30/60 s.
+//   7. Competition for flow. We are one of four wholesalers. Each broker's router splits its orders at random in
+//      proportion to per-wholesaler shares; every hour of sim time it re-scores each wholesaler on the trailing
+//      window's E/Q and price improvement per share, and moves shares toward the better ones. Three cheap rival
+//      wholesalers price the same IEX quotes with their own PI policy, toxicity filter and fair-value noise, and
+//      adapt: behind their starting share they improve prices a notch, well ahead they cut. Only the orders we win
+//      reach steps 2–6 (so every 605 figure above is for the flow we win). See ROUTER below.
 // Deterministic: the same seed and the same ticks give the same results (tests replay synthetic sessions).
 use crate::mmsim::Rng;
 use crate::stream::{Feed, Tick};
@@ -66,9 +72,10 @@ const FEED_MAX: usize = 60;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Customer orders per second across all names at the U-curve's midday level.
-    // assumption: 4/s keeps memory tiny on the 256MB box; real Citadel handles roughly 1.5B shares/day (see REAL),
-    // so the REAL SCALE view multiplies by the share ratio instead of simulating every order.
+    /// Customer orders per second, all brokers' marketable flow to all four wholesalers, at the U-curve's midday level.
+    // assumption: 19/s keeps memory tiny on the 256MB box: at the 606 starting shares we win ~21% of it (~4/s, the
+    // rate this desk ran at before rivals); rivals' orders are priced and dropped. Real Citadel handles roughly 1.5B
+    // shares/day (see REAL), so the REAL SCALE view multiplies our won shares up instead of simulating every order.
     pub rate: f64,
     /// Median retail order, dollars. [SEC-OCR] Table 23: median $1,019 (CAT, Mar 2022, all individual orders).
     pub notional_median: f64,
@@ -123,6 +130,8 @@ pub struct Config {
     pub w_micro: f64,
     pub w_mom: f64,
     pub w_lead: f64,
+    /// Multiplier on our price-improvement targets (1 = the calibrated policy). More PI wins flow and costs capture.
+    pub pi_mult: f64,
     pub seed: u32,
 }
 // assumption (all toxicity/fair-value weights, skew, penalties, tolerance, route_p): hand-set model parameters,
@@ -130,11 +139,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            rate: 4., notional_median: 1019., size_sigma: 2.5, max_notional: 200_000., sharp_mult: 4., informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
+            rate: 19., notional_median: 1019., size_sigma: 2.5, max_notional: 200_000., sharp_mult: 4., informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
             delay: 12., pi_min: 0.0001, pi_reduce: 0.1, taker_fee: 0.003, sec_fee: 20.60e-6, taf: 0.000166, taf_max: 8.30, auction_fee: 0.001,
             hedge_at: 1_000_000., sym_limit: 500_000., port_limit: 4_000_000., skew: 1.0, inv_penalty_bp: 0.1, min_edge: 0.05, tolerance: 1.0,
             route_p: 0.35, w_size: 0.4, w_acct: 3., w_broker: 6., w_vol: 0.3, tox_bias: 4.2, sharp_loss: 0.7, w_micro: 0.3, w_mom: 0.1, w_lead: 0.1,
-            seed: 7,
+            pi_mult: 1., seed: 7,
         }
     }
 }
@@ -156,9 +165,11 @@ impl Default for Config {
 /// wholesalers internalize only 10–18% of them; they mostly rest on exchanges.
 pub struct Broker {
     pub name: &'static str,
-    /// assumption: our received-flow mix (Citadel's per-broker volumes aren't public; Citadel's share of each
-    /// broker's S&P 500 orders in Oct 2025 was RH 10.3%, Schwab 31.4%, Webull 39.4% per the 606s above).
-    share: f64,
+    /// Share of all simulated marketable orders that come from this broker.
+    /// assumption: brokers' order counts aren't public (606s give percentages only). Chosen so the flow we win at
+    /// the 606 starting shares (ROUTER_START) keeps the desk's earlier received mix, A 30% / B 55% / C 15%:
+    /// share_b ∝ mix_b ÷ Citadel's starting share at b.
+    pub share: f64,
     /// Flat PFOF, $/share received.
     pub pfof: f64,
     /// PFOF as a share of the NBBO spread at the order's arrival.
@@ -170,12 +181,292 @@ pub struct Broker {
     pub limit_share: f64,
 }
 pub const BROKERS: [Broker; 3] = [
-    Broker { name: "BROKER A", share: 0.30, pfof: 0., pfof_spread: 0.1235, pi_frac: 0.32, sharp: 0.006, limit_share: 0.23 },
-    Broker { name: "BROKER B", share: 0.55, pfof: 0.0010, pfof_spread: 0., pi_frac: 0.34, sharp: 0.003, limit_share: 0.235 },
-    Broker { name: "BROKER C", share: 0.15, pfof: 0., pfof_spread: 0.13, pi_frac: 0.17, sharp: 0.10, limit_share: 0.32 },
+    Broker { name: "BROKER A", share: 0.6495, pfof: 0., pfof_spread: 0.1235, pi_frac: 0.32, sharp: 0.006, limit_share: 0.23 },
+    Broker { name: "BROKER B", share: 0.2909, pfof: 0.0010, pfof_spread: 0., pi_frac: 0.34, sharp: 0.003, limit_share: 0.235 },
+    Broker { name: "BROKER C", share: 0.0596, pfof: 0., pfof_spread: 0.13, pi_frac: 0.17, sharp: 0.10, limit_share: 0.32 },
 ];
 const SHARP_ACCTS: f64 = 6.;
 const RETAIL_ACCTS: f64 = 2000.;
+
+// ---------------------------------------------------------------------------------------------------------------
+// ROUTER: brokers split their flow among competing wholesalers by execution quality. Sources (retrieved 2026-10-13):
+//   [EMSS]   Ernst, Malenko, Spatt & Sun, SEC comment letter on S7-32-22 (Nov 29 2023), from proprietary data of three
+//            retail brokers with >50% of US retail brokerage: https://www.sec.gov/comments/s7-32-22/s73222-304679-783822.pdf
+//            "The assignment of individual orders to wholesalers is randomized using proportions based upon past
+//            performance"; "a 1% increase in EFQ is associated with a 0.8 to 2.95% reduction in subsequent order
+//            allocation"; "a one unit decline in rank is associated with a 6 to 9.7% decrease in subsequent order
+//            share"; "Two brokers in our sample evaluate and change routing allocations at a monthly frequency";
+//            wholesalers "offer greater price improvement when they are further behind the closest better competitor,
+//            but offer less improvement when they are further ahead"; sending 100% to the best "eliminates ... the
+//            ability to evaluate the weaker market center".
+//   [RH-EQ]  Robinhood, Our execution quality: https://invest.robinhood.com/us/en/about-us/our-execution-quality/
+//            routing "based on historical performance"; "thorough reviews on a daily, monthly, and quarterly basis";
+//            reports EFQ (E/Q) 24.47% and $6.11 saved per 100 shares for Q2 2026.
+//   [RH-SOR] Robinhood, Stock order routing: https://robinhood.com/us/en/support/articles/stock-order-routing
+//            reviews weigh "execution price, speed, and price improvement"; every market maker pays the same rate.
+//   [RH-606] (above) "The fixed percentage is the same for all non-exchange third-party market centers ... Non-exchange
+//            third party market centers compete for orders based on execution quality." [SCHW-606]: "All market makers
+//            pay the same rate to Schwab for any given order flow type." [WB-606]: "The same rate is applied for all
+//            market makers for each respective order flow type." So PFOF is uniform: wholesalers compete on price.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Wholesalers in the sim: 0 = us (CITADEL), 1–3 = RIVALS.
+pub const W: usize = 4;
+/// Starting shares per broker [us, X, Y, Z]: the 606 S&P 500 share of market + marketable-limit orders, Oct 2025
+/// (weighted by each broker's market vs marketable-limit order counts). X starts at Virtu's share, Y at Jane
+/// Street's, Z at everyone else's (G1, HRT, Two Sigma and others) combined:
+///   A [RH-606] Citadel 8.78/12.77%, Virtu 35.08/66.74%, Jane Street 10.50/18.75% of market 41.54% / MLO 14.89%
+///   B [SCHW-606] Citadel 40.37/39.83%, Virtu 20.79/24.67%, Jane Street 2.03/10.45% of market 28.52% / MLO 8.74%
+///   C [WB-606] Citadel 63.25/33.14%, Virtu 4.22/15.50%, Jane Street 16.77/38.87% of market 21.06% / MLO 10.05%
+pub const ROUTER_START: [[f64; W]; 3] = [[0.0983, 0.4343, 0.1268, 0.3406], [0.4024, 0.2170, 0.0401, 0.3405], [0.5352, 0.0786, 0.2391, 0.1471]];
+/// Rebalance every hour of sim time. assumption: real brokers re-allocate monthly on ~30 days of history [EMSS] and
+/// review daily/monthly/quarterly [RH-EQ]; compressed so a session shows the mechanism.
+pub const REBAL_MS: f64 = 3_600_000.;
+/// Trailing scorecard window, in rebalance periods (≈ one 6.5 h session). assumption, as above.
+pub const WIN: usize = 6;
+/// Allocation elasticity to E/Q: share × exp(−EQ_ELAST × E/Q gap in points). [EMSS]: 0.8–2.95% per 1% of EFQ.
+pub const EQ_ELAST: f64 = 0.02;
+/// Allocation change per rank on PI ¢/share (1 = best). [EMSS]: 6–9.7% per rank (their rank is on EFQ; PI per share
+/// is the other scorecard figure brokers publish [RH-EQ], so we rank on it). assumption: rank on PI, 8%.
+pub const RANK_ELAST: f64 = 0.08;
+/// Each rebalance moves shares this far toward the scorecard's target. assumption.
+pub const ROUTER_STEP: f64 = 0.5;
+/// Minimum share: brokers keep every wholesaler in the rotation to keep measuring it [EMSS]. assumption: 2%.
+pub const SHARE_FLOOR: f64 = 0.02;
+/// A wholesaler needs this many orders from a broker in the window to be re-scored there. assumption.
+pub const MIN_CARD: f64 = 30.;
+/// Rivals' PI multiplier moves this much per rebalance: up when their share is below their start by more than
+/// RIVAL_BAND and their 10 s markout on that broker's flow is positive; down when they're above by more than the band
+/// or losing money there. [EMSS] behaviour; the profit condition, step, band and bounds are assumptions.
+pub const RIVAL_STEP: f64 = 0.05;
+pub const RIVAL_BAND: f64 = 0.10;
+pub const RIVAL_PI: (f64, f64) = (0.6, 1.6);
+
+/// A rival wholesaler: a cheaper copy of our pricing (no inventory, no account records, no hedging). Labels are
+/// neutral on purpose: starting shares are sourced from real firms' 606 shares, but the policies are invented, and
+/// naming them after Virtu or Jane Street would suggest we know how those firms price. All parameters: assumption.
+pub struct Rival {
+    pub name: &'static str,
+    /// Whose 606 share it starts with.
+    pub like: &'static str,
+    /// Starting PI as a multiple of the broker's target (ours = 1).
+    pub pi_mult: f64,
+    /// Fair value = mid + w_micro × microprice tilt + noise × half-spread × N(0,1): lower quality = more noise.
+    pub w_micro: f64,
+    pub noise: f64,
+    /// Edge kept at minimum, share of the spread.
+    pub min_edge: f64,
+    /// Toxicity filter: route when logistic(w_size × size z + 12 × broker excess bad rate − bias) ≥ route_p.
+    pub w_size: f64,
+    pub bias: f64,
+    pub route_p: f64,
+}
+pub const RIVALS: [Rival; 3] = [
+    Rival { name: "RIVAL X", like: "Virtu", pi_mult: 0.95, w_micro: 0.2, noise: 0.15, min_edge: 0.05, w_size: 0.8, bias: 2.4, route_p: 0.35 },
+    Rival { name: "RIVAL Y", like: "Jane Street", pi_mult: 1.10, w_micro: 0.3, noise: 0.10, min_edge: 0.05, w_size: 0.8, bias: 2.2, route_p: 0.30 },
+    Rival { name: "RIVAL Z", like: "G1 · HRT · Two Sigma · others", pi_mult: 0.85, w_micro: 0., noise: 0.30, min_edge: 0.03, w_size: 0.6, bias: 2.6, route_p: 0.45 },
+];
+pub const WHOLESALERS: [&str; W] = ["CITADEL", RIVALS[0].name, RIVALS[1].name, RIVALS[2].name];
+
+/// Execution quality one wholesaler gave one broker's orders, all orders received (routed-out ones count at the
+/// quote: no PI, effective = quoted), as the broker's scorecard sees them. Additive.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ExecQ {
+    pub orders: f64,
+    pub internal: f64,
+    pub shares: f64,
+    pub pi: f64,
+    pub eff: f64,
+    pub quoted: f64,
+    /// Our-side 10 s markout on internalized fills, $ (the wholesaler's short-term edge after adverse selection).
+    #[serde(default)]
+    pub mk: f64,
+}
+impl ExecQ {
+    fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        ExecQ {
+            orders: f(self.orders, o.orders), internal: f(self.internal, o.internal), shares: f(self.shares, o.shares), pi: f(self.pi, o.pi),
+            eff: f(self.eff, o.eff), quoted: f(self.quoted, o.quoted), mk: f(self.mk, o.mk),
+        }
+    }
+    fn add(&mut self, o: &Self) {
+        *self = self.zip(o, |x, y| x + y);
+    }
+    pub fn eq(&self) -> Option<f64> {
+        (self.quoted > 0.).then(|| self.eff / self.quoted)
+    }
+    pub fn pi_c_sh(&self) -> Option<f64> {
+        (self.shares > 0.).then(|| self.pi * 100. / self.shares)
+    }
+    fn view(&self) -> Value {
+        let per = |n: f64, d: f64| if d > 0. { Some(n / d) } else { None };
+        json!({"orders": self.orders, "shares": self.shares, "int_pct": per(self.internal, self.orders), "pi_c_sh": self.pi_c_sh(), "eq": self.eq(),
+            "mk10_c_sh": per(self.mk * 100., self.shares)})
+    }
+}
+
+/// Competition stats, persisted inside UsTotals (mm_sim_state / mm_sim_hour JSON; no new tables).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FlowTotals {
+    /// Additive: what each wholesaler received from each broker [broker][wholesaler].
+    pub recv: [[ExecQ; W]; 3],
+    /// Additive: shares we'd have received at the 606 starting shares (flow won or lost = ours − this).
+    pub base_sh: [f64; 3],
+    pub rebalances: f64,
+    /// Live (not summed): the routers' current shares, the shares before the last rebalance, rivals' PI
+    /// multipliers [broker][rival].
+    pub share: [[f64; W]; 3],
+    pub prev: [[f64; W]; 3],
+    pub pi_adj: [[f64; 3]; 3],
+}
+impl FlowTotals {
+    /// Additive fields combine with `f`; the live ones come from `o` when it has them.
+    fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64 + Copy) -> Self {
+        let live = if valid_shares(&o.share) { o } else { self };
+        FlowTotals {
+            recv: [0, 1, 2].map(|b| [0, 1, 2, 3].map(|w| self.recv[b][w].zip(&o.recv[b][w], f))),
+            base_sh: [0, 1, 2].map(|b| f(self.base_sh[b], o.base_sh[b])),
+            rebalances: f(self.rebalances, o.rebalances),
+            share: live.share, prev: live.prev, pi_adj: live.pi_adj,
+        }
+    }
+}
+/// Normalize a broker's split to sum to 1 with every wholesaler at SHARE_FLOOR or more.
+fn floor_shares(row: &mut [f64; W]) {
+    let mut fixed = [false; W];
+    loop {
+        let floor_sum = SHARE_FLOOR * fixed.iter().filter(|f| **f).count() as f64;
+        let free: f64 = (0..W).filter(|&w| !fixed[w]).map(|w| row[w].max(0.)).sum();
+        for w in 0..W {
+            row[w] = if fixed[w] { SHARE_FLOOR } else if free > 0. { row[w].max(0.) / free * (1. - floor_sum) } else { (1. - floor_sum) / (W as f64 - floor_sum / SHARE_FLOOR) };
+        }
+        let low: Vec<usize> = (0..W).filter(|&w| !fixed[w] && row[w] < SHARE_FLOOR).collect();
+        if low.is_empty() {
+            return;
+        }
+        for w in low {
+            fixed[w] = true;
+        }
+    }
+}
+pub fn valid_shares(s: &[[f64; W]; 3]) -> bool {
+    s.iter().all(|r| (r.iter().sum::<f64>() - 1.).abs() < 1e-6 && r.iter().all(|x| *x >= 0.))
+}
+
+#[derive(Clone, Copy)]
+struct RPend {
+    due: f64,
+    sym: usize,
+    rival: usize,
+    broker: usize,
+    /// Our-side direction (+1: the rival bought), fill price, mid and half-spread at arrival, shares, internalized.
+    dir: f64,
+    px: f64,
+    mid0: f64,
+    half: f64,
+    qty: f64,
+    internal: bool,
+}
+
+/// The brokers' routers and the rivals. Memory is bounded: WIN buckets of 12 ExecQ, and rival orders kept only
+/// until their 10 s markout (≈ horizon × order rate entries).
+struct Router {
+    share: [[f64; W]; 3],
+    prev: [[f64; W]; 3],
+    pi_adj: [[f64; 3]; 3],
+    win: [[[ExecQ; W]; 3]; WIN],
+    slot: usize,
+    next_at: Option<f64>,
+    /// Routing and rival draws: a separate stream, so the order generator's draws don't depend on who wins.
+    rr: Rng,
+    /// Each rival's own record of each broker's flow (bad = the customer was right), and its overall base rate.
+    rbrk: [[Score; 3]; 3],
+    rall: [Score; 3],
+    pending: VecDeque<RPend>,
+}
+impl Router {
+    fn new(seed: u32) -> Self {
+        Router {
+            share: ROUTER_START, prev: ROUTER_START, pi_adj: [[RIVALS[0].pi_mult, RIVALS[1].pi_mult, RIVALS[2].pi_mult]; 3],
+            win: [[[ExecQ::default(); W]; 3]; WIN], slot: 0, next_at: None, rr: Rng::new(seed ^ 0x9e37_79b9),
+            rbrk: [[Score::default(); 3]; 3], rall: [Score::default(); 3], pending: VecDeque::new(),
+        }
+    }
+    /// Pick the wholesaler for an order from broker `b` (randomized in proportion to shares, [EMSS]).
+    fn pick(&mut self, b: usize) -> usize {
+        let u = self.rr.next();
+        let mut acc = 0.;
+        for w in 0..W - 1 {
+            acc += self.share[b][w];
+            if u < acc {
+                return w;
+            }
+        }
+        W - 1
+    }
+    fn record(&mut self, b: usize, w: usize, x: &ExecQ) {
+        self.win[self.slot][b][w].add(x);
+    }
+    /// The trailing window's scorecard [broker][wholesaler].
+    fn card(&self) -> [[ExecQ; W]; 3] {
+        let mut c = [[ExecQ::default(); W]; 3];
+        for bucket in &self.win {
+            for b in 0..3 {
+                for w in 0..W {
+                    c[b][w].add(&bucket[b][w]);
+                }
+            }
+        }
+        c
+    }
+    /// Re-score every wholesaler at every broker and move shares toward the target; then rivals adapt.
+    fn rebalance(&mut self) {
+        let card = self.card();
+        self.prev = self.share;
+        for b in 0..3 {
+            let scored: Vec<usize> = (0..W).filter(|&w| card[b][w].orders >= MIN_CARD && card[b][w].quoted > 0. && card[b][w].shares > 0.).collect();
+            if scored.len() >= 2 {
+                let q: f64 = scored.iter().map(|&w| card[b][w].quoted).sum();
+                let eq_bar = scored.iter().map(|&w| card[b][w].eff).sum::<f64>() / q;
+                let mut by_pi = scored.clone();
+                by_pi.sort_by(|x, y| card[b][*y].pi_c_sh().unwrap().total_cmp(&card[b][*x].pi_c_sh().unwrap()).then(x.cmp(y)));
+                let mean_rank = (scored.len() - 1) as f64 / 2.;
+                // Target relative to the 606 starting split (which carries what we don't model: speed, capacity, history).
+                let raw: Vec<f64> = scored
+                    .iter()
+                    .map(|&w| {
+                        let rank = by_pi.iter().position(|x| *x == w).unwrap() as f64;
+                        ROUTER_START[b][w] * (-EQ_ELAST * 100. * (card[b][w].eq().unwrap() - eq_bar)).exp() * (-RANK_ELAST * (rank - mean_rank)).exp()
+                    })
+                    .collect();
+                // Wholesalers without enough orders keep their share; the scored ones split the rest.
+                let pool: f64 = scored.iter().map(|&w| self.share[b][w]).sum();
+                let sum: f64 = raw.iter().sum();
+                for (k, &w) in scored.iter().enumerate() {
+                    let target = raw[k] / sum * pool;
+                    self.share[b][w] += ROUTER_STEP * (target - self.share[b][w]);
+                }
+            }
+            floor_shares(&mut self.share[b]);
+            // Rivals: behind their starting share, improve prices a notch while the flow still pays (10 s markout
+            // > 0); well ahead, or losing money on this broker's flow, cut a notch ([EMSS]).
+            for r in 0..3 {
+                let (now, start) = (self.share[b][r + 1], ROUTER_START[b][r + 1]);
+                let c = &card[b][r + 1];
+                let mk = (c.shares > 0. && c.orders >= MIN_CARD).then(|| c.mk / c.shares);
+                let a = &mut self.pi_adj[b][r];
+                if now > start * (1. + RIVAL_BAND) || mk.is_some_and(|m| m < 0.) {
+                    *a -= RIVAL_STEP;
+                } else if now < start * (1. - RIVAL_BAND) && mk.is_some_and(|m| m > 0.) {
+                    *a += RIVAL_STEP;
+                }
+                *a = ((*a * 1e6).round() / 1e6).clamp(RIVAL_PI.0, RIVAL_PI.1);
+            }
+        }
+        self.slot = (self.slot + 1) % WIN;
+        self.win[self.slot] = [[ExecQ::default(); W]; 3];
+    }
+}
 
 /// Price improvement by Rule 605 order-size bucket (shares: <100, 100–499, 500–1,999, 2,000–4,999, 5,000–9,999,
 /// 10,000+), as a multiple of the broker's target. Direction from [CS-2019]: S&P 500 market orders were price
@@ -334,6 +625,9 @@ pub struct UsTotals {
     pub brk: [BrkTotals; 3],
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub syms: BTreeMap<String, SymTotals>,
+    /// Competition for flow: what every wholesaler got from every broker, and the routers' live shares.
+    #[serde(default)]
+    pub flow: FlowTotals,
 }
 impl UsTotals {
     fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64 + Copy) -> Self {
@@ -355,6 +649,7 @@ impl UsTotals {
             mk: a(self.mk, o.mk), mk_n: a(self.mk_n, o.mk_n), inv_usd: o.inv_usd, syms,
             notional_recv: f(self.notional_recv, o.notional_recv), reg_fees: f(self.reg_fees, o.reg_fees),
             brk: [0, 1, 2].map(|i| self.brk[i].zip(&o.brk[i], f)),
+            flow: self.flow.zip(&o.flow, f),
         }
     }
     pub fn plus(&self, o: &Self) -> Self {
@@ -363,6 +658,7 @@ impl UsTotals {
     pub fn minus(&self, o: &Self) -> Self {
         let mut d = self.zip(o, |x, y| x - y);
         d.inv_usd = self.inv_usd;
+        (d.flow.share, d.flow.prev, d.flow.pi_adj) = (self.flow.share, self.flow.prev, self.flow.pi_adj);
         d
     }
     /// Rule 605/606-style figures derived from the sums.
@@ -579,6 +875,8 @@ pub struct Wholesaler {
     pub log: Option<Vec<(Order, Decision, Q)>>,
     /// Routed orders by reason (TOXIC, EDGE, LIMIT) since start; not persisted.
     pub routed_why: [f64; 3],
+    /// Brokers' routers and the rival wholesalers.
+    router: Router,
 }
 
 const MAX_U: f64 = 3.3;
@@ -589,11 +887,52 @@ impl Wholesaler {
     pub fn new(cfg: Config, symbols: &[String]) -> Self {
         let names: Vec<Name> = symbols.iter().map(|s| Name { sym: s.clone(), beta: beta(s), ..Default::default() }).collect();
         let index: HashMap<String, usize> = symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
-        Wholesaler {
+        let router = Router::new(cfg.seed);
+        let mut w = Wholesaler {
             r: Rng::new(cfg.seed), cfg, spy: index.get("SPY").copied(), qqq: index.get("QQQ").copied(), names, index, next: None, clock: None,
             session: None, acct: HashMap::new(), brokers: [Score::default(); 3], everyone: Score::default(), pending: vec![], hedge_pos: 0., hedge_cash: 0.,
-            tot: UsTotals::default(), feed: VecDeque::new(), order_times: VecDeque::new(), log: None, routed_why: [0.; 3],
+            tot: UsTotals::default(), feed: VecDeque::new(), order_times: VecDeque::new(), log: None, routed_why: [0.; 3], router,
+        };
+        w.sync_flow();
+        w
+    }
+
+    /// Copy the routers' live state into the totals (what gets persisted and shown).
+    fn sync_flow(&mut self) {
+        let (r, f) = (&self.router, &mut self.tot.flow);
+        (f.share, f.prev, f.pi_adj) = (r.share, r.prev, r.pi_adj);
+    }
+
+    /// Resume the routers from saved totals (after a restart); ignored when they hold no valid shares.
+    pub fn restore_flow(&mut self, f: &FlowTotals) {
+        if valid_shares(&f.share) {
+            let r = &mut self.router;
+            (r.share, r.prev, r.pi_adj) = (f.share, if valid_shares(&f.prev) { f.prev } else { f.share }, f.pi_adj);
+            for row in r.pi_adj.iter_mut() {
+                for a in row.iter_mut() {
+                    *a = a.clamp(RIVAL_PI.0, RIVAL_PI.1);
+                }
+            }
+            self.sync_flow();
         }
+    }
+
+    /// The routers' trailing scorecard [broker][wholesaler] and the time of the next rebalance.
+    pub fn scorecard(&self) -> ([[ExecQ; W]; 3], Option<f64>) {
+        (self.router.card(), self.router.next_at)
+    }
+
+    /// Rebalance every router whose time has come (hourly sim time within the session).
+    fn maybe_rebalance(&mut self, t: f64) {
+        while let Some(n) = self.router.next_at.filter(|n| *n <= t) {
+            self.rebalance();
+            self.router.next_at = Some(n + REBAL_MS);
+        }
+    }
+    fn rebalance(&mut self) {
+        self.router.rebalance();
+        self.tot.flow.rebalances += 1.;
+        self.sync_flow();
     }
 
     pub fn ingest(&mut self, tick: &Tick) {
@@ -618,6 +957,9 @@ impl Wholesaler {
         self.session = Some((open, close));
         self.clock = Some(at.max(open));
         self.next = None;
+        // Rebalances fall on the hour from the open.
+        let k = ((at.max(open) - open) / REBAL_MS).floor() + 1.;
+        self.router.next_at = Some(open + k * REBAL_MS);
     }
     pub fn in_session(&self) -> bool {
         self.session.is_some()
@@ -654,6 +996,7 @@ impl Wholesaler {
         loop {
             let t_order = self.next.filter(|n| *n <= to);
             let t_due = self.pending.iter().flat_map(|p| p.due.iter().copied().chain(p.learn_due).chain(p.imp_due)).filter(|d| *d <= to).fold(f64::INFINITY, f64::min);
+            let t_due = self.router.pending.front().map(|p| p.due).filter(|d| *d <= to).map_or(t_due, |d| d.min(t_due));
             match t_order {
                 Some(t) if t <= t_due => {
                     self.resolve(t);
@@ -661,7 +1004,11 @@ impl Wholesaler {
                     clock = t;
                     if self.r.next() < self.rate(t) / max {
                         if let Some(o) = self.generate(t) {
-                            self.handle(o);
+                            self.maybe_rebalance(t);
+                            // The broker's router picks the wholesaler; PFOF is the same for all of them.
+                            let w = self.router.pick(o.broker);
+                            self.tot.flow.base_sh[o.broker] += ROUTER_START[o.broker][0] * o.qty;
+                            if w == 0 { self.handle(o) } else { self.rival_handle(&o, w - 1) }
                         }
                     }
                 }
@@ -673,6 +1020,7 @@ impl Wholesaler {
             }
         }
         self.clock = Some(clock.max(to));
+        self.maybe_rebalance(to);
         self.mark(to);
     }
 
@@ -770,7 +1118,7 @@ impl Wholesaler {
         let after = n.pos + if o.buy { -o.qty } else { o.qty };
         let reduces = after.abs() < n.pos.abs();
         // Improvement: the broker's target scaled by the order's 605 size bucket, cut when fair value leans toward the customer's side (keep min_edge).
-        let target = BROKERS[o.broker].pi_frac * size_pi(o.qty) * spread + if reduces { self.cfg.pi_reduce * spread } else { 0. };
+        let target = BROKERS[o.broker].pi_frac * self.cfg.pi_mult * size_pi(o.qty) * spread + if reduces { self.cfg.pi_reduce * spread } else { 0. };
         let room = if o.buy { q.ask - fair } else { fair - q.bid } - self.cfg.min_edge * spread;
         let pi = floor4(target.min(room)).max(self.cfg.pi_min);
         // At the quote or better, in $0.0001 steps; never worse than the quote.
@@ -856,6 +1204,9 @@ impl Wholesaler {
             if o.informed {
                 self.tot.sharp_slipped += 1.;
             }
+            let x = ExecQ { orders: 1., internal: 1., shares: o.qty, pi, eff, quoted, mk: 0. };
+            self.router.record(o.broker, 0, &x);
+            self.tot.flow.recv[o.broker][0].add(&x);
             if let Some(log) = self.log.as_mut() {
                 log.push((o.clone(), d.clone(), q));
             }
@@ -870,6 +1221,10 @@ impl Wholesaler {
             self.hedge(o.sym, o.t);
         } else {
             self.tot.routed += 1.;
+            // Routed out: the customer crosses the quote on an exchange (no PI, effective = quoted on the scorecard).
+            let x = ExecQ { orders: 1., internal: 0., shares: o.qty, pi: 0., eff: (q.ask - q.bid) * o.qty, quoted: (q.ask - q.bid) * o.qty, mk: 0. };
+            self.router.record(o.broker, 0, &x);
+            self.tot.flow.recv[o.broker][0].add(&x);
             if let Some(j) = ["TOXIC", "EDGE", "LIMIT"].iter().position(|w| *w == d.why) {
                 self.routed_why[j] += 1.;
             }
@@ -999,6 +1354,11 @@ impl Wholesaler {
                     if p.internal && p.informed {
                         self.tot.lost_sharp += p.dir * (m - p.mid0) * p.qty;
                     }
+                    if p.internal {
+                        let mk = p.dir * (m - p.px) * p.qty;
+                        self.tot.flow.recv[p.broker][0].mk += mk;
+                        self.router.win[self.router.slot][p.broker][0].mk += mk;
+                    }
                 }
             }
             if p.imp_due.is_some_and(|d| d <= t) {
@@ -1017,6 +1377,66 @@ impl Wholesaler {
         }
         // Keep pending in time order for determinism after swap_remove.
         self.pending.sort_by(|a, b| a.t.total_cmp(&b.t));
+        self.resolve_rivals(t);
+    }
+
+    /// Rivals' 10 s look back at their orders: their own toxicity record of each broker and their markout.
+    fn resolve_rivals(&mut self, t: f64) {
+        while self.router.pending.front().is_some_and(|p| p.due <= t) {
+            let p = self.router.pending.pop_front().unwrap();
+            let Some(m) = self.names[p.sym].mid(p.due) else { continue };
+            let bad = -p.dir * (m - p.mid0) > 0.5 * p.half.max(0.005);
+            for s in [&mut self.router.rbrk[p.rival][p.broker], &mut self.router.rall[p.rival]] {
+                s.n += 1.;
+                s.bad += bad as u8 as f64;
+            }
+            if p.internal {
+                let mk = p.dir * (m - p.px) * p.qty;
+                self.tot.flow.recv[p.broker][p.rival + 1].mk += mk;
+                self.router.win[self.router.slot][p.broker][p.rival + 1].mk += mk;
+            }
+        }
+    }
+
+    /// A rival wholesaler fills or routes an order it won: our pricing, simplified (no inventory, no account
+    /// records), with its own PI multiplier, fair-value noise and toxicity filter.
+    fn rival_handle(&mut self, o: &Order, r: usize) {
+        let n = &self.names[o.sym];
+        let Some(q) = n.usable(o.t) else { return };
+        let rv = &RIVALS[r];
+        let (mid, spread) = (q.mid(), q.ask - q.bid);
+        let half = spread / 2.;
+        let size_z = (o.qty * mid / self.cfg.notional_median).ln() / self.cfg.size_sigma;
+        let all = self.router.rall[r];
+        let base = if all.n > 0. { all.bad / all.n } else { 0. };
+        let b = self.router.rbrk[r][o.broker];
+        let excess = (b.bad - base * b.n) / (b.n + 20.);
+        let p_sharp = 1. / (1. + (-(rv.w_size * size_z + self.cfg.w_broker * 2. * excess - rv.bias)).exp());
+        let z = {
+            let (u, v) = (self.router.rr.next().max(1e-12), self.router.rr.next());
+            (-2. * u.ln()).sqrt() * (2. * std::f64::consts::PI * v).cos()
+        };
+        let w = q.bs + q.asz;
+        let micro = if w > 0. { (q.bid * q.asz + q.ask * q.bs) / w } else { mid };
+        let fair = mid + rv.w_micro * (micro - mid) + rv.noise * half * z;
+        let target = BROKERS[o.broker].pi_frac * self.router.pi_adj[o.broker][r] * size_pi(o.qty) * spread;
+        let room = if o.buy { q.ask - fair } else { fair - q.bid } - rv.min_edge * spread;
+        let pi = floor4(target.min(room)).max(self.cfg.pi_min);
+        let px = if o.buy { floor4(q.ask - pi).max(q.bid) } else { round4((q.bid + pi).min(q.ask)) };
+        let internal = p_sharp < rv.route_p;
+        let quoted = spread * o.qty;
+        let x = if internal {
+            let pi_usd = if o.buy { q.ask - px } else { px - q.bid } * o.qty;
+            ExecQ { orders: 1., internal: 1., shares: o.qty, pi: pi_usd, eff: 2. * (px - mid).abs() * o.qty, quoted, mk: 0. }
+        } else {
+            ExecQ { orders: 1., internal: 0., shares: o.qty, pi: 0., eff: quoted, quoted, mk: 0. }
+        };
+        self.router.record(o.broker, r + 1, &x);
+        self.tot.flow.recv[o.broker][r + 1].add(&x);
+        self.router.pending.push_back(RPend {
+            due: o.t + self.cfg.horizon * 1000., sym: o.sym, rival: r, broker: o.broker, dir: if o.buy { -1. } else { 1. },
+            px: if internal { px } else if o.buy { q.ask } else { q.bid }, mid0: mid, half, qty: o.qty, internal,
+        });
     }
 
     /// Mark everything to market at `t`: P&L and the per-name P&L the table shows.
@@ -1053,6 +1473,12 @@ impl Wholesaler {
                 self.trade_out(spy, -self.hedge_pos, at, Some("SPY·HEDGE"), true);
             }
         }
+        // The session's last scorecard period ends at the close.
+        if self.session.is_some() {
+            self.rebalance();
+        }
+        self.router.next_at = None;
+        self.router.pending.clear();
         self.mark(at);
         self.pending.clear();
         for n in &mut self.names {
@@ -1161,6 +1587,8 @@ async fn run(feed: Arc<Feed>, rt: Arc<Mutex<Runtime>>) {
         let mut r = rt.lock().unwrap();
         if let Some(mut b) = base {
             b.inv_usd = 0.; // a restart closes inventory at its last mark (already in pnl)
+            // The brokers' routers carry on from the saved shares and rival PI levels.
+            r.w.restore_flow(&b.flow);
             r.base = b;
         }
         r.first_ms = first;
@@ -1306,12 +1734,68 @@ fn real_block(db: Option<&Connection>, all: &UsTotals, today: &UsTotals) -> Valu
     })
 }
 
+/// Our share at each broker per hourly snapshot over the last `days` days: [[t ms, A, B, C]], oldest first.
+fn share_series(c: &Connection, days: i64) -> Vec<[f64; 4]> {
+    let from = now_ms() - days * 86_400_000;
+    let Ok(mut st) = c.prepare("SELECT t, json_extract(data, '$.flow.share') FROM mm_sim_hour WHERE book=?1 AND t>=?2 ORDER BY t") else { return vec![] };
+    let rows = st.query_map(params![KEY, from], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)));
+    rows.map(|it| {
+        it.filter_map(|x| x.ok())
+            .filter_map(|(t, s)| {
+                let s: [[f64; W]; 3] = serde_json::from_str(&s?).ok()?;
+                valid_shares(&s).then_some([t as f64, s[0][0], s[1][0], s[2][0]])
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The FLOW SHARE block: per broker every wholesaler's share now, before the last rebalance and at the start of
+/// today; the brokers' trailing scorecard; all-time execution quality; flow won or lost vs the 606 starting shares.
+pub fn flow_view(w: &Wholesaler, all: &UsTotals, day0: Option<&UsTotals>, series: Vec<[f64; 4]>) -> Value {
+    let f = &all.flow;
+    let (card, next) = w.scorecard();
+    let d0 = day0.map(|d| d.flow.share).filter(valid_shares);
+    let brokers: Vec<Value> = (0..3)
+        .map(|b| {
+            json!({
+                "name": BROKERS[b].name, "share": f.share[b], "prev": f.prev[b], "day0": d0.map(|s| s[b]), "start": ROUTER_START[b], "pi_adj": f.pi_adj[b],
+                "won_sh": f.recv[b][0].shares, "base_sh": f.base_sh[b],
+                "card": card[b].iter().map(|x| x.view()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    // Overall: shares weighted by each broker's order flow; scorecards pooled across brokers.
+    let overall: Vec<Value> = (0..W)
+        .map(|k| {
+            let mut c = ExecQ::default();
+            let mut a = ExecQ::default();
+            for b in 0..3 {
+                c.add(&card[b][k]);
+                a.add(&f.recv[b][k]);
+            }
+            let sh = |s: &[[f64; W]; 3]| (0..3).map(|b| BROKERS[b].share * s[b][k]).sum::<f64>();
+            json!({"name": WHOLESALERS[k], "like": if k == 0 { "us" } else { RIVALS[k - 1].like }, "share": sh(&f.share), "prev": sh(&f.prev),
+                "day0": d0.as_ref().map(sh), "start": sh(&ROUTER_START), "card": c.view(), "all": a.view(),
+                "pi_adj": if k == 0 { vec![w.cfg.pi_mult; 3] } else { (0..3).map(|b| f.pi_adj[b][k - 1]).collect::<Vec<_>>() },
+                "route_p": if k == 0 { w.cfg.route_p } else { RIVALS[k - 1].route_p }, "noise": if k == 0 { 0. } else { RIVALS[k - 1].noise }})
+        })
+        .collect();
+    let (won, base): (f64, f64) = (0..3).fold((0., 0.), |(x, y), b| (x + f.recv[b][0].shares, y + f.base_sh[b]));
+    json!({
+        "brokers": brokers, "wholesalers": overall, "won_sh": won, "base_sh": base, "won_vs_606": (base > 0.).then(|| won / base - 1.),
+        "rebalances": f.rebalances, "next_rebalance": next.and_then(|t| iso(t as i64)), "rebal_s": REBAL_MS / 1000., "window": WIN,
+        "series": series,
+    })
+}
+
 /// The /api/mm/sim/summary entry for `citadel_us` (None when the wholesaler isn't running).
 pub fn summary(db: Option<&Connection>) -> Option<Value> {
     let rt = RT.get()?;
     let r = rt.lock().unwrap();
     let all = cumulative(&r);
-    let today = db.and_then(start_of_today).map(|s| all.minus(&s)).unwrap_or_else(|| all.clone());
+    let day0 = db.and_then(start_of_today);
+    let today = day0.as_ref().map(|s| all.minus(s)).unwrap_or_else(|| all.clone());
     let now = now_ms();
     let first = r.first_ms.unwrap_or_else(|| r.started.timestamp_millis());
     let days = ((now - first) as f64 / 86_400_000.).max(1. / 1440.);
@@ -1333,6 +1817,7 @@ pub fn summary(db: Option<&Connection>) -> Option<Value> {
         },
         "brokers": BROKERS.iter().map(|b| json!({"name": b.name, "pfof": b.pfof, "pfof_spread": b.pfof_spread, "pi_frac": b.pi_frac, "limit_share": b.limit_share})).collect::<Vec<_>>(),
         "real": real_block(db, &all, &today),
+        "flow": flow_view(w, &all, day0.as_ref(), db.map(|c| share_series(c, 7)).unwrap_or_default()),
         "feed": feed,
     }))
 }
@@ -1641,24 +2126,33 @@ mod tests {
     const TARGETS: [(&str, f64, f64); 5] = [("eq", 0.30, 0.55), ("pi_c_sh", 0.20, 0.80), ("int_notional_pct", 0.85, 0.97), ("realized_share", 0.25, 0.85), ("realized_c_sh", 0.15, 0.60)];
 
     fn calib_figures(w: &Wholesaler) -> (Value, Vec<(&'static str, f64)>) {
-        let v = w.tot.view();
-        let realized_usd = w.tot.mk[3];
+        calib_figures_of(&w.tot)
+    }
+    fn calib_figures_of(tot: &UsTotals) -> (Value, Vec<(&'static str, f64)>) {
+        let v = tot.view();
+        let realized_usd = tot.mk[3];
         let figs = vec![
             ("eq", v["eq"].as_f64().unwrap_or(f64::NAN)),
             ("pi_c_sh", v["pi_c_sh"].as_f64().unwrap_or(f64::NAN)),
             ("int_notional_pct", v["int_notional_pct"].as_f64().unwrap_or(f64::NAN)),
             ("realized_share", v["realized_share"].as_f64().unwrap_or(f64::NAN)),
-            ("realized_c_sh", if w.tot.shares > 0. { realized_usd / w.tot.shares * 100. } else { f64::NAN }),
-            ("pfof_over_realized", if realized_usd > 0. { w.tot.pfof / realized_usd } else { f64::NAN }),
+            ("realized_c_sh", if tot.shares > 0. { realized_usd / tot.shares * 100. } else { f64::NAN }),
+            ("pfof_over_realized", if realized_usd > 0. { tot.pfof / realized_usd } else { f64::NAN }),
         ];
         (v, figs)
     }
 
     #[test]
     fn calibration_matches_published_605() {
-        let w = run_real(3, 4, 23_000);
-        let (v, figs) = calib_figures(&w);
-        assert!(w.tot.orders > 20_000., "orders {}", w.tot.orders);
+        // Four seeds (different customers, same tapes) pooled, one thread each: the 60 s markout behind the realized
+        // share varies ±0.13 from seed to seed on a 4-day fixture, too noisy to assert on one seed.
+        let ws: Vec<Wholesaler> = std::thread::scope(|s| {
+            let hs: Vec<_> = [3, 4, 5, 6].map(|seed| s.spawn(move || run_real(seed, 4, 23_000))).into_iter().collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let tot = ws.iter().skip(1).fold(ws[0].tot.clone(), |a, w| a.plus(&w.tot));
+        let (v, figs) = calib_figures_of(&tot);
+        assert!(tot.orders > 80_000., "orders {}", tot.orders);
         for ((k, x), (k2, lo, hi)) in figs.iter().zip(TARGETS.iter()) {
             assert_eq!(k, k2);
             assert!(*x >= *lo && *x <= *hi, "{k} = {x:.3}, published range {lo}–{hi}\n{}", serde_json::to_string_pretty(&v).unwrap());
@@ -1673,8 +2167,172 @@ mod tests {
         }
         // Accounting still closes after the new fees: capture − PFOF − hedge − reg fees + MTM = P&L.
         let sum = v["capture"].as_f64().unwrap() - v["pfof"].as_f64().unwrap() - v["hedge_cost"].as_f64().unwrap() - v["reg_fees"].as_f64().unwrap() + v["mtm"].as_f64().unwrap();
-        assert!((sum - w.tot.pnl).abs() < 1e-6);
-        assert!(w.tot.reg_fees > 0.);
+        assert!((sum - tot.pnl).abs() < 1e-6);
+        assert!(tot.reg_fees > 0.);
+        // Competition: every figure above is for the flow we won. Our overall share stays in a plausible band around
+        // the 606 start (21%), rivals keep flow, and each broker's shares are a split of its whole flow.
+        for w in &ws {
+            assert!(valid_shares(&w.router.share));
+            let fv = flow_view(w, &w.tot, None, vec![]);
+            let ours = fv["wholesalers"][0]["share"].as_f64().unwrap();
+            assert!((0.15..0.35).contains(&ours), "our share {ours}");
+            for k in 1..W {
+                assert!(fv["wholesalers"][k]["all"]["orders"].as_f64().unwrap() > 10_000.);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Competition for flow
+    // ------------------------------------------------------------------------------------------------------------
+
+    /// A scorecard entry: `orders` orders of 100 shares at a 1¢ spread with `pi` $/share improvement, `mk` $/share 10 s markout.
+    fn card_entry(orders: f64, pi: f64, mk: f64) -> ExecQ {
+        let shares = orders * 100.;
+        ExecQ { orders, internal: orders, shares, pi: pi * shares, eff: (0.01 - 2. * pi) * shares, quoted: 0.01 * shares, mk: mk * shares }
+    }
+
+    /// `secs` seconds of one realistic session for a desk with config `cfg`.
+    fn run_real_cfg(cfg: Config, secs: usize) -> Wholesaler {
+        let names: Vec<String> = REAL_NAMES.iter().map(|x| x.0.to_string()).collect();
+        let mut w = Wholesaler::new(cfg, &names);
+        let (_, ticks) = tape_real(41, OPEN, secs + 60);
+        w.begin(OPEN, CLOSE, OPEN);
+        let (mut i, mut t) = (0, OPEN);
+        while t < OPEN + secs as f64 * 1000. {
+            t += 1000.;
+            while i < ticks.len() && tick_t(&ticks[i]) <= t {
+                w.ingest(&ticks[i]);
+                i += 1;
+            }
+            w.advance(t - w.cfg.delay * 1000.);
+        }
+        w
+    }
+
+    #[test]
+    fn router_shifts_share_toward_better_pi() {
+        let mut r = Router::new(1);
+        // At BROKER A everyone gives 0.3¢ (E/Q 0.4) except RIVAL Y, which gives 0.45¢ (E/Q 0.1); RIVAL Z skimps at 0.1¢.
+        for (w, pi) in [(0, 0.003), (1, 0.003), (2, 0.0045), (3, 0.001)] {
+            r.win[0][0][w] = card_entry(200., pi, 0.001);
+        }
+        let before = r.share;
+        r.rebalance();
+        assert!(r.share[0][2] > before[0][2] * 1.2, "the best pricer gains: {:?} → {:?}", before[0], r.share[0]);
+        assert!(r.share[0][3] < before[0][3] * 0.9, "the skimper loses: {:?}", r.share[0]);
+        // Brokers with no scorecard data keep their split.
+        assert_eq!(r.share[1], before[1]);
+        // In the full sim: pricing more generously wins us flow; skimping loses it (same customers, same tape).
+        let (rich, cheap) = std::thread::scope(|s| {
+            let a = s.spawn(|| run_real_cfg(Config { seed: 3, pi_mult: 1.5, ..Config::default() }, 4 * 3600));
+            let b = s.spawn(|| run_real_cfg(Config { seed: 3, pi_mult: 0.5, ..Config::default() }, 4 * 3600));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let ours = |w: &Wholesaler| flow_view(w, &w.tot, None, vec![])["wholesalers"][0]["share"].as_f64().unwrap();
+        let start: f64 = (0..3).map(|b| BROKERS[b].share * ROUTER_START[b][0]).sum();
+        assert!(rich.tot.flow.rebalances >= 3.);
+        assert!(ours(&rich) > start * 1.1 && ours(&cheap) < start * 0.9, "share at PI ×1.5 {:.3}, ×0.5 {:.3}, start {start:.3}", ours(&rich), ours(&cheap));
+        let won = |w: &Wholesaler| w.tot.flow.recv.iter().map(|b| b[0].orders).sum::<f64>();
+        assert!(won(&rich) > won(&cheap));
+        // The tradeoff: more PI, less capture per share.
+        assert!(rich.tot.view()["capture_c_sh"].as_f64().unwrap() < cheap.tot.view()["capture_c_sh"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn rivals_adapt() {
+        let mut r = Router::new(1);
+        let a0 = r.pi_adj;
+        // BROKER A: X starved of flow but profitable → improves; Y far ahead → cuts; Z losing money → cuts.
+        r.share[0] = [0.20, 0.10, 0.50, 0.20];
+        for w in 0..W {
+            r.win[0][0][w] = card_entry(200., 0.003, if w == 3 { -0.002 } else { 0.001 });
+        }
+        r.rebalance();
+        // (Shares move halfway toward the 606 split first; X is still well below its start, Y well above.)
+        assert!(r.share[0][1] < ROUTER_START[0][1] * (1. - RIVAL_BAND) && r.share[0][2] > ROUTER_START[0][2] * (1. + RIVAL_BAND), "{:?}", r.share[0]);
+        assert!((r.pi_adj[0][0] - (a0[0][0] + RIVAL_STEP)).abs() < 1e-9, "X raises PI: {:?}", r.pi_adj[0]);
+        assert!((r.pi_adj[0][1] - (a0[0][1] - RIVAL_STEP)).abs() < 1e-9, "Y cuts PI: {:?}", r.pi_adj[0]);
+        assert!((r.pi_adj[0][2] - (a0[0][2] - RIVAL_STEP)).abs() < 1e-9, "Z cuts PI: {:?}", r.pi_adj[0]);
+        // Without scorecard data at a broker, rivals at their start hold still; PI stays within bounds however long it runs.
+        assert_eq!(r.pi_adj[1], a0[1]);
+        for _ in 0..100 {
+            r.share[0] = [0.7, 0.1, 0.1, 0.1];
+            r.win[r.slot][0][1] = card_entry(200., 0.003, 0.001);
+            r.rebalance();
+        }
+        assert!((r.pi_adj[0][0] - RIVAL_PI.1).abs() < 1e-9, "{:?}", r.pi_adj[0]);
+        // And a rival's quotes follow its PI multiplier: at ×1.4 it improves more than at ×0.6 (same order, same draw).
+        let names: Vec<String> = REAL_NAMES.iter().map(|x| x.0.to_string()).collect();
+        let mut w = Wholesaler::new(Config::default(), &names);
+        let (_, ticks) = tape_real(41, OPEN, 400);
+        for x in &ticks {
+            w.ingest(x);
+        }
+        w.begin(OPEN, CLOSE, OPEN + 300_000.);
+        let o = Order { t: OPEN + 300_000., sym: 6, buy: true, qty: 50., broker: 0, acct: 1, sharp: false, informed: false, limit: None };
+        let mut pi_at = |adj: f64| {
+            w.router.pi_adj[0][0] = adj;
+            w.router.rr = Rng::new(5);
+            let before = w.tot.flow.recv[0][1].pi;
+            w.rival_handle(&o, 0);
+            w.tot.flow.recv[0][1].pi - before
+        };
+        let (hi, lo) = (pi_at(1.4), pi_at(0.6));
+        assert!(hi > lo && lo > 0., "RIVAL X improvement ${hi} at ×1.4 vs ${lo} at ×0.6");
+    }
+
+    #[test]
+    fn shares_sum_to_one_per_broker() {
+        let mut r = Router::new(2);
+        // Extreme scorecards: one wholesaler far better than the rest at every broker, for many rebalances.
+        for _ in 0..50 {
+            for b in 0..3 {
+                for w in 0..W {
+                    r.win[r.slot][b][w] = card_entry(500., if w == 1 { 0.0049 } else { 0.0001 }, 0.001);
+                }
+            }
+            r.rebalance();
+            assert!(valid_shares(&r.share));
+            for b in 0..3 {
+                assert!((r.share[b].iter().sum::<f64>() - 1.).abs() < 1e-12);
+                assert!(r.share[b].iter().all(|x| *x >= SHARE_FLOOR - 1e-12), "floor kept: {:?}", r.share[b]);
+            }
+        }
+        assert!(r.share[0][1] > ROUTER_START[0][1], "the best one gained");
+        // In a full session, and in what is saved: the persisted shares are valid and survive plus/minus and a restart.
+        let w = run_session(8, 2 * 3600);
+        assert!(w.tot.flow.rebalances >= 1.);
+        assert!(valid_shares(&w.tot.flow.share));
+        let both = UsTotals::default().plus(&w.tot);
+        assert_eq!(both.flow.share, w.tot.flow.share);
+        assert_eq!(both.plus(&w.tot).minus(&w.tot).flow.share, w.tot.flow.share);
+        let saved: UsTotals = serde_json::from_str(&serde_json::to_string(&w.tot).unwrap()).unwrap();
+        let mut w2 = Wholesaler::new(Config::default(), &syms());
+        w2.restore_flow(&saved.flow);
+        assert_eq!(w2.router.share, w.router.share);
+        assert_eq!(w2.router.pi_adj, w.router.pi_adj);
+        // Older saved state has no flow block: it loads, and the routers keep the 606 start.
+        let mut v = serde_json::to_value(UsTotals::default()).unwrap();
+        v.as_object_mut().unwrap().remove("flow");
+        let old: UsTotals = serde_json::from_value(v).unwrap();
+        let mut w3 = Wholesaler::new(Config::default(), &syms());
+        w3.restore_flow(&old.flow);
+        assert_eq!(w3.router.share, ROUTER_START);
+    }
+
+    #[test]
+    fn competition_is_deterministic_with_a_seed() {
+        let (a, b) = std::thread::scope(|s| {
+            let (x, y) = (s.spawn(|| run_session(9, 3 * 3600)), s.spawn(|| run_session(9, 3 * 3600)));
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert!(a.tot.flow.rebalances >= 2.);
+        assert_eq!(a.tot, b.tot, "same seed, same tape: same orders, routing, rivals and shares");
+        assert_eq!(a.router.share, b.router.share);
+        assert_eq!(a.router.pi_adj, b.router.pi_adj);
+        let c = run_session(10, 3 * 3600);
+        assert_ne!(a.tot.flow.recv, c.tot.flow.recv, "another seed routes differently");
     }
 
     #[test]
@@ -1707,7 +2365,7 @@ mod tests {
     #[test]
     #[ignore]
     fn calibration_report() {
-        for seed in [3, 4, 5] {
+        for seed in std::env::var("CAL_SEEDS").map(|s| s.split(",").map(|x| x.parse().unwrap()).collect::<Vec<u32>>()).unwrap_or(vec![3, 4, 5]) {
             let w = run_real(seed, 4, 23_000);
             let (v, figs) = calib_figures(&w);
             println!("seed {seed}: orders {} pnl {:.0} net¢/sh {:.3} pfof¢/sh {:.3} eff_bp {:.3} realized_bp {:.3} impact_bp {:.3} mk {:?} int% {:.3}",
@@ -1725,6 +2383,56 @@ mod tests {
             println!("  lost_sharp {:.0} hedge_vol {:.0} netted {:.0} shares {:.0}", w.tot.lost_sharp, w.tot.hedge_vol, w.tot.netted, w.tot.shares);
             println!("  reg_fees {:.2} hedge {:.2} pfof {:.2} capture {:.2} mtm {:.2} sharp {}/{}", w.tot.reg_fees, w.tot.hedge_cost, w.tot.pfof, w.tot.capture,
                 v["mtm"].as_f64().unwrap(), w.tot.sharp_caught, w.tot.sharp_caught + w.tot.sharp_slipped);
+            let fv = flow_view(&w, &w.tot, None, vec![]);
+            for b in fv["brokers"].as_array().unwrap() {
+                println!("  {} share {} pi_adj {}", b["name"], b["share"], b["pi_adj"]);
+            }
+            for x in fv["wholesalers"].as_array().unwrap() {
+                println!("  {:<8} share {:.3} (start {:.3}) all {}", x["name"].as_str().unwrap(), x["share"].as_f64().unwrap(), x["start"].as_f64().unwrap(), x["all"]);
+            }
+            println!("  won vs 606 {:?} rebalances {}", fv["won_vs_606"].as_f64(), fv["rebalances"]);
+        }
+    }
+
+    /// How our share and economics respond to our PI policy, 2 realistic days per level:
+    /// `cargo test --release wholesale::tests::flow_response -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn flow_response() {
+        let levels = [0.5, 0.8, 1.0, 1.2, 1.5];
+        let ws: Vec<Wholesaler> = std::thread::scope(|s| {
+            let hs: Vec<_> = levels.map(|m| s.spawn(move || {
+                let names: Vec<String> = REAL_NAMES.iter().map(|x| x.0.to_string()).collect();
+                let mut w = Wholesaler::new(Config { seed: 3, pi_mult: m, ..Config::default() }, &names);
+                for d in 0..2 {
+                    let open = OPEN + d as f64 * 86_400_000.;
+                    let (_, ticks) = tape_real(41 + d as u32, open, 23_060);
+                    w.begin(open, open + 390. * 60_000., open);
+                    let (mut i, mut t) = (0, open);
+                    while t < open + 23_000_000. {
+                        t += 1000.;
+                        while i < ticks.len() && tick_t(&ticks[i]) <= t {
+                            w.ingest(&ticks[i]);
+                            i += 1;
+                        }
+                        w.advance(t - w.cfg.delay * 1000.);
+                    }
+                    w.close_session(t - w.cfg.delay * 1000.);
+                }
+                w
+            })).into_iter().collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (m, w) in levels.iter().zip(&ws) {
+            let fv = flow_view(w, &w.tot, None, vec![]);
+            let v = w.tot.view();
+            let sh: Vec<String> = (0..3).map(|b| format!("{:.3}", w.router.share[b][0])).collect();
+            println!("pi x{m}: share {:.3} by broker {:?} won vs 606 {:+.1}% pi c/sh {:.3} eq {:.3} capture c/sh {:.3} net c/sh {:.3} pnl {:.0} rival pi_adj {:?}",
+                fv["wholesalers"][0]["share"].as_f64().unwrap(), sh, fv["won_vs_606"].as_f64().unwrap() * 100., v["pi_c_sh"].as_f64().unwrap(), v["eq"].as_f64().unwrap(),
+                v["capture_c_sh"].as_f64().unwrap(), v["net_c_sh"].as_f64().unwrap(), w.tot.pnl, w.router.pi_adj);
+            for x in fv["wholesalers"].as_array().unwrap() {
+                println!("    {:<8} share {:.3} card {}", x["name"].as_str().unwrap(), x["share"].as_f64().unwrap(), x["card"]);
+            }
         }
     }
 
@@ -1801,7 +2509,7 @@ mod tests {
     #[ignore]
     fn memory_full_universe_hour() {
         let names: Vec<String> = (0..30).map(|i| format!("S{i}")).collect();
-        let mut w = Wholesaler::new(Config { rate: 8., ..Config::default() }, &names);
+        let mut w = Wholesaler::new(Config { rate: 38., ..Config::default() }, &names);
         let mut r = Rng::new(1);
         w.begin(OPEN, CLOSE, OPEN);
         let mut mids = vec![100.; 30];
