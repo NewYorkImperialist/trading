@@ -28,8 +28,18 @@
 //      wholesalers price the same IEX quotes with their own PI policy, toxicity filter and fair-value noise, and
 //      adapt: behind their starting share they improve prices a notch, well ahead they cut. Only the orders we win
 //      reach steps 2–6 (so every 605 figure above is for the flow we win). See ROUTER below.
+//   8. Real retail flow (mm.toml `us_flow = "real"`, the default; src/retail_flow.rs, docs/real-retail-flow.md Mode A).
+//      Step 1's synthetic orders are replaced by real retail prints: sub-penny FINRA TRF trades from Alpaca's delayed
+//      SIP feed, signed with the Barber et al. (2024) midpoint rule when the IEX quote is likely the NBBO (BJZZ
+//      otherwise; see Name::sign_quote), thinned to `real_share` (a stand-in for our share of all wholesalers' retail), assigned brokers A/B/C by
+//      the same mix, then routed by the brokers' routers as before. The desk's clock runs 905 s behind live (the SIP
+//      delay). Real retail is nearly uninformed, so the danger model (P(markout at 30 s < −5bp), a volatility gauge)
+//      sets risk, not routing: it tightens the name's inventory limit, makes the SPY hedge more eager and cuts price
+//      improvement in risky moments. No order is routed away on it. If SIP polling fails or falls behind, the desk
+//      switches to synthetic orders (with their informed accounts and toxicity routing) until it recovers.
 // Deterministic: the same seed and the same ticks give the same results (tests replay synthetic sessions).
 use crate::mmsim::Rng;
+use crate::retail_flow::{self as rf, RealPrint, NF};
 use crate::stream::{Feed, Tick};
 use chrono::{TimeZone, Utc};
 use rusqlite::{params, Connection};
@@ -46,6 +56,31 @@ pub const MARKOUTS: [f64; 4] = [1., 5., 30., 60.];
 const KEEP_MS: f64 = 200_000.;
 /// Quotes closer together than this are collapsed into one (the latest wins), bounding memory on busy names.
 const BUCKET_MS: f64 = 250.;
+/// Real-flow mode runs 905 s behind live, so quotes must cover delay + the 5-minute features + markouts:
+/// (905 + 300 + 60) s ≈ 1,270 s (docs/real-retail-flow.md §6). Coarser buckets and one IEX print per second keep
+/// that within the ~10 MB budget on the 256 MB machine (see tests::memory_real_flow_hour).
+const KEEP_REAL_MS: f64 = 1_270_000.;
+const BUCKET_REAL_MS: f64 = 500.;
+const PRINT_BUCKET_REAL_MS: f64 = 1000.;
+/// Real-print counts kept per minute for the screen.
+const PPM_MAX: usize = 30;
+
+/// Where customer orders come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowSrc {
+    /// The order generator (step 1).
+    Synthetic,
+    /// Real retail prints from the delayed SIP feed (step 8).
+    Real,
+}
+impl FlowSrc {
+    pub fn label(self) -> &'static str {
+        match self {
+            FlowSrc::Synthetic => "SYNTHETIC",
+            FlowSrc::Real => "REAL",
+        }
+    }
+}
 const QUOTE_MAX_AGE_MS: f64 = 15_000.;
 const FEED_MAX: usize = 60;
 
@@ -133,6 +168,22 @@ pub struct Config {
     /// Multiplier on our price-improvement targets (1 = the calibrated policy). More PI wins flow and costs capture.
     pub pi_mult: f64,
     pub seed: u32,
+    /// Configured order source (`us_flow` in mm.toml). Real needs `delay` ≥ the SIP delay (see Config::real).
+    pub flow: FlowSrc,
+    /// Share of all real retail prints we treat as sent to the four wholesalers in this sim (docs §6 step 5).
+    // assumption: 0.35, Citadel's ~35% of US retail volume (REAL "retail_share") as a crude stand-in; the prints are
+    // every wholesaler's flow, not Citadel's, and we can't see which is whose.
+    pub real_share: f64,
+    /// Danger → risk: risk = clamp((danger − lo)/(hi − lo), 0, 1). lo ≈ the median print's score, hi ≈ the top decile
+    /// of training scores (adverse rate ~32%; tests/fixtures/retail_toxicity_cases.json scores run 0.014–0.49).
+    pub danger_lo: f64,
+    pub danger_hi: f64,
+    // assumption (the next three): at full risk, cut price improvement by half, the name's inventory limit by half
+    // and the hedge threshold by half. The research shows dangerous prints are high-variance, positive-EV fills, so
+    // the response is less exposure, not refusal.
+    pub danger_pi: f64,
+    pub danger_lim: f64,
+    pub danger_hedge: f64,
 }
 // assumption (all toxicity/fair-value weights, skew, penalties, tolerance, route_p): hand-set model parameters,
 // tuned so the validation fixture lands inside the published ranges (tests::calibration_matches_published_605).
@@ -143,8 +194,15 @@ impl Default for Config {
             delay: 12., pi_min: 0.0001, pi_reduce: 0.1, taker_fee: 0.003, sec_fee: 20.60e-6, taf: 0.000166, taf_max: 8.30, auction_fee: 0.001,
             hedge_at: 1_000_000., sym_limit: 500_000., port_limit: 4_000_000., skew: 1.0, inv_penalty_bp: 0.1, min_edge: 0.05, tolerance: 1.0,
             route_p: 0.35, w_size: 0.4, w_acct: 3., w_broker: 6., w_vol: 0.3, tox_bias: 4.2, sharp_loss: 0.7, w_micro: 0.3, w_mom: 0.1, w_lead: 0.1,
-            pi_mult: 1., seed: 7,
+            pi_mult: 1., seed: 7, flow: FlowSrc::Synthetic, real_share: 0.35, danger_lo: 0.05, danger_hi: 0.30, danger_pi: 0.5, danger_lim: 0.5,
+            danger_hedge: 0.5,
         }
+    }
+}
+impl Config {
+    /// Real-flow configuration: real prints, the clock 905 s behind live.
+    pub fn real(seed: u32) -> Self {
+        Config { seed, flow: FlowSrc::Real, delay: rf::DELAY_MS as f64 / 1000., ..Config::default() }
     }
 }
 
@@ -584,6 +642,59 @@ impl BrkTotals {
     }
 }
 
+/// Where the flow came from and what the real-print pipeline did with it. Additive, except `mode` (1 real, 0
+/// synthetic) and `since` (ms of the last switch), which are live. Persisted inside UsTotals (no new tables).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SrcTotals {
+    /// Retail candidates handed to the desk; signed by BHJOS / BJZZ; unsigned (40–60% band, or BJZZ's middle);
+    /// dropped as possible half-penny midpoint crosses; signed but outside the NBBO proxy (TRF report latency);
+    /// arrived behind the desk's clock (after a fallback).
+    pub prints: f64,
+    pub bhjos: f64,
+    pub bjzz: f64,
+    pub unsigned: f64,
+    pub half_penny: f64,
+    pub outside: f64,
+    pub stale: f64,
+    /// Orders made from prints after thinning (sent to the routers), and orders we received by source.
+    pub routed_in: f64,
+    pub real_orders: f64,
+    pub synth_orders: f64,
+    /// Desk time (ms) run on each source, and source switches.
+    pub real_ms: f64,
+    pub synth_ms: f64,
+    pub switches: f64,
+    /// Danger and risk summed over our real orders (averages = ÷ real_orders).
+    pub danger_sum: f64,
+    pub risk_sum: f64,
+    #[serde(default)]
+    pub mode: f64,
+    #[serde(default)]
+    pub since: f64,
+}
+impl SrcTotals {
+    fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        SrcTotals {
+            prints: f(self.prints, o.prints), bhjos: f(self.bhjos, o.bhjos), bjzz: f(self.bjzz, o.bjzz), unsigned: f(self.unsigned, o.unsigned),
+            half_penny: f(self.half_penny, o.half_penny), outside: f(self.outside, o.outside), stale: f(self.stale, o.stale),
+            routed_in: f(self.routed_in, o.routed_in), real_orders: f(self.real_orders, o.real_orders), synth_orders: f(self.synth_orders, o.synth_orders),
+            real_ms: f(self.real_ms, o.real_ms), synth_ms: f(self.synth_ms, o.synth_ms), switches: f(self.switches, o.switches),
+            danger_sum: f(self.danger_sum, o.danger_sum), risk_sum: f(self.risk_sum, o.risk_sum), mode: o.mode, since: o.since,
+        }
+    }
+    pub fn view(&self) -> Value {
+        let per = |n: f64, d: f64| if d > 0. { Some(n / d) } else { None };
+        let signed = self.bhjos + self.bjzz;
+        json!({
+            "prints": self.prints, "signed": signed, "bhjos_pct": per(self.bhjos, signed), "bjzz_pct": per(self.bjzz, signed),
+            "unsigned_pct": per(self.unsigned, self.prints), "half_penny_pct": per(self.half_penny, self.prints), "outside_pct": per(self.outside, signed),
+            "stale": self.stale, "routed_in": self.routed_in, "real_orders": self.real_orders, "synth_orders": self.synth_orders,
+            "real_pct_time": per(self.real_ms, self.real_ms + self.synth_ms), "switches": self.switches,
+            "danger_avg": per(self.danger_sum, self.real_orders), "risk_avg": per(self.risk_sum, self.real_orders),
+        })
+    }
+}
+
 /// Additive totals for the whole desk (persisted every minute; `inv_usd` is live, not summed).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsTotals {
@@ -628,6 +739,9 @@ pub struct UsTotals {
     /// Competition for flow: what every wholesaler got from every broker, and the routers' live shares.
     #[serde(default)]
     pub flow: FlowTotals,
+    /// Flow source: real prints vs synthetic orders, and the switches between them.
+    #[serde(default)]
+    pub src: SrcTotals,
 }
 impl UsTotals {
     fn zip(&self, o: &Self, f: impl Fn(f64, f64) -> f64 + Copy) -> Self {
@@ -650,6 +764,7 @@ impl UsTotals {
             notional_recv: f(self.notional_recv, o.notional_recv), reg_fees: f(self.reg_fees, o.reg_fees),
             brk: [0, 1, 2].map(|i| self.brk[i].zip(&o.brk[i], f)),
             flow: self.flow.zip(&o.flow, f),
+            src: self.src.zip(&o.src, f),
         }
     }
     pub fn plus(&self, o: &Self) -> Self {
@@ -659,6 +774,7 @@ impl UsTotals {
         let mut d = self.zip(o, |x, y| x - y);
         d.inv_usd = self.inv_usd;
         (d.flow.share, d.flow.prev, d.flow.pi_adj) = (self.flow.share, self.flow.prev, self.flow.pi_adj);
+        (d.src.mode, d.src.since) = (self.src.mode, self.src.since);
         d
     }
     /// Rule 605/606-style figures derived from the sums.
@@ -730,6 +846,15 @@ pub struct Decision {
     pub fair: f64,
     /// Why an order was routed: "" (internalized), "TOXIC" (looks informed), "EDGE" (expected loss), "LIMIT".
     pub why: &'static str,
+    /// Real-flow orders: the danger model's score and the risk level it set (None for synthetic orders).
+    pub danger: Option<f64>,
+    pub risk: f64,
+}
+
+/// A real print's features for the danger model, all but `edge_bps` (set by decide() from our own price).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RealCtx {
+    pub x: [f64; NF],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -768,6 +893,27 @@ struct Pending {
     broker: usize,
     informed: bool,
     internal: bool,
+    /// Danger score of a real-flow order (NaN otherwise) and its 30 s markout in bp, for the calibration log.
+    danger: f64,
+    mk30: f64,
+}
+
+/// How much IEX history each name keeps: (quotes ms, quote bucket ms, prints ms, print bucket ms; 0 = every print).
+#[derive(Clone, Copy, Debug)]
+struct Keep {
+    quotes: f64,
+    bucket: f64,
+    prints: f64,
+    print_bucket: f64,
+}
+impl Keep {
+    fn for_delay(delay_s: f64) -> Keep {
+        if delay_s > 60. {
+            Keep { quotes: KEEP_REAL_MS, bucket: BUCKET_REAL_MS, prints: KEEP_REAL_MS, print_bucket: PRINT_BUCKET_REAL_MS }
+        } else {
+            Keep { quotes: KEEP_MS, bucket: BUCKET_MS, prints: 90_000., print_bucket: 0. }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -782,6 +928,9 @@ struct Name {
     pos: f64,
     cash: f64,
     tot: SymTotals,
+    /// Real-flow features (EWMA of size, last 60 s of signed prints) and the name's recent risk level (EWMA).
+    flow: rf::FlowState,
+    risk: f64,
 }
 impl Name {
     /// Latest IEX quote at or before `t` (a past-only read).
@@ -807,6 +956,18 @@ impl Name {
     fn mid(&self, t: f64) -> Option<f64> {
         self.at(t).map(|q| q.mid())
     }
+    /// The quote to sign a real print against (Barber et al.'s midpoint rule needs the NBBO). Mode A only has IEX,
+    /// which is often wider than the NBBO and off-centre, so a midpoint sign on it (or on the print-centred proxy in
+    /// at()) would mis-sign many prints. Use the fresh IEX quote only when it is at its tightest spread of the last
+    /// minute (×1.5, so a 0.5¢ name stays at 0.5¢ and a 10¢ name may be 15¢): then it is most likely the NBBO.
+    /// Otherwise None, and the caller falls back to BJZZ. Also returns the tightest spread seen in the last minute
+    /// (under a cent means the name quotes in half-pennies).
+    fn sign_quote(&self, t: f64) -> (Option<Q>, f64) {
+        let i = self.hist.partition_point(|q| q.t <= t);
+        let tight = self.hist.range(..i).rev().take_while(|x| x.t > t - 60_000.).map(|x| x.ask - x.bid).filter(|s| *s > 0.).fold(f64::INFINITY, f64::min);
+        let q = i.checked_sub(1).and_then(|k| self.hist.get(k)).copied();
+        (q.filter(|q| q.bid > 0. && q.ask > q.bid && t - q.t <= QUOTE_MAX_AGE_MS && q.ask - q.bid <= 1.5 * tight + 1e-9), tight)
+    }
     fn usable(&self, t: f64) -> Option<Q> {
         self.at(t).filter(|q| q.usable(t))
     }
@@ -823,25 +984,29 @@ impl Name {
         }
         if n > 0. { sum / n } else { 0. }
     }
-    fn ingest_quote(&mut self, q: Q) {
+    fn ingest_quote(&mut self, q: Q, keep: &Keep) {
         if let Some(last) = self.hist.back_mut() {
             if q.t < last.t {
                 return; // out of order: keep history monotone
             }
-            if (q.t / BUCKET_MS).floor() == (last.t / BUCKET_MS).floor() {
+            if (q.t / keep.bucket).floor() == (last.t / keep.bucket).floor() {
                 *last = q;
                 return;
             }
         }
         self.hist.push_back(q);
-        while self.hist.front().is_some_and(|f| q.t - f.t > KEEP_MS) {
+        while self.hist.front().is_some_and(|f| q.t - f.t > keep.quotes) {
             self.hist.pop_front();
         }
     }
-    fn ingest_trade(&mut self, t: f64, px: f64, size: f64) {
+    fn ingest_trade(&mut self, t: f64, px: f64, size: f64, keep: &Keep) {
         if self.prints.back().is_none_or(|p| p.0 <= t) {
-            self.prints.push_back((t, px));
-            while self.prints.len() > 1 && self.prints.front().is_some_and(|p| t - p.0 > 90_000.) {
+            match self.prints.back_mut() {
+                // One print per bucket is all the proxy needs (the latest at or before t).
+                Some(last) if keep.print_bucket > 0. && (t / keep.print_bucket).floor() == (last.0 / keep.print_bucket).floor() => *last = (t, px),
+                _ => self.prints.push_back((t, px)),
+            }
+            while self.prints.len() > 1 && self.prints.front().is_some_and(|p| t - p.0 > keep.prints) {
                 self.prints.pop_front();
             }
         }
@@ -877,6 +1042,21 @@ pub struct Wholesaler {
     pub routed_why: [f64; 3],
     /// Brokers' routers and the rival wholesalers.
     router: Router,
+    keep: Keep,
+    /// The order source in use now (cfg.flow is the configured one; Real falls back to Synthetic on a feed problem).
+    pub src: FlowSrc,
+    /// Real retail candidates waiting for the desk's clock, time-ordered.
+    real_q: VecDeque<RealPrint>,
+    /// Mode-A re-standardisation of the NBBO-dependent features.
+    recentre: rf::Recentre,
+    /// Portfolio risk level: EWMA of real orders' risk (drives hedge urgency).
+    pub port_risk: f64,
+    /// Per desk-minute counts [minute start ms, candidates, signed, orders to us], newest last.
+    pub ppm: VecDeque<[f64; 4]>,
+    /// Per internalized fill [danger (NaN: synthetic), 30 s markout bp, 60 s markout bp, t, name, shares] (tests only).
+    pub dlog: Option<Vec<[f64; 6]>>,
+    /// Every real candidate's (t, name, sign, signed by BHJOS) (tests only).
+    pub slog: Option<Vec<(f64, u16, i8, bool)>>,
 }
 
 const MAX_U: f64 = 3.3;
@@ -889,9 +1069,11 @@ impl Wholesaler {
         let index: HashMap<String, usize> = symbols.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
         let router = Router::new(cfg.seed);
         let mut w = Wholesaler {
-            r: Rng::new(cfg.seed), cfg, spy: index.get("SPY").copied(), qqq: index.get("QQQ").copied(), names, index, next: None, clock: None,
+            r: Rng::new(cfg.seed), keep: Keep::for_delay(cfg.delay), src: cfg.flow, cfg, spy: index.get("SPY").copied(), qqq: index.get("QQQ").copied(), names, index,
+            next: None, clock: None,
             session: None, acct: HashMap::new(), brokers: [Score::default(); 3], everyone: Score::default(), pending: vec![], hedge_pos: 0., hedge_cash: 0.,
             tot: UsTotals::default(), feed: VecDeque::new(), order_times: VecDeque::new(), log: None, routed_why: [0.; 3], router,
+            real_q: VecDeque::new(), recentre: rf::Recentre::default(), port_risk: 0., ppm: VecDeque::new(), dlog: None, slog: None,
         };
         w.sync_flow();
         w
@@ -940,13 +1122,13 @@ impl Wholesaler {
             Tick::Quote { sym, t, bid, ask, bid_size, ask_size } => {
                 if let Some(&i) = self.index.get(sym) {
                     if *bid > 0. && *ask > *bid {
-                        self.names[i].ingest_quote(Q { t: *t, bid: *bid, ask: *ask, bs: *bid_size, asz: *ask_size });
+                        self.names[i].ingest_quote(Q { t: *t, bid: *bid, ask: *ask, bs: *bid_size, asz: *ask_size }, &self.keep);
                     }
                 }
             }
             Tick::Trade { sym, t, px, size } => {
                 if let Some(&i) = self.index.get(sym) {
-                    self.names[i].ingest_trade(*t, *px, *size);
+                    self.names[i].ingest_trade(*t, *px, *size, &self.keep);
                 }
             }
         }
@@ -990,14 +1172,22 @@ impl Wholesaler {
             return;
         }
         let max = self.cfg.rate * MAX_U;
-        if self.next.is_none() {
+        let real = self.src == FlowSrc::Real;
+        if real { self.tot.src.real_ms += to - clock } else { self.tot.src.synth_ms += to - clock }
+        if !real && self.next.is_none() {
             self.next = Some(clock + self.gap(max));
         }
         loop {
-            let t_order = self.next.filter(|n| *n <= to);
+            let t_order = if real { self.real_q.front().map(|p| p.t) } else { self.next }.filter(|n| *n <= to);
             let t_due = self.pending.iter().flat_map(|p| p.due.iter().copied().chain(p.learn_due).chain(p.imp_due)).filter(|d| *d <= to).fold(f64::INFINITY, f64::min);
             let t_due = self.router.pending.front().map(|p| p.due).filter(|d| *d <= to).map_or(t_due, |d| d.min(t_due));
             match t_order {
+                Some(t) if t <= t_due && real => {
+                    self.resolve(t);
+                    clock = t;
+                    let p = self.real_q.pop_front().unwrap();
+                    self.on_print(p);
+                }
                 Some(t) if t <= t_due => {
                     self.resolve(t);
                     self.next = Some(t + self.gap(max));
@@ -1075,6 +1265,166 @@ impl Wholesaler {
         Some(Order { t, sym, buy, qty, broker: b, acct, sharp, informed, limit })
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // Real retail flow (step 8)
+    // ------------------------------------------------------------------------------------------------------------
+
+    /// Switch the order source at desk time `at` (a fallback to synthetic flow, or back to real prints).
+    pub fn set_source(&mut self, src: FlowSrc, at: f64) {
+        if src != self.src {
+            self.src = src;
+            self.next = None;
+            self.tot.src.switches += 1.;
+            self.tot.src.since = at;
+            if src == FlowSrc::Synthetic {
+                self.tot.src.stale += self.real_q.len() as f64;
+                self.real_q.clear();
+            }
+        }
+        self.tot.src.mode = (self.src == FlowSrc::Real) as u8 as f64;
+    }
+
+    /// Queue real retail candidates (time-ordered, from the poller). Prints behind the desk's clock, or arriving while
+    /// the desk runs on synthetic flow, are dropped and counted: the desk never rewinds and never bursts to catch up.
+    pub fn push_real(&mut self, prints: Vec<RealPrint>) {
+        let mut floor = self.real_q.back().map(|p| p.t).into_iter().chain(self.clock).fold(f64::NEG_INFINITY, f64::max);
+        for p in prints {
+            if self.src != FlowSrc::Real || self.session.is_none() || p.t < floor || p.sym as usize >= self.names.len() {
+                self.tot.src.stale += 1.;
+                continue;
+            }
+            floor = p.t;
+            self.real_q.push_back(p);
+        }
+    }
+
+    /// Move the clock to `to` without trading (the IEX stream is down): queued prints before it are skipped.
+    pub fn pause_to(&mut self, to: f64) {
+        let c = self.clock.map_or(to, |c| c.max(to));
+        self.clock = Some(c);
+        while self.real_q.front().is_some_and(|p| p.t < c) {
+            self.real_q.pop_front();
+            self.tot.src.stale += 1.;
+        }
+    }
+
+    fn ppm_add(&mut self, t: f64, k: usize) {
+        let m = (t / 60_000.).floor() * 60_000.;
+        if self.ppm.back().is_none_or(|x| x[0] < m) {
+            self.ppm.push_back([m, 0., 0., 0.]);
+            while self.ppm.len() > PPM_MAX {
+                self.ppm.pop_front();
+            }
+        }
+        if let Some(x) = self.ppm.back_mut() {
+            if x[0] == m {
+                x[k] += 1.;
+            }
+        }
+    }
+
+    /// One real retail candidate at the desk's clock: sign it (BHJOS on the IEX quote when it is likely the NBBO,
+    /// else BJZZ; see Name::sign_quote),
+    /// update the name's flow features, thin it to `real_share`, give it a broker, and let that broker's router send it.
+    fn on_print(&mut self, p: RealPrint) {
+        let (i, t) = (p.sym as usize, p.t);
+        self.tot.src.prints += 1.;
+        self.ppm_add(t, 1);
+        let (q, tight) = self.names[i].sign_quote(t);
+        let (sign, bhjos) = match q {
+            Some(q) => (rf::mid_sign(p.px, q.bid, q.ask), true),
+            None => (rf::bjzz_sign_grid(p.px, tight < 0.0075), false),
+        };
+        // Half-penny ticks (Rule 612 amendments, Nov 2025): x.xx25 / x.xx75 is the midpoint of a half-penny quote, a
+        // midpoint cross rather than a retail fill, wherever our quote can't tell the two apart.
+        if rf::half_penny_cross(p.px) && q.is_none_or(|q| q.ask - q.bid <= 0.01 + 1e-9) {
+            self.tot.src.half_penny += 1.;
+            return;
+        }
+        if let Some(l) = self.slog.as_mut() {
+            l.push((t, p.sym, sign, bhjos));
+        }
+        if sign == 0 {
+            self.tot.src.unsigned += 1.;
+            return;
+        }
+        if bhjos { self.tot.src.bhjos += 1. } else { self.tot.src.bjzz += 1. }
+        self.ppm_add(t, 2);
+        let s = sign as f64;
+        let prior = self.names[i].flow.observe(t, s, p.qty, rf::model().ewma_n);
+        if q.is_some_and(|q| p.px < q.bid - 1e-9 || p.px > q.ask + 1e-9) {
+            // Outside the quote (TRF report latency): it shaped the flow features, but it's no order (docs §6.3).
+            self.tot.src.outside += 1.;
+            return;
+        }
+        let (u_keep, ub) = (self.r.next(), self.r.next());
+        if u_keep >= self.cfg.real_share {
+            return;
+        }
+        let (mut b, mut bacc) = (0usize, BROKERS[0].share);
+        while ub > bacc && b < BROKERS.len() - 1 {
+            b += 1;
+            bacc += BROKERS[b].share;
+        }
+        // Prints are executions: no limit price, no account id, no ground truth on who's informed.
+        let o = Order { t, sym: i, buy: sign > 0, qty: p.qty, broker: b, acct: -1, sharp: false, informed: false, limit: None };
+        self.tot.src.routed_in += 1.;
+        self.maybe_rebalance(t);
+        let w = self.router.pick(b);
+        self.tot.flow.base_sh[b] += ROUTER_START[b][0] * o.qty;
+        if w == 0 {
+            self.ppm_add(t, 3);
+            let ctx = self.real_ctx(i, t, s, p.qty, p.odd, prior);
+            self.handle_ctx(o, ctx);
+        } else {
+            self.rival_handle(&o, w - 1);
+        }
+    }
+
+    /// The NBBO-proxy mid at the end of the second ending at `end` (the 1-second grid), None before open + 1 s.
+    fn grid_mid(&self, i: usize, end: f64) -> Option<f64> {
+        let (open, _) = self.session?;
+        if end < open + 1000. {
+            return None;
+        }
+        self.names[i].mid(end - 1e-3)
+    }
+
+    /// The danger model's features for a real print (past-only; `edge_bps` is filled in by decide()).
+    fn real_ctx(&self, i: usize, t: f64, s: f64, qty: f64, odd: bool, prior: rf::Prior) -> Option<RealCtx> {
+        let (open, close) = self.session?;
+        let q = self.names[i].usable(t)?;
+        let mid0 = q.mid();
+        let m = rf::model();
+        let lsize = qty.max(1.).ln();
+        let w = q.bs + q.asz;
+        // The grid's last complete second before the print.
+        let s0 = (t / 1000.).floor() * 1000.;
+        let mut ss = 0.;
+        for k in 0..300 {
+            let a = s0 - k as f64 * 1000.;
+            if a - 1000. < open + 1000. {
+                break;
+            }
+            if let (Some(x), Some(y)) = (self.grid_mid(i, a), self.grid_mid(i, a - 1000.)) {
+                ss += (x / y).ln().powi(2);
+            }
+        }
+        let mom = |back: f64| self.grid_mid(i, (s0 - back).max(open + 1000.)).map(|g| s * 1e4 * (mid0 / g - 1.)).unwrap_or(0.);
+        let tod = (t - open) / (close - open);
+        let x = [
+            lsize, lsize - prior.ewma, odd as u8 as f64, (1e4 * (q.ask - q.bid) / mid0).ln_1p(), if w > 0. { s * (q.bs - q.asz) / w } else { 0. },
+            (1e4 * ss.sqrt()).ln_1p(), mom(30_000.), mom(300_000.), s * prior.imb, prior.cnt.ln_1p(), tod, (tod < 15. / 390.) as u8 as f64,
+            (tod > 375. / 390.) as u8 as f64, m.is_etf(&self.names[i].sym) as u8 as f64, 0.,
+        ];
+        Some(RealCtx { x })
+    }
+
+    /// The name's inventory limit now: tightened by the order's risk or the name's recent risk, whichever is higher.
+    fn name_limit(&self, i: usize, r: f64) -> f64 {
+        self.cfg.sym_limit * (1. - self.cfg.danger_lim * r.max(self.names[i].risk))
+    }
+
     /// Fair value of a name at `t` from past data only.
     fn fair(&self, i: usize, t: f64) -> Option<(Q, f64)> {
         let n = &self.names[i];
@@ -1092,17 +1442,25 @@ impl Wholesaler {
             .map(|r| r * n.beta * mid)
             .unwrap_or(0.);
         let half = (q.ask - q.bid) / 2.;
-        let util = (n.pos * mid / self.cfg.sym_limit).clamp(-1., 1.);
+        // Inventory skew against the name's limit (tighter when the name has been risky: real flow only).
+        let util = (n.pos * mid / self.name_limit(i, 0.)).clamp(-1., 1.);
         Some((q, mid + self.cfg.w_micro * (micro - mid) + self.cfg.w_mom * mom + self.cfg.w_lead * lead - self.cfg.skew * half * util))
     }
 
     /// Internalize or route, and at what price, using only what is knowable at `o.t`.
+    #[allow(dead_code)] // used by tests
     pub fn decide(&self, o: &Order) -> Option<(Decision, Q)> {
+        self.decide_ctx(o, None)
+    }
+    /// As decide(); a real-flow order brings its danger-model features, and the danger score sets risk: a smaller
+    /// price improvement and a tighter inventory limit when risky. Real orders are never routed on toxicity.
+    pub fn decide_ctx(&self, o: &Order, ctx: Option<&mut RealCtx>) -> Option<(Decision, Q)> {
         let (q, fair) = self.fair(o.sym, o.t)?;
         let n = &self.names[o.sym];
         let mid = q.mid();
         let spread = q.ask - q.bid;
-        let a = self.acct.get(&o.acct).copied().unwrap_or_default();
+        let real = ctx.is_some();
+        let a =self.acct.get(&o.acct).copied().unwrap_or_default();
         let b = self.brokers[o.broker];
         let size_z = (o.qty * mid / self.cfg.notional_median).ln() / self.cfg.size_sigma;
         let vol_z = {
@@ -1114,28 +1472,61 @@ impl Wholesaler {
         let base = if self.everyone.n > 0. { self.everyone.bad / self.everyone.n } else { 0. };
         let excess = |s: Score, k: f64| (s.bad - base * s.n) / (s.n + k);
         let tox = self.cfg.w_size * size_z + self.cfg.w_acct * 2. * excess(a, 4.) + self.cfg.w_broker * 2. * excess(b, 20.) + self.cfg.w_vol * vol_z;
-        let p_sharp = 1. / (1. + (-(tox - self.cfg.tox_bias)).exp());
+        // Synthetic flow has informed accounts to catch; real retail flow (docs §5) has no predictable direction, so
+        // it is never routed as toxic.
+        let p_sharp = if real { 0. } else { 1. / (1. + (-(tox - self.cfg.tox_bias)).exp()) };
         let after = n.pos + if o.buy { -o.qty } else { o.qty };
         let reduces = after.abs() < n.pos.abs();
         // Improvement: the broker's target scaled by the order's 605 size bucket, cut when fair value leans toward the customer's side (keep min_edge).
         let target = BROKERS[o.broker].pi_frac * self.cfg.pi_mult * size_pi(o.qty) * spread + if reduces { self.cfg.pi_reduce * spread } else { 0. };
         let room = if o.buy { q.ask - fair } else { fair - q.bid } - self.cfg.min_edge * spread;
-        let pi = floor4(target.min(room)).max(self.cfg.pi_min);
-        // At the quote or better, in $0.0001 steps; never worse than the quote.
-        let px = if o.buy { floor4(q.ask - pi).max(q.bid) } else { round4((q.bid + pi).min(q.ask)) };
+        let price = |target: f64| {
+            let pi = floor4(target.min(room)).max(self.cfg.pi_min);
+            // At the quote or better, in $0.0001 steps; never worse than the quote.
+            if o.buy { floor4(q.ask - pi).max(q.bid) } else { round4((q.bid + pi).min(q.ask)) }
+        };
+        let mut px = price(target);
+        let (mut danger, mut r) = (None, 0.);
+        if let Some(c) = ctx {
+            // The danger model sees the edge of our uncut price; the cut then follows from its score.
+            let s = if o.buy { 1. } else { -1. };
+            c.x[NF - 1] = s * 1e4 * (px - mid) / mid;
+            let m = rf::model();
+            let (mean, std) = self.recentre.stats(m);
+            let d = m.score_with(&c.x, &mean, &std).0;
+            r = rf::risk(d, self.cfg.danger_lo, self.cfg.danger_hi);
+            danger = Some(d);
+            px = price(target * (1. - self.cfg.danger_pi * r));
+        }
+        let lim = self.name_limit(o.sym, r);
         let edge = if o.buy { px - fair } else { fair - px };
         let avg_move = n.avg_move(o.t, self.cfg.horizon * 1000., 180_000.);
-        let pen = self.cfg.inv_penalty_bp / 1e4 * ((after * mid).powi(2) - (n.pos * mid).powi(2)) / self.cfg.sym_limit;
+        let pen = self.cfg.inv_penalty_bp / 1e4 * ((after * mid).powi(2) - (n.pos * mid).powi(2)) / lim;
         let exp = o.qty * (edge - p_sharp * self.cfg.sharp_loss * avg_move) - pen;
-        let within = (after * mid).abs() <= self.cfg.sym_limit * 1.5;
+        let within = (after * mid).abs() <= lim * 1.5;
         let keep = exp > -o.qty * self.cfg.tolerance * spread / 2. && p_sharp < self.cfg.route_p;
         let toxic = p_sharp >= self.cfg.route_p;
         let why = if toxic { "TOXIC" } else if !keep { "EDGE" } else if !(within || reduces) { "LIMIT" } else { "" };
-        Some((Decision { internalize: keep && (within || reduces), px, p_sharp, fair, why }, q))
+        Some((Decision { internalize: keep && (within || reduces), px, p_sharp, fair, why, danger, risk: r }, q))
     }
 
     fn handle(&mut self, o: Order) {
-        let Some((d, q)) = self.decide(&o) else { return };
+        self.handle_ctx(o, None)
+    }
+    fn handle_ctx(&mut self, o: Order, mut ctx: Option<RealCtx>) {
+        let Some((d, q)) = self.decide_ctx(&o, ctx.as_mut()) else { return };
+        if let (Some(c), Some(dg)) = (&ctx, d.danger) {
+            // Risk memory: the name's (fast) and the portfolio's (slow); Mode-A feature statistics (past orders only).
+            self.recentre.push(&c.x);
+            let n = &mut self.names[o.sym];
+            n.risk = 0.9 * n.risk + 0.1 * d.risk;
+            self.port_risk = 0.98 * self.port_risk + 0.02 * d.risk;
+            self.tot.src.real_orders += 1.;
+            self.tot.src.danger_sum += dg;
+            self.tot.src.risk_sum += d.risk;
+        } else {
+            self.tot.src.synth_orders += 1.;
+        }
         let b = &BROKERS[o.broker];
         let mid = q.mid();
         let name = &mut self.names[o.sym];
@@ -1212,7 +1603,7 @@ impl Wholesaler {
             }
             self.pending.push(Pending {
                 t: o.t, sym: o.sym, due: MARKOUTS.iter().map(|h| o.t + h * 1000.).collect(), learn_due: Some(o.t + horizon), imp_due: Some(o.t + IMPACT_MS), dir, qty: o.qty,
-                px: d.px, mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: true,
+                px: d.px, mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: true, danger: d.danger.unwrap_or(f64::NAN), mk30: f64::NAN,
             });
             self.push_feed(Fill {
                 t: o.t, sym, side: if dir > 0. { "BUY" } else { "SELL" }, qty: o.qty, px: d.px, pi: Some(pi / o.qty * 100.),
@@ -1232,7 +1623,7 @@ impl Wholesaler {
             // Routed orders still teach the toxicity model: we watch how the price moved after them.
             self.pending.push(Pending {
                 t: o.t, sym: o.sym, due: vec![], learn_due: Some(o.t + horizon), imp_due: Some(o.t + IMPACT_MS), dir, qty: o.qty, px: if o.buy { q.ask } else { q.bid },
-                mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: false,
+                mid0: mid, half: (q.ask - q.bid) / 2., acct: o.acct, broker: o.broker, informed: o.informed, internal: false, danger: d.danger.unwrap_or(f64::NAN), mk30: f64::NAN,
             });
             self.push_feed(Fill {
                 t: o.t, sym, side: if dir > 0. { "BUY" } else { "SELL" }, qty: o.qty, px: if o.buy { q.ask } else { q.bid }, pi: None,
@@ -1290,12 +1681,14 @@ impl Wholesaler {
         d
     }
 
-    /// Trim a name over its limit, then hedge the portfolio's beta delta with SPY when it passes `hedge_at`.
+    /// Trim a name over its limit, then hedge the portfolio's beta delta with SPY when it passes `hedge_at`. With
+    /// real flow both tighten with risk: the name's limit with its recent risk, the hedge threshold with the portfolio's.
     fn hedge(&mut self, i: usize, t: f64) {
         if let Some(mid) = self.names[i].mid(t) {
             let notional = self.names[i].pos * mid;
-            if notional.abs() > self.cfg.sym_limit {
-                let target = (notional.signum() * self.cfg.sym_limit * 0.8 / mid).round();
+            let lim = self.name_limit(i, 0.);
+            if notional.abs() > lim {
+                let target = (notional.signum() * lim * 0.8 / mid).round();
                 let d = target - self.names[i].pos;
                 self.cross(i, d, t, None);
             }
@@ -1303,11 +1696,16 @@ impl Wholesaler {
         self.hedge_beta(t);
     }
 
+    /// Beta-delta threshold for the SPY hedge now (lower = more eager when the portfolio's recent flow was risky).
+    pub fn hedge_at(&self) -> f64 {
+        self.cfg.hedge_at * (1. - self.cfg.danger_hedge * self.port_risk)
+    }
+
     pub fn hedge_beta(&mut self, t: f64) {
         let Some(spy) = self.spy else { return };
         let Some(m) = self.names[spy].mid(t) else { return };
         let d = self.beta_delta(t);
-        if d.abs() > self.cfg.hedge_at {
+        if d.abs() > self.hedge_at() {
             let shares = (-d / m).round();
             self.cross(spy, shares, t, Some("SPY·HEDGE"));
         }
@@ -1330,6 +1728,12 @@ impl Wholesaler {
                             self.tot.resolved += 1.;
                             if p.dir * (m - p.px) > 0. {
                                 self.tot.wins += 1.;
+                            }
+                            p.mk30 = p.dir * (m - p.px) / p.px * 1e4;
+                        }
+                        if h == 3 {
+                            if let Some(l) = self.dlog.as_mut() {
+                                l.push([p.danger, p.mk30, p.dir * (m - p.px) / p.px * 1e4, p.t, p.sym as f64, p.qty]);
                             }
                         }
                     }
@@ -1484,7 +1888,11 @@ impl Wholesaler {
         for n in &mut self.names {
             n.hist.clear();
             n.prints.clear();
+            n.flow.reset();
+            n.risk = 0.;
         }
+        self.real_q.clear();
+        self.port_risk = 0.;
         self.session = None;
         self.next = None;
     }
@@ -1496,6 +1904,16 @@ impl Wholesaler {
     fn live_positions(&self) -> HashMap<String, (f64, f64)> {
         let t = self.clock.unwrap_or(0.);
         self.names.iter().map(|n| (n.sym.clone(), (n.pos, n.mid(t).unwrap_or(0.)))).collect()
+    }
+
+    /// Approximate heap held by the desk (allocated capacity, not just length).
+    pub fn mem_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let names: usize = self.names.iter().map(|n| n.hist.capacity() * size_of::<Q>() + n.prints.capacity() * 16 + n.flow.mem_bytes() + n.sym.capacity()).sum();
+        let pending: usize = self.pending.capacity() * size_of::<Pending>() + self.pending.iter().map(|p| p.due.capacity() * 8).sum::<usize>();
+        names + pending + self.real_q.capacity() * size_of::<RealPrint>() + self.router.pending.capacity() * size_of::<RPend>()
+            + self.acct.capacity() * (size_of::<i64>() + size_of::<Score>() + 8) + self.feed.capacity() * (size_of::<Fill>() + 8)
+            + self.order_times.capacity() * 8 + self.ppm.capacity() * 32 + self.tot.syms.len() * (size_of::<SymTotals>() + 64)
     }
 
     pub fn max_name_util(&self) -> f64 {
@@ -1518,6 +1936,8 @@ struct Runtime {
     session: Option<(i64, i64)>,
 }
 static RT: OnceLock<Arc<Mutex<Runtime>>> = OnceLock::new();
+/// The delayed-SIP poller (real-flow mode only).
+static SIP: OnceLock<Arc<Mutex<rf::Sip>>> = OnceLock::new();
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -1556,6 +1976,10 @@ fn save_minute(c: &Connection, t: i64, tot: &UsTotals, hourly: bool) -> rusqlite
             params![KEY, t, tot.pnl, serde_json::to_string(&slim).unwrap_or_default()])?;
     }
     tx.execute("INSERT OR IGNORE INTO mm_sim_meta(k, v) VALUES ('us_first_ms', ?1)", params![t.to_string()])?;
+    if tot.src.mode == 1. {
+        // The book's history before this minute ran on synthetic orders only; real prints from here on (same book key).
+        tx.execute("INSERT OR IGNORE INTO mm_sim_meta(k, v) VALUES ('us_real_flow_from_ms', ?1)", params![t.to_string()])?;
+    }
     tx.execute("DELETE FROM mm_sim_pts WHERE book=?1 AND t < ?2", params![KEY, t - 30 * 86_400_000])?;
     tx.commit()
 }
@@ -1601,6 +2025,14 @@ async fn run(feed: Arc<Feed>, rt: Arc<Mutex<Runtime>>) {
         let ticks = feed.take_ticks();
         let now = Utc::now();
         let live = feed.is_live(now);
+        // Real prints the poller has finished fetching, how far it has fetched, and whether it is keeping up.
+        let (prints, through, healthy) = match SIP.get() {
+            Some(s) => {
+                let mut s = s.lock().unwrap();
+                (s.take_ready(), s.through_ms(), s.healthy(now.timestamp_millis()))
+            }
+            None => (vec![], None, false),
+        };
         {
             let mut r = rt.lock().unwrap();
             for t in &ticks {
@@ -1614,14 +2046,21 @@ async fn run(feed: Arc<Feed>, rt: Arc<Mutex<Runtime>>) {
             match session {
                 Some((open, close)) if to >= open && to < close => {
                     r.market_open = true;
+                    // Real prints while the poller keeps up; synthetic orders otherwise (shown on screen). The desk
+                    // waits for prints it hasn't fetched yet, so it never runs past them.
+                    let real = r.w.cfg.flow == FlowSrc::Real && healthy;
                     if !r.w.in_session() {
-                        r.w.begin(open as f64, close as f64, to as f64);
+                        let at = if real { through.unwrap_or(open as f64).min(to as f64) } else { to as f64 };
+                        r.w.begin(open as f64, close as f64, at);
                     }
+                    r.w.set_source(if real { FlowSrc::Real } else { FlowSrc::Synthetic }, to as f64);
+                    r.w.push_real(prints);
+                    let to = if real { through.unwrap_or(open as f64).min(to as f64) } else { to as f64 };
                     // Only advance on a live stream: an outage pauses the desk instead of trading on stale quotes.
                     if live {
-                        r.w.advance(to as f64);
+                        r.w.advance(to);
                     } else {
-                        r.w.clock = Some(to as f64);
+                        r.w.pause_to(to);
                     }
                 }
                 Some((_, close)) if r.w.in_session() && to >= close => {
@@ -1656,25 +2095,44 @@ async fn run(feed: Arc<Feed>, rt: Arc<Mutex<Runtime>>) {
     }
 }
 
-/// Start the simulated stock wholesaler on the bot's IEX stream (day mode). Off with `us_sim = false` in mm.toml.
+/// `us_flow` in mm.toml: "real" (the default) or "synthetic". Anything else is synthetic.
+pub fn flow_setting(toml_text: Option<&str>) -> FlowSrc {
+    let v = toml_text.and_then(|t| t.parse::<toml::Table>().ok()).and_then(|t| t.get("us_flow").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()));
+    match v.as_deref() {
+        None | Some("real") => FlowSrc::Real,
+        _ => FlowSrc::Synthetic,
+    }
+}
+
+/// Start the simulated stock wholesaler on the bot's IEX stream (day mode only; main.rs never calls this in demo
+/// mode, so demo never polls the network). Off with `us_sim = false` in mm.toml; `us_flow` picks the order source.
 pub fn start(feed: Arc<Feed>, symbols: Vec<String>) {
-    let on = std::fs::read_to_string("mm.toml")
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .map(|t| t.get("us_sim").and_then(|v| v.as_bool()).unwrap_or(true))
-        .unwrap_or(false);
+    let text = std::fs::read_to_string("mm.toml").ok();
+    let on = text.as_deref().and_then(|t| t.parse::<toml::Table>().ok()).map(|t| t.get("us_sim").and_then(|v| v.as_bool()).unwrap_or(true)).unwrap_or(false);
     if !on || RT.get().is_some() {
         return;
     }
     feed.enable_tap();
     let started = Utc::now();
-    let cfg = Config { seed: (started.timestamp() as u64 % 4_294_967_295) as u32, ..Config::default() };
+    let seed = (started.timestamp() as u64 % 4_294_967_295) as u32;
+    let flow = flow_setting(text.as_deref());
+    let cfg = if flow == FlowSrc::Real { Config::real(seed) } else { Config { seed, ..Config::default() } };
     let rt = Arc::new(Mutex::new(Runtime {
         w: Wholesaler::new(cfg, &symbols), base: UsTotals::default(), started, first_ms: None, market_open: false, stream_live: false, session: None,
     }));
     let _ = RT.set(rt.clone());
+    if flow == FlowSrc::Real {
+        let sip = Arc::new(Mutex::new(rf::Sip::new(&symbols)));
+        let _ = SIP.set(sip.clone());
+        tokio::spawn(rf::run(sip, session_at));
+    }
     tokio::spawn(run(feed, rt));
-    println!("us wholesaler: simulated retail wholesaler on {} IEX names (history in {})", symbols.len(), db_path());
+    println!(
+        "us wholesaler: simulated retail wholesaler on {} IEX names, {} (history in {})",
+        symbols.len(),
+        if flow == FlowSrc::Real { "real retail prints from delayed SIP, T−905 s, ≤ 20 req/min of the shared key" } else { "synthetic order flow" },
+        db_path()
+    );
 }
 
 /// Totals at the start of today (ET): the last hourly snapshot at or before midnight.
@@ -1810,7 +2268,7 @@ pub fn summary(db: Option<&Connection>) -> Option<Value> {
         "live": {
             "market_open": r.market_open, "stream_live": r.stream_live,
             "session": r.session.map(|(o, c)| json!({"open": iso(o), "close": iso(c)})),
-            "clock": (t > 0.).then(|| iso(t as i64)), "lag_s": w.cfg.delay,
+            "clock": (t > 0.).then(|| iso(t as i64)), "lag_s": if t > 0. && r.market_open { ((now as f64 - t) / 1000.).round() } else { w.cfg.delay },
             "session_pnl": w.tot.pnl, "orders_per_s": w.orders_per_sec(), "inv_usd": w.tot.inv_usd,
             "beta_delta": w.beta_delta(t), "hedge_spy": w.hedge_pos, "port_util": (w.beta_delta(t).abs() / w.cfg.port_limit).min(1.),
             "name_util": w.max_name_util().min(1.), "sym_limit": w.cfg.sym_limit, "port_limit": w.cfg.port_limit,
@@ -1818,8 +2276,45 @@ pub fn summary(db: Option<&Connection>) -> Option<Value> {
         "brokers": BROKERS.iter().map(|b| json!({"name": b.name, "pfof": b.pfof, "pfof_spread": b.pfof_spread, "pi_frac": b.pi_frac, "limit_share": b.limit_share})).collect::<Vec<_>>(),
         "real": real_block(db, &all, &today),
         "flow": flow_view(w, &all, day0.as_ref(), db.map(|c| share_series(c, 7)).unwrap_or_default()),
+        "source": source_view(w, &all, &today, SIP.get().map(|s| s.lock().unwrap()).as_deref(), now),
         "feed": feed,
     }))
+}
+
+/// The FLOW SOURCE block: configured vs current source, why, real-print counts per minute, the signing pipeline's
+/// tallies, the danger model's risk, and the poller's request budget.
+pub fn source_view(w: &Wholesaler, all: &UsTotals, today: &UsTotals, sip: Option<&rf::Sip>, now: i64) -> Value {
+    let m = rf::model();
+    let why = match (w.cfg.flow, w.src, sip) {
+        (FlowSrc::Synthetic, _, _) => "configured: us_flow = \"synthetic\"",
+        (_, FlowSrc::Real, _) => "real prints",
+        (_, _, None) => "no SIP poller",
+        (_, _, Some(s)) => match s.status {
+            "auth" => "SIP refused (403/401): retrying every 5 min",
+            "backoff" => "rate limited (429): paused",
+            "error" => "SIP network error: retrying",
+            _ if s.cursor_ns.is_some() => "SIP poller behind: skipping ahead",
+            _ => "waiting for the first SIP window",
+        },
+    };
+    let poller = sip.map(|s| {
+        let lag = s.cursor_ns.map(|c| ((now - rf::DELAY_MS).min(s.session.map_or(i64::MAX, |x| x.1)) as f64 - c as f64 / 1e6) / 1000.);
+        json!({"status": s.status, "req_min": s.req_min(now), "req_cap": 60_000 / rf::MIN_GAP_MS, "requests": s.total, "n429": s.n429, "errors": s.errors,
+            "remaining": s.remaining, "backoff_s": ((s.backoff_until - now).max(0) as f64 / 1000.), "gaps": s.gaps, "gap_s": s.gap_s, "abandoned": s.abandoned,
+            "behind_s": lag, "last_ok": s.last_ok.and_then(iso), "trades": s.trades_seen, "candidates": s.cands_seen, "pages_last": s.pages_last,
+            "last_error": s.last_error, "mem_kb": s.mem_bytes() as f64 / 1024.})
+    });
+    json!({
+        "cfg": w.cfg.flow.label(), "now": w.src.label(), "why": why, "delay_s": w.cfg.delay, "real_share": w.cfg.real_share,
+        "since": (all.src.since > 0.).then(|| iso(all.src.since as i64)),
+        "ppm": w.ppm.iter().collect::<Vec<_>>(),
+        "all": all.src.view(), "today": today.src.view(),
+        "risk": {"port": w.port_risk, "hedge_at": w.hedge_at(), "max_name": w.names.iter().map(|n| n.risk).fold(0., f64::max),
+            "lo": w.cfg.danger_lo, "hi": w.cfg.danger_hi, "pi_cut": w.cfg.danger_pi, "lim_cut": w.cfg.danger_lim, "hedge_cut": w.cfg.danger_hedge,
+            "model": m.version, "auc": m.auc, "recentred": w.recentre.n >= rf::RECENTRE_N},
+        "poller": poller,
+        "mem_kb": w.mem_bytes() as f64 / 1024.,
+    })
 }
 
 /// The live cumulative P&L (the history endpoint's last point).
@@ -2529,5 +3024,399 @@ mod tests {
         }
         let hist: usize = w.names.iter().map(|n| n.hist.len()).sum();
         println!("orders {} pending {} hist {} feed {} accts {}", w.tot.orders, w.pending.len(), hist, w.feed.len(), w.acct.len());
+        println!("approx heap {:.1} MB", w.mem_bytes() as f64 / 1e6);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Real retail flow: replay of tests/fixtures/retail_replay.json.gz (python/gen_retail_replay_fixture.py), no network
+    // ------------------------------------------------------------------------------------------------------------
+
+    #[derive(Deserialize)]
+    struct Fx {
+        open_ms: f64,
+        close_ms: f64,
+        names: Vec<String>,
+        /// [name, t, bid, ask, bid size, ask size] / [name, t, px, size] / [name, t, px, size, exchange, conditions];
+        /// t in ms from the open, prices in $0.0001.
+        iex_quotes: Vec<(usize, f64, i64, i64, f64, f64)>,
+        iex_trades: Vec<(usize, f64, i64, f64)>,
+        sip: Vec<(usize, f64, i64, f64, String, Vec<String>, i8)>,
+        stats: Value,
+    }
+    fn fixture() -> &'static Fx {
+        static F: OnceLock<Fx> = OnceLock::new();
+        F.get_or_init(|| {
+            use std::io::Read;
+            let mut s = String::new();
+            flate2::read::GzDecoder::new(&include_bytes!("../tests/fixtures/retail_replay.json.gz")[..]).read_to_string(&mut s).unwrap();
+            serde_json::from_str(&s).unwrap()
+        })
+    }
+    /// The IEX ticks (time-ordered) and the SIP rows reduced to retail candidates exactly as the poller reduces a page.
+    fn fixture_feed(fx: &Fx) -> (Vec<Tick>, Vec<RealPrint>) {
+        let px = |p: i64| p as f64 / 1e4;
+        let mut ticks: Vec<Tick> = fx.iex_quotes.iter().map(|q| Tick::Quote { sym: fx.names[q.0].clone(), t: fx.open_ms + q.1, bid: px(q.2), ask: px(q.3), bid_size: q.4, ask_size: q.5 })
+            .chain(fx.iex_trades.iter().map(|x| Tick::Trade { sym: fx.names[x.0].clone(), t: fx.open_ms + x.1, px: px(x.2), size: x.3 }))
+            .collect();
+        ticks.sort_by(|a, b| tick_t(a).total_cmp(&tick_t(b)));
+        let mut prints: Vec<RealPrint> = fx.sip.iter().filter(|r| rf::is_candidate(&r.4, &r.5, px(r.2)))
+            .map(|r| RealPrint { t: fx.open_ms + r.1, sym: r.0 as u16, px: px(r.2), qty: r.3, odd: r.5.iter().any(|c| c == "I") }).collect();
+        prints.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.sym.cmp(&b.sym)));
+        (ticks, prints)
+    }
+
+    /// Replay the fixture hour the way the runtime does: IEX ticks arrive `delay` ahead of the desk's clock, the
+    /// poller hands over 10 s windows of prints, and (real flow) the desk never runs past the fetched window.
+    fn replay(cfg: Config, secs: f64) -> Wholesaler {
+        let fx = fixture();
+        let (ticks, prints) = fixture_feed(fx);
+        let mut w = Wholesaler::new(cfg, &fx.names);
+        w.log = Some(vec![]);
+        w.dlog = Some(vec![]);
+        w.slog = Some(vec![]);
+        let (open, delay) = (fx.open_ms, w.cfg.delay * 1000.);
+        w.begin(open, fx.close_ms, open);
+        let real = w.cfg.flow == FlowSrc::Real;
+        let (mut i, mut j, mut t) = (0, 0, open);
+        while t < open + secs * 1000. {
+            t += 1000.;
+            while i < ticks.len() && tick_t(&ticks[i]) <= t + delay {
+                w.ingest(&ticks[i]);
+                i += 1;
+            }
+            if real {
+                let through = (t / 10_000.).floor() * 10_000.;
+                let mut batch = vec![];
+                while j < prints.len() && prints[j].t < through {
+                    batch.push(prints[j]);
+                    j += 1;
+                }
+                w.push_real(batch);
+                w.advance(t.min(through));
+                assert!(w.clock.unwrap() <= through.max(open), "the desk never runs past the prints it has");
+            } else {
+                w.advance(t);
+            }
+        }
+        w.close_session(t);
+        w
+    }
+    /// Share of true retail fills signed on the right side, [BHJOS, BJZZ], and how many true retail fills were signed.
+    fn sign_accuracy(w: &Wholesaler) -> ([f64; 2], f64) {
+        let fx = fixture();
+        let key = |sym: u16, t: f64| (sym, (t * 10.).round() as i64);
+        let truth: HashMap<(u16, i64), i8> = fx.sip.iter().filter(|r| r.6 != 0).map(|r| (key(r.0 as u16, fx.open_ms + r.1), r.6)).collect();
+        let (mut ok, mut n) = ([0f64; 2], [0f64; 2]);
+        for &(t, sym, sign, bh) in w.slog.as_ref().unwrap() {
+            if let (Some(&tr), true) = (truth.get(&key(sym, t)), sign != 0) {
+                let k = if bh { 0 } else { 1 };
+                n[k] += 1.;
+                ok[k] += (tr == sign) as u8 as f64;
+            }
+        }
+        ([ok[0] / n[0], ok[1] / n[1]], n[0] + n[1])
+    }
+    fn real_cfg(seed: u32) -> Config {
+        Config::real(seed)
+    }
+    fn synth_cfg(seed: u32) -> Config {
+        Config { flow: FlowSrc::Synthetic, ..Config::real(seed) }
+    }
+
+    #[test]
+    fn real_flow_replay_signs_thins_and_routes() {
+        let fx = fixture();
+        let a = replay(real_cfg(3), 3660.);
+        let s = &a.tot.src;
+        // The pipeline: lit, derivatively priced and round-penny prints never reach the desk; of the candidates,
+        // most are signed by the midpoint rule, the half-penny midpoint crosses are dropped, a few are outside the quote.
+        let (_, prints) = fixture_feed(fx);
+        let retail = fx.stats["retail"].as_f64().unwrap();
+        assert_eq!(s.prints, prints.len() as f64);
+        assert!(s.prints < fx.sip.len() as f64 * 0.95 && s.prints > retail);
+        let signed = s.bhjos + s.bjzz;
+        assert!(signed > 0.75 * retail && signed < 1.05 * (retail + fx.stats["nonretail"].as_f64().unwrap()), "signed {signed} of {retail} retail fills");
+        assert!(s.bhjos > 0.1 * signed && s.bjzz > 0.1 * signed, "both methods in use: {s:?}");
+        assert!(s.half_penny > 0.5 * fx.stats["half_cross"].as_f64().unwrap(), "half-penny crosses dropped: {}", s.half_penny);
+        assert!(s.unsigned > 0. && s.outside > 0. && s.outside < 0.13 * s.bhjos, "{s:?}");
+        // Signing accuracy against the fixture's true sides: a wrong side is a different customer order.
+        let (acc, n) = sign_accuracy(&a);
+        assert!(n > 0.7 * retail && acc[0] > 0.9 && acc[1] > 0.85, "accuracy BHJOS {:.3} BJZZ {:.3} over {n}", acc[0], acc[1]);
+        // Thinning to real_share, then the routers' split: ~35% of signed in-quote prints go out, ~21% of those reach us.
+        let inq = s.bhjos + s.bjzz - s.outside;
+        assert!((s.routed_in / inq - 0.35).abs() < 0.02, "thinned {} of {inq}", s.routed_in);
+        assert!(s.real_orders > 0.12 * s.routed_in && s.real_orders < 0.35 * s.routed_in);
+        assert_eq!(s.synth_orders, 0.);
+        assert_eq!(a.tot.orders, s.real_orders, "every order we handled was a real print");
+        // Real orders are never routed away as toxic; fills stay at the quote or better in $0.0001 steps.
+        assert_eq!(a.routed_why[0], 0.);
+        let log = a.log.as_ref().unwrap();
+        assert!(log.len() > 500, "fills {}", log.len());
+        for (o, d, q) in log {
+            assert!(o.acct == -1 && !o.informed && o.limit.is_none() && d.danger.is_some());
+            if o.buy { assert!(d.px <= q.ask + 1e-9 && d.px >= q.bid - 1e-9) } else { assert!(d.px >= q.bid - 1e-9 && d.px <= q.ask + 1e-9) }
+            assert!(((d.px * 1e4).round() - d.px * 1e4).abs() < 1e-6);
+        }
+        // Retail sides are close to balanced and sizes are tiny (median 1–2 shares), as measured.
+        let buys = log.iter().filter(|x| x.0.buy).count() as f64 / log.len() as f64;
+        let mut q: Vec<f64> = log.iter().map(|x| x.0.qty).collect();
+        q.sort_by(f64::total_cmp);
+        assert!((0.4..0.6).contains(&buys) && q[q.len() / 2] <= 3., "buys {buys} median {}", q[q.len() / 2]);
+        // Deterministic with a seed; another seed thins differently.
+        let b = replay(real_cfg(3), 3660.);
+        assert_eq!(a.tot, b.tot);
+        assert_ne!(replay(real_cfg(4), 3660.).tot.src.routed_in, a.tot.src.routed_in);
+        // The per-minute counts the screen shows add up.
+        let ppm_signed: f64 = a.ppm.iter().map(|x| x[2]).sum();
+        assert!(ppm_signed <= s.bhjos + s.bjzz && a.ppm.len() == PPM_MAX);
+    }
+
+    #[test]
+    fn real_flow_danger_sets_risk_not_routing() {
+        let w = replay(real_cfg(5), 3660.);
+        // The score ranks volatility: the riskiest fifth of our real fills moves (|30 s markout|) far more than the
+        // safest fifth, while their mean markout is no worse (dangerous fills are high-variance, not adverse).
+        let mut d: Vec<[f64; 6]> = w.dlog.clone().unwrap().into_iter().filter(|x| x[0].is_finite() && x[1].is_finite()).collect();
+        assert!(d.len() > 500, "{}", d.len());
+        d.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let k = d.len() / 5;
+        let abs = |s: &[[f64; 6]]| s.iter().map(|x| x[1].abs()).sum::<f64>() / s.len() as f64;
+        let (lo, hi) = (&d[..k], &d[d.len() - k..]);
+        assert!(abs(hi) > 1.3 * abs(lo), "|markout| safest {:.2}bp vs riskiest {:.2}bp", abs(lo), abs(hi));
+        assert!(w.tot.src.risk_sum > 0. && w.tot.src.danger_sum / w.tot.src.real_orders < 0.5);
+        // Same order, same book: a riskier moment gets less price improvement and a tighter limit, never a TOXIC route.
+        let fx = fixture();
+        let (ticks, _) = fixture_feed(fx);
+        let mut w = Wholesaler::new(real_cfg(1), &fx.names);
+        for x in ticks.iter().filter(|x| tick_t(x) <= fx.open_ms + 1_200_000.) {
+            w.ingest(x);
+        }
+        w.begin(fx.open_ms, fx.close_ms, fx.open_ms + 1_000_000.);
+        let t = fx.open_ms + 1_000_000.;
+        let o = Order { t, sym: 5, buy: true, qty: 5., broker: 0, acct: -1, sharp: false, informed: false, limit: None };
+        let prior = rf::Prior { ewma: 1., imb: 0., cnt: 5. };
+        let mut calm = w.real_ctx(5, t, 1., 5., true, prior).unwrap();
+        let mut wild = calm.clone();
+        calm.x[5] = rf::model().mean[5] - rf::model().std[5];
+        wild.x[5] = rf::model().mean[5] + 3. * rf::model().std[5];
+        let (dc, q) = w.decide_ctx(&o, Some(&mut calm)).unwrap();
+        let (dw, _) = w.decide_ctx(&o, Some(&mut wild)).unwrap();
+        assert!(dw.danger.unwrap() > dc.danger.unwrap() && dw.risk > dc.risk, "{:?} vs {:?}", dw.danger, dc.danger);
+        assert!(q.ask - dw.px < q.ask - dc.px, "less improvement when risky: {} vs {}", q.ask - dw.px, q.ask - dc.px);
+        assert!(dw.internalize && dc.internalize && dw.why == "" && dw.p_sharp == 0.);
+        assert!(w.name_limit(5, dw.risk) < w.name_limit(5, dc.risk) && w.name_limit(5, 0.) == w.cfg.sym_limit);
+        w.port_risk = 1.;
+        assert!((w.hedge_at() - 0.5 * w.cfg.hedge_at).abs() < 1e-9);
+    }
+
+    #[test]
+    fn real_flow_falls_back_to_synthetic_and_back() {
+        let fx = fixture();
+        let (ticks, prints) = fixture_feed(fx);
+        let mut w = Wholesaler::new(real_cfg(2), &fx.names);
+        let open = fx.open_ms;
+        w.begin(open, fx.close_ms, open);
+        let mut i = 0;
+        let mut feed = |w: &mut Wholesaler, to: f64| {
+            while i < ticks.len() && tick_t(&ticks[i]) <= to + 905_000. {
+                w.ingest(&ticks[i]);
+                i += 1;
+            }
+        };
+        let batch = |a: f64, b: f64| prints.iter().filter(|p| p.t >= a && p.t < b).copied().collect::<Vec<_>>();
+        // 10 minutes on real prints.
+        feed(&mut w, open + 600_000.);
+        w.set_source(FlowSrc::Real, open);
+        w.push_real(batch(open, open + 600_000.));
+        w.advance(open + 600_000.);
+        let real_orders = w.tot.src.real_orders;
+        assert!(real_orders > 50. && w.tot.src.synth_orders == 0.);
+        // The poller fails: synthetic orders for the next 5 minutes, prints arriving meanwhile are dropped, not queued.
+        w.set_source(FlowSrc::Synthetic, open + 600_000.);
+        w.push_real(batch(open + 600_000., open + 700_000.));
+        assert_eq!(w.real_q.len(), 0);
+        feed(&mut w, open + 900_000.);
+        w.advance(open + 900_000.);
+        assert!(w.tot.src.synth_orders > 100., "synthetic fallback trades: {}", w.tot.src.synth_orders);
+        assert_eq!(w.tot.src.real_orders, real_orders);
+        // Recovered: real again; prints from before the clock are skipped (never replayed late or in a burst).
+        w.set_source(FlowSrc::Real, open + 900_000.);
+        w.push_real(batch(open + 890_000., open + 1_200_000.));
+        assert!(w.real_q.front().unwrap().t >= open + 900_000.);
+        feed(&mut w, open + 1_200_000.);
+        w.advance(open + 1_200_000.);
+        assert!(w.tot.src.real_orders > real_orders);
+        let s = &w.tot.src;
+        assert_eq!((s.switches, s.mode, s.since), (2., 1., open + 900_000.));
+        assert!(s.stale > 0. && s.real_ms > 0. && s.synth_ms > 0.);
+        // The switch is part of the persisted state, and older state without it still loads.
+        let saved: UsTotals = serde_json::from_str(&serde_json::to_string(&w.tot).unwrap()).unwrap();
+        assert_eq!(saved.src, w.tot.src);
+        let mut v = serde_json::to_value(UsTotals::default()).unwrap();
+        v.as_object_mut().unwrap().remove("src");
+        let old: UsTotals = serde_json::from_value(v).unwrap();
+        assert_eq!(old.plus(&w.tot).src.mode, 1.);
+        assert_eq!(w.tot.plus(&w.tot).minus(&w.tot).src.since, s.since);
+        // mm.toml: real by default, synthetic on request.
+        assert_eq!(flow_setting(None), FlowSrc::Real);
+        assert_eq!(flow_setting(Some("us_sim = true")), FlowSrc::Real);
+        assert_eq!(flow_setting(Some("us_flow = \"real\"")), FlowSrc::Real);
+        assert_eq!(flow_setting(Some("us_flow = \"synthetic\"")), FlowSrc::Synthetic);
+        assert_eq!(flow_setting(Some("us_flow = \"bogus\"")), FlowSrc::Synthetic);
+        assert_eq!(flow_setting(Some(include_str!("../mm.toml"))), FlowSrc::Real);
+        let _: crate::mm::MmConfig = toml::from_str(include_str!("../mm.toml")).expect("the recorder still reads mm.toml");
+        // The screen's block.
+        let v = source_view(&w, &w.tot, &w.tot, None, open as i64 + 2_200_000);
+        assert_eq!((v["cfg"].as_str(), v["now"].as_str()), (Some("REAL"), Some("REAL")));
+        assert!(v["ppm"].as_array().unwrap().len() > 5 && v["all"]["signed"].as_f64().unwrap() > 1000., "{v}");
+    }
+
+    /// One config replayed on the fixture hour with several seeds (one thread each): pooled totals and the desks.
+    fn pooled(cfg: impl Fn(u32) -> Config + Sync, seeds: &[u32]) -> (UsTotals, Vec<Wholesaler>) {
+        let ws: Vec<Wholesaler> = std::thread::scope(|s| {
+            let hs: Vec<_> = seeds.iter().map(|&k| { let c = cfg(k); s.spawn(move || replay(c, 3660.)) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let tot = ws.iter().skip(1).fold(ws[0].tot.clone(), |a, w| a.plus(&w.tot));
+        (tot, ws)
+    }
+
+    /// Share-weighted mean of a per-fill markout column (1: 30 s, 2: 60 s) in bp, and its jackknife standard error
+    /// over (name, 10-minute) blocks: fills in the same block share the same price moves, so blocks are the
+    /// independent units (one hour × 6 names = 36 blocks), not fills.
+    fn block_mean_se(ws: &[Wholesaler], col: usize) -> (f64, f64) {
+        let open = fixture().open_ms;
+        let mut blocks: BTreeMap<(i64, i64), (f64, f64)> = BTreeMap::new();
+        for x in ws.iter().flat_map(|w| w.dlog.as_ref().unwrap().iter()).filter(|x| x[col].is_finite()) {
+            let b = blocks.entry((x[4] as i64, ((x[3] - open) / 600_000.).floor() as i64)).or_default();
+            b.0 += x[col] * x[5];
+            b.1 += x[5];
+        }
+        let (s, w) = blocks.values().fold((0., 0.), |a, b| (a.0 + b.0, a.1 + b.1));
+        let k = blocks.len() as f64;
+        let loo: Vec<f64> = blocks.values().map(|b| (s - b.0) / (w - b.1)).collect();
+        let m = loo.iter().sum::<f64>() / k;
+        (s / w, ((k - 1.) / k * loo.iter().map(|x| (x - m).powi(2)).sum::<f64>()).sqrt())
+    }
+
+    #[test]
+    fn real_flow_calibration_vs_synthetic() {
+        // Same quotes, same desk; only the customers differ. The research expects real retail (no informed accounts)
+        // to keep more of the effective spread (higher realized spread, lower price impact) than our synthetic flow,
+        // whose sharp accounts know the next 10 s. One hour of tape can't resolve the ~0.1bp of 60 s impact the
+        // research measured (block standard errors are ~1bp here; see real_flow_report), so assert the direction on
+        // the totals and "no worse beyond two standard errors" on the block estimates.
+        let seeds = [3, 4, 5, 6];
+        let (real, wr) = pooled(real_cfg, &seeds);
+        let (syn, wsy) = pooled(synth_cfg, &seeds);
+        let (vr, vs) = (real.view(), syn.view());
+        let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(f64::NAN);
+        assert!(f(&vr, "realized_bp") > f(&vs, "realized_bp") && f(&vr, "impact_bp") < f(&vs, "impact_bp"), "real {vr}\nsynthetic {vs}");
+        for col in [1, 2] {
+            let ((rm, rse), (sm, sse)) = (block_mean_se(&wr, col), block_mean_se(&wsy, col));
+            assert!(rm > sm - 2. * (rse * rse + sse * sse).sqrt(), "markout col {col}: real {rm:.3}±{rse:.3} vs synthetic {sm:.3}±{sse:.3}");
+        }
+        assert!(f(&vr, "eq") > 0.2 && f(&vr, "eq") < 0.9 && f(&vr, "int_pct") > 0.85, "{vr}");
+        assert_eq!(real.src.synth_orders + syn.src.real_orders, 0.);
+    }
+
+    /// The calibration report on real vs synthetic flow:
+    /// `cargo test --release wholesale::tests::real_flow_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_flow_report() {
+        let seeds = [3, 4, 5, 6, 7, 8];
+        let (real, wr) = pooled(real_cfg, &seeds);
+        let (syn, wsy) = pooled(synth_cfg, &seeds);
+        let keys = ["orders", "shares", "int_pct", "int_notional_pct", "eq", "pi_c_sh", "eff_bp", "realized_bp", "impact_bp", "realized_share", "capture_c_sh",
+            "pfof_c_sh", "net_c_sh", "odd_lot_pct", "win_rate"];
+        let (vr, vs) = (real.view(), syn.view());
+        println!("{:<18} {:>12} {:>12}", "figure", "REAL PRINTS", "SYNTHETIC");
+        for k in keys {
+            println!("{k:<18} {:>12.4} {:>12.4}", vr[k].as_f64().unwrap_or(f64::NAN), vs[k].as_f64().unwrap_or(f64::NAN));
+        }
+        println!("markouts 1/5/30/60 s bp: real {} synthetic {}", vr["markout_bp"], vs["markout_bp"]);
+        for (col, h) in [(1, 30), (2, 60)] {
+            let ((rm, rse), (sm, sse)) = (block_mean_se(&wr, col), block_mean_se(&wsy, col));
+            println!("{h} s markout (share-weighted, block jackknife): real {rm:+.3} ± {rse:.3} bp, synthetic {sm:+.3} ± {sse:.3} bp");
+        }
+        let sh = |t: &UsTotals| t.shares / t.orders.max(1.);
+        println!("shares/order real {:.1} synthetic {:.1}", sh(&real), sh(&syn));
+        println!("by broker real {}", vr["by_broker"]);
+        println!("by broker synthetic {}", vs["by_broker"]);
+        println!("source {}", real.src.view());
+        println!("routed why TOXIC/EDGE/LIMIT real {:?} synthetic {:?}", wr.iter().fold([0.; 3], |a, w| [a[0] + w.routed_why[0], a[1] + w.routed_why[1], a[2] + w.routed_why[2]]),
+            wsy.iter().fold([0.; 3], |a, w| [a[0] + w.routed_why[0], a[1] + w.routed_why[1], a[2] + w.routed_why[2]]));
+        let (acc, n) = sign_accuracy(&wr[0]);
+        println!("signing accuracy on true retail fills: BHJOS {:.3}, BJZZ(grid) {:.3}, {n} signed", acc[0], acc[1]);
+        let mut d: Vec<[f64; 6]> = wr.iter().flat_map(|w| w.dlog.clone().unwrap()).filter(|x| x[0].is_finite() && x[1].is_finite()).collect();
+        d.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        println!("danger quintile: mean danger · mean 30 s markout bp · mean |30 s markout| bp · P(markout < −5bp) · n");
+        for q in 0..5 {
+            let s = &d[q * d.len() / 5..(q + 1) * d.len() / 5];
+            let n = s.len() as f64;
+            println!("  Q{} {:.3} {:+.3} {:.3} {:.3} {}", q + 1, s.iter().map(|x| x[0]).sum::<f64>() / n, s.iter().map(|x| x[1]).sum::<f64>() / n,
+                s.iter().map(|x| x[1].abs()).sum::<f64>() / n, s.iter().filter(|x| x[1] < -5.).count() as f64 / n, s.len());
+        }
+    }
+
+    /// Memory budget for real-flow mode on a full universe: 30 names, quotes at 20/s each and IEX prints at 1/s,
+    /// held for KEEP_REAL_MS, plus ~75 retail candidates/s for an hour. The doc budgets ~10 MB for Mode A.
+    fn real_flow_memory_run(secs: usize) -> Wholesaler {
+        let names: Vec<String> = (0..30).map(|i| format!("S{i}")).collect();
+        let mut w = Wholesaler::new(real_cfg(1), &names);
+        let mut r = Rng::new(1);
+        w.begin(OPEN, CLOSE, OPEN);
+        let mut mids = vec![100.; 30];
+        let lead = 905_000.;
+        for s in 0..secs + 905 {
+            for k in 0..20 {
+                let t = OPEN + s as f64 * 1000. + k as f64 * 50.;
+                for (i, n) in names.iter().enumerate() {
+                    mids[i] *= 1. + (r.next() - 0.5) * 0.0004;
+                    let bid = (mids[i] * 100.).floor() / 100.;
+                    w.ingest(&Tick::Quote { sym: n.clone(), t, bid, ask: bid + 0.01, bid_size: 3., ask_size: 4. });
+                    if k == 0 {
+                        w.ingest(&Tick::Trade { sym: n.clone(), t, px: bid, size: 300. });
+                    }
+                }
+            }
+            // Desk time lags the data by the SIP delay; prints for the desk's next second, 75/s across the universe.
+            let desk = OPEN + s as f64 * 1000. - lead;
+            if desk >= OPEN {
+                let batch: Vec<RealPrint> = (0..75).map(|k| {
+                    let i = (r.next() * 30.) as usize;
+                    let bid = w.names[i].raw_at(desk).map_or(100., |q| q.bid);
+                    RealPrint { t: desk + k as f64 * 13., sym: i as u16, px: bid + if r.next() < 0.5 { 0.0012 } else { 0.0088 }, qty: 1. + (r.next() * 20.).floor(), odd: true }
+                }).collect();
+                w.push_real(batch);
+                w.advance(desk + 1000.);
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn real_flow_memory_budget() {
+        // 25 minutes is past KEEP_REAL_MS, so the quote history is at its steady-state size.
+        let w = real_flow_memory_run(1500);
+        let mb = w.mem_bytes() as f64 / 1e6;
+        let hist: usize = w.names.iter().map(|n| n.hist.len()).max().unwrap();
+        assert!(hist <= (KEEP_REAL_MS / BUCKET_REAL_MS) as usize + 2, "quotes kept per name {hist}");
+        assert!(w.tot.src.real_orders > 1000., "{:?}", w.tot.src);
+        assert!(mb < 10., "real-flow desk holds {mb:.1} MB");
+    }
+
+    /// Run alone under /usr/bin/time -l for RSS (compare with memory_full_universe_hour, the synthetic baseline):
+    /// `cargo test --release wholesale::tests::memory_real_flow_hour -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn memory_real_flow_hour() {
+        let w = real_flow_memory_run(3600);
+        let hist: usize = w.names.iter().map(|n| n.hist.len()).sum();
+        let prints: usize = w.names.iter().map(|n| n.prints.len()).sum();
+        println!("real orders {} pending {} hist {} iex prints {} queue {} ppm {} accts {}", w.tot.src.real_orders, w.pending.len(), hist, prints, w.real_q.len(),
+            w.ppm.len(), w.acct.len());
+        println!("approx heap {:.1} MB", w.mem_bytes() as f64 / 1e6);
     }
 }

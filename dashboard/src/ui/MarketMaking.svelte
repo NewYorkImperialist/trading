@@ -396,6 +396,22 @@
     "Rival, starting at Virtu's 606 share. Invented policy: PI ×0.95 of the broker's target, mild fair-value noise, routes very large orders.",
     "Rival, starting at Jane Street's 606 share. Invented policy: PI ×1.10, best fair value, strictest toxicity filter (routes the most).",
     "Rival, starting at the combined 606 share of G1, HRT, Two Sigma and others. Invented policy: PI ×0.85, noisy fair value, routes almost nothing."];
+  // FLOW SOURCE: real retail prints (delayed SIP) or the synthetic order generator; method and limits in the tooltip.
+  function srcTip(s: any): string {
+    if (!s) return "Order source: this server has no real-flow block yet";
+    const a = s.all ?? {}, p = s.poller, r = s.risk ?? {};
+    const pct = (x: number | null | undefined) => x == null ? "—" : Math.round(x * 100) + "%";
+    const method = "REAL PRINTS: sub-penny FINRA TRF trades (exchange D, regular/odd-lot only) from Alpaca's delayed SIP feed · signed by the midpoint rule (Barber et al. 2024) when IEX sits at the NBBO, else BJZZ (Boehmer et al. 2021) · x.xx25/x.xx75 half-penny crosses dropped · "
+      + `thinned to ${pct(s.real_share)} as our share, brokers A/B/C by the usual mix, then the routers`;
+    const limits = "LIMITS: every wholesaler's retail, not Citadel's · sub-penny identification finds only ~35% of retail trades · desk runs 15 min behind live · prints are executions, not orders";
+    const risk = `DANGER MODEL (AUC ${r.auc?.toFixed(2) ?? "—"}): a volatility gauge, so it sets risk, never routing · at full risk: PI −${pct(r.pi_cut)}, name limit −${pct(r.lim_cut)}, hedge threshold −${pct(r.hedge_cut)} · now port risk ${pct(r.port)}`;
+    const now = `NOW: ${s.why} · ${n0(a.signed ?? 0)} signed (${pct(a.bhjos_pct)} midpoint, ${pct(a.bjzz_pct)} BJZZ) · ${pct(a.outside_pct)} outside the quote · ${n0(a.switches ?? 0)} source switches`
+      + (p ? ` · SIP ${p.req_min}/${p.req_cap} req/min${p.remaining != null ? `, key ${p.remaining} left` : ""}, ${p.n429} × 429, ${n0(p.gaps)} gaps skipped` : "");
+    const synth = "SYNTHETIC: generated customer orders (lognormal sizes, U-shaped rate, a few sharp accounts that know the next 10 s), toxicity routing on";
+    return s.now === "REAL" ? [method, limits, risk, now].join("\n") : [synth, s.cfg === "REAL" ? `FALLBACK: ${s.why} · real prints resume automatically` : "us_flow = \"synthetic\" in mm.toml", limits, now].join("\n");
+  }
+  // Real-print counts per desk minute [t, candidates, signed, ours]: the last complete minute.
+  const ppmLast = (s: any) => { const v = s?.ppm ?? []; return v.length > 1 ? v[v.length - 2] : v[0] ?? null; };
   function spark(pts: number[]): string {
     if (pts.length < 2) return "";
     const lo = Math.min(...pts), hi = Math.max(...pts), r = hi - lo || 1e-9;
@@ -473,7 +489,8 @@
     <div title="When the stock wholesaler started keeping history"><span>SINCE</span><b>{us?.since ? `${et(new Date(us.since)).date.slice(5)} ${et(new Date(us.since)).hm}` : "—"}</b></div>
     <div title="US market session"><span>MKT</span><b class={us?.live?.market_open ? "up" : "dim"}>{us ? (us.live.market_open ? "OPEN" : "CLOSED") : "—"}</b></div>
     <div title="The stock bot's IEX websocket (trades and quotes for 30 names)"><span>FEED</span><b class={us?.live?.stream_live ? "up" : "dim"}>{us?.live?.stream_live ? "IEX ●" : "OFF"}</b></div>
-    <div title="The desk runs this far behind live so the simulator can create informed orders; decisions never see ahead"><span>LAG</span><b>T−{us?.live?.lag_s ?? 12}s</b></div>
+    <div title="How far the desk's clock runs behind live: ~905 s on real prints (the SIP feed's 15-minute delay, plus the 10 s poll), 12 s on synthetic flow (so informed orders can be generated). Decisions never see ahead."><span>LAG</span><b>T−{us?.live?.lag_s ?? 12}s</b></div>
+    <div title={srcTip(us?.source)}><span>FLOW SOURCE</span><b class={us?.source?.now === "REAL" ? "mm-real" : us?.source?.cfg === "REAL" ? "mm-fallback" : "mm-ind"}>{us?.source ? (us.source.now === "REAL" ? "REAL PRINTS · 15m DELAY" : "SYNTHETIC") : "—"}</b></div>
     <div class="mm-span" title="OUR SIZE: the simulated desk as it runs. REAL SCALE: our results × k, where k = Citadel's real shares per day ÷ our simulated shares per day; Citadel's published figures beside them.">
       <button class:on={!usScale} onclick={() => (usScale = false)}>OUR SIZE</button><button class:on={usScale} onclick={() => (usScale = true)}>REAL SCALE</button></div>
     <div title="Everything on this screen is simulated: no orders are placed."><b class="mm-sim">SIM</b><span>US WHOLESALER</span></div>
@@ -526,6 +543,8 @@
     <div class="mm-banner"><b>MARKET CLOSED</b> desk flat · resumes at the open · all-time history below</div>
   {:else if !us.live.stream_live}
     <div class="mm-banner"><b>FEED DOWN</b> IEX stream quiet · desk paused</div>
+  {:else if us.source?.cfg === "REAL" && us.source?.now !== "REAL"}
+    <div class="mm-banner" title={srcTip(us.source)}><b>SYNTHETIC FALLBACK</b> {us.source.why} · real prints resume automatically</div>
   {/if}
 {:else if source === "demo"}
   <div class="mm-banner" title={feedErr}><b>DEMO FEED</b> live book not deployed · synthetic prices · switches to Kraken automatically</div>
@@ -634,7 +653,7 @@
   </section>
   {#if us}{@const a = us.all}{@const L = us.live}
   <section class="mm-mode">
-    <h2 class="mm-h2" title="A retail wholesaler on US stocks: pay brokers for their customers' orders, fill them at the quote or better in $0.0001 steps, route the sharp ones to an exchange, net buyers against sellers, hedge the rest with SPY, go home flat. Quotes are real (IEX); customer orders are simulated."><i style="background:var(--cit)"></i>CITADEL<span class="r">WHOLESALER · US EQUITIES · IEX</span></h2>
+    <h2 class="mm-h2" title="A retail wholesaler on US stocks: pay brokers for their customers' orders, fill them at the quote or better in $0.0001 steps, route the sharp ones to an exchange, net buyers against sellers, hedge the rest with SPY, go home flat. Quotes are real (IEX); customer orders are real retail prints from the delayed SIP feed, or simulated (see FLOW SOURCE). No orders are placed."><i style="background:var(--cit)"></i>CITADEL<span class="r">WHOLESALER · US EQUITIES · IEX</span></h2>
     {#if usScaled}
     <div class="mm-pnl"><b class={(usScaled.day ?? 0) >= 0 ? "up" : "down"} title="Our average P&L per session × k">{sgn(usScaled.day)}</b><span>P&L / DAY · REAL SCALE</span>
       <span class="pace" title={usScaled.revTip}><span>REAL</span> <b>≈{abbr(usScaled.revDay)}</b>/DAY · ALL BUSINESSES</span></div>
@@ -655,6 +674,10 @@
       <div class="l"><span>GROSS INV</span><b class="hi">{big(L.inv_usd)}</b><span title="Beta-weighted dollar delta, in SPY-equivalent dollars">β-Δ</span><b>{(L.beta_delta < 0 ? "−" : "") + big(L.beta_delta)}</b>
         <span title="SPY shares held as the portfolio hedge">SPY HEDGE</span><b>{(L.hedge_spy > 0 ? "+" : L.hedge_spy < 0 ? "−" : "") + n0(Math.abs(L.hedge_spy))}</b><span title="|β-Δ| ÷ {big(L.port_limit)}">PORT {Math.round(L.port_util * 100)}%</span></div>
       <div class="g"><b style="width:{L.port_util * 100}%;background:{L.port_util > .8 ? 'var(--down)' : L.port_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></div>
+      {#if us.source}{@const pm = ppmLast(us.source)}
+      <div class="l mm-ppm" style="margin-top:4px" title="Real retail prints per desk minute (last complete minute): candidates received · signed · orders that reached us after thinning and routing. Line: signed prints, last {us.source.ppm?.length ?? 0} min."><span>PRINTS / MIN</span><b>{pm ? n0(pm[1]) : "—"}</b><span>SIGNED</span><b>{pm ? n0(pm[2]) : "—"}</b><span>TO US</span><b>{pm ? n0(pm[3]) : "—"}</b>
+        <span class="sp">{#if us.source.ppm?.length > 2}<svg viewBox="0 0 48 12" preserveAspectRatio="none"><polyline points={spark(us.source.ppm.slice(0, -1).map((r: number[]) => r[2]))} /></svg>{/if}</span></div>
+      {/if}
       <div class="l" style="margin-top:4px"><span>ORDERS / S</span><b>{L.orders_per_s.toFixed(1)}</b><span>SESSION</span><b class={tone(L.session_pnl)}>{money(L.session_pnl)}</b><span title="Largest single-name position ÷ {big(L.sym_limit)}">NAME {Math.round(L.name_util * 100)}%</span></div>
       <div class="g"><b style="width:{L.name_util * 100}%;background:{L.name_util > .8 ? 'var(--down)' : L.name_util > .5 ? 'var(--label)' : 'var(--cit)'}"></b></div>
     </div>
