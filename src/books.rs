@@ -1,5 +1,5 @@
 // Extra simulated stock books (no orders ever): buy-the-dip, top-2 momentum, YOLO, shorts only, pairs,
-// challenger model and most-active scan. Pure selection logic lives here; day.rs runs the books.
+// challenger model, Patient (hourly, high bar) and most-active scan. Pure selection logic lives here; day.rs runs the books.
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use chrono_tz::{America::New_York, Tz};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 /// Keys, plain names and descriptions of every simulated book, for the dashboard (`books_meta`).
-pub const META: [(&str, &str, &str); 10] = [
+pub const META: [(&str, &str, &str); 12] = [
     ("random", "Random picks", "The bot's own scores shuffled across symbols: same timing, same policy, no skill"),
     ("dip", "Buy the dip", "Holds the 5 worst trailing 60-minute performers, 10% each, re-picked every 15 minutes"),
     ("top2", "Top-2 momentum", "Holds the 2 best trailing 60-minute performers, 25% each, re-picked every 15 minutes"),
@@ -17,6 +17,8 @@ pub const META: [(&str, &str, &str); 10] = [
     ("pairs", "Pairs", "10 correlated pairs, 20-day hedge; enters when the spread is 2.5 sigma stretched, exits when it closes"),
     ("challenger", "Challenger model", "models/day-challenger.json (nightly retrain) through the bot's exact policy"),
     ("challenger_cal", "Challenger + calendar", "models/day-challenger-cal.json: the nightly retrain plus Monday/Friday and first/last-hour features, same policy"),
+    ("patient", "Patient", "Challenger + calendar model, trading less: decides hourly, enters above its 99.5th-pct validation score, top 5 long at 10% each, holds while the score is positive for at least 90 minutes"),
+    ("patient_random", "Patient random", "Patient's exact policy and timing with the calendar model's scores shuffled across symbols: Patient's own random baseline"),
     ("scan", "Most-active scan", "The bot's model and policy on today's 40 most-active US stocks over $5"),
     ("benchmark", "SPY hold", "Starting capital held in SPY"),
 ];
@@ -40,7 +42,32 @@ pub const RETRAIN_MINUTE: u32 = 17 * 60 + 10;
 pub const RETRAIN_TIMEOUT_SECS: u64 = 20 * 60;
 /// Challenger-model books: (book key, model file written by the nightly retrain). Each runs through the bot's
 /// exact policy and is hidden until its file exists.
-pub const CHALLENGERS: [(&str, &str); 2] = [("challenger", "models/day-challenger.json"), ("challenger_cal", "models/day-challenger-cal.json")];
+pub const CHALLENGERS: [(&str, &str); 2] = [("challenger", "models/day-challenger.json"), ("challenger_cal", CAL_MODEL)];
+pub const CAL_MODEL: &str = "models/day-challenger-cal.json";
+/// Books judged against their own same-policy random book instead of "random" (`baseline` in books_meta).
+pub const BASELINES: [(&str, &str); 1] = [("patient", "patient_random")];
+
+/// The Patient book (python/research_costs.py `sim`, best cost-aware config): the challenger_cal model's scores,
+/// a decision only every PATIENT_EVERY live slots (09:45, 10:45 … 14:45), entry above the model's 99.5th-pct
+/// validation score (`threshold_q995`), keep while the score is above PATIENT_KEEP, PATIENT_MIN_HOLD_SLOTS minimum.
+pub const PATIENT_EVERY: u32 = 4;
+pub const PATIENT_KEEP: f64 = 0.;
+/// 6 live slots of 15 minutes = 90 minutes.
+pub const PATIENT_MIN_HOLD_SLOTS: u32 = 6;
+pub const PATIENT_POSITIONS: usize = 5;
+pub const PATIENT_WEIGHT: f64 = 0.10;
+
+/// Patient decides on every 4th live slot starting with the first (slot 0 = 09:45, … slot 20 = 14:45).
+pub fn patient_slot(slot: u32) -> bool {
+    slot % PATIENT_EVERY == 0
+}
+
+/// Patient's entry bar from the calendar model, or why the book sits flat.
+pub fn patient_threshold(model: Option<&Value>) -> Result<f64, String> {
+    let m = model.ok_or_else(|| format!("{CAL_MODEL} missing or unreadable"))?;
+    m["threshold_q995"].as_f64().filter(|x| x.is_finite())
+        .ok_or_else(|| "Calendar model has no threshold_q995 yet (written by the next nightly retrain)".to_string())
+}
 
 pub fn pair_key(a: &str, b: &str) -> String {
     format!("{a}/{b}")
@@ -278,7 +305,11 @@ pub fn challenger_model(path: &str) -> Option<Value> {
 pub fn meta(keys: &[String]) -> Value {
     json!(keys.iter().map(|k| {
         let (name, desc) = META.iter().find(|(m, _, _)| m == k).map(|(_, n, d)| (*n, *d)).unwrap_or((k.as_str(), "Strategy script simulated next to the bot"));
-        json!({"key":k,"name":name,"simulated":true,"description":desc})
+        let mut m = json!({"key":k,"name":name,"simulated":true,"description":desc});
+        if let Some((_, b)) = BASELINES.iter().find(|(x, _)| x == k) {
+            m["baseline"] = json!(b);
+        }
+        m
     }).collect::<Vec<_>>())
 }
 
@@ -430,5 +461,26 @@ mod tests {
         assert_eq!(m[0]["name"], "Challenger model");
         assert_eq!(m[1]["name"], "Challenger + calendar");
         assert!(CHALLENGERS.iter().all(|(_, f)| f.starts_with("models/day-challenger") && f.ends_with(".json")));
+        // Patient reads the challenger_cal file (one cached copy) and declares its own random baseline.
+        assert!(CHALLENGERS.iter().any(|(k, f)| *k == "challenger_cal" && *f == CAL_MODEL));
+        let m = meta(&["patient".into(), "patient_random".into(), "random".into()]);
+        assert_eq!(m[0]["name"], "Patient");
+        assert_eq!(m[0]["baseline"], "patient_random");
+        assert!(m[1]["baseline"].is_null() && m[2]["baseline"].is_null());
+    }
+
+    #[test]
+    fn patient_decides_hourly_on_the_q995_bar() {
+        // Live slots are 15 minutes from 09:45 (slot 0) to 15:30 (slot 23): Patient uses 0, 4, … 20.
+        let on: Vec<u32> = (0..24).filter(|s| patient_slot(*s)).collect();
+        assert_eq!(on, vec![0, 4, 8, 12, 16, 20]);
+        let minutes: Vec<u32> = on.iter().map(|s| 9 * 60 + 45 + s * 15).collect();
+        assert_eq!(minutes, vec![585, 645, 705, 765, 825, 885]); // 09:45, 10:45, 11:45, 12:45, 13:45, 14:45
+        assert_eq!(PATIENT_MIN_HOLD_SLOTS * 15, 90);
+        // Entry bar: threshold_q995, never the 95th-pct `threshold`; flat (with a reason) without the key or the file.
+        assert_eq!(patient_threshold(Some(&json!({"threshold":0.001,"threshold_q995":0.003}))), Ok(0.003));
+        assert!(patient_threshold(Some(&json!({"threshold":0.001}))).unwrap_err().contains("threshold_q995"));
+        assert!(patient_threshold(Some(&json!({"threshold_q995":null}))).is_err());
+        assert!(patient_threshold(None).unwrap_err().contains("missing"));
     }
 }

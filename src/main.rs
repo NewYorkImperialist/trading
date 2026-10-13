@@ -1483,7 +1483,7 @@ mod tests {
             1
         );
     }
-    fn app_for(c: Connection) -> App {
+    pub(crate) fn app_for(c: Connection) -> App {
         db_init(&c).unwrap();
         App {
             db: Arc::new(Mutex::new(c)),

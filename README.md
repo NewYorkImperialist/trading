@@ -29,6 +29,8 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 | `scan` | Most-active scan | The bot's policy on the day's 40 most-active stocks |
 | `challenger` | Challenger model | Last night's retrained model |
 | `challenger_cal` | Challenger + calendar | Same, plus time-of-day and weekday features |
+| `patient` | Patient | `challenger_cal` scores, trading less: decides hourly (09:45 … 14:45), enters above the 99.5th-pct validation score (`threshold_q995`), top 5 long at 10%, holds while score > 0, 90-minute minimum hold. Flat until the model has `threshold_q995`. Judged against `patient_random` |
+| `patient_random` | Patient random | Patient's policy and timing on shuffled scores: Patient's own yardstick |
 | `benchmark` | SPY hold | |
 
 `stop_loss_pct` in `day.toml` is an optional protective stop, applied identically to the real and shadow books. It is off by default.
@@ -105,6 +107,7 @@ The standard for a strategy is the same everywhere: profitable after costs in bo
 So far nothing qualifies:
 - The ridge model beats random, but loses after costs.
 - Calendar features improve it, but it still loses after costs. They're running as `challenger_cal`.
+- Trading less (`python/research_costs.py`) is the biggest lever but doesn't pass either; the best config (p 0.22) runs live as `patient`.
 - Pairs (cointegration, wide universe), intraday shorts (gap fade, relative-strength, VWAP fade), breakout, in-play, LightGBM and the crypto strategies all fail.
 - An early market-making backtest shows adverse selection exceeding the spread captured at retail fees.
 

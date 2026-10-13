@@ -6,7 +6,7 @@ export type Point = { s: string; t: string; e: number };
 export type Verdict = "TOO EARLY" | "COULD BE LUCK" | "MAYBE" | "REAL EDGE?" | "WORSE THAN RANDOM";
 export type Row = {
   key: string; sessions: number; avgBp: number | null; wins: number; totalBp: number; p: number | null; verdict: Verdict;
-  excess: number[]; days: string[];
+  excess: number[]; days: string[]; vs: string;
 };
 
 const etDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
@@ -86,15 +86,17 @@ export function verdict(n: number, p: number | null, mean = 1): Verdict {
 }
 
 /**
- * One row per book (except the random baseline), ranked by average daily excess over random (bp). Books with no
- * comparable days sort last, in the given order.
+ * One row per book (except the random baselines), ranked by average daily excess over its baseline (bp): `randomKey`,
+ * or the book's own same-policy random book from `baselines` (books_meta `baseline`, e.g. patient → patient_random).
+ * Books with no comparable days sort last, in the given order.
  */
-export function leaderboard(points: Point[], keys: string[], dayOf: (t: Date) => string, randomKey = "random"): Row[] {
-  const r = dayReturns(points, dayOf), base = r[randomKey] || {};
-  const rows = keys.filter(k => k !== randomKey).map(key => {
-    const { days, excess } = excessVs(r[key], base), n = excess.length;
+export function leaderboard(points: Point[], keys: string[], dayOf: (t: Date) => string, randomKey = "random", baselines: Record<string, string> = {}): Row[] {
+  const r = dayReturns(points, dayOf), bases = new Set([randomKey, ...Object.values(baselines)]);
+  const rows = keys.filter(k => !bases.has(k)).map(key => {
+    const vs = baselines[key] || randomKey;
+    const { days, excess } = excessVs(r[key], r[vs] || {}), n = excess.length;
     const sum = excess.reduce((a, b) => a + b, 0), p = n ? signFlipP(excess) : null;
-    return { key, sessions: n, avgBp: n ? sum / n * 1e4 : null, wins: excess.filter(x => x > 0).length, totalBp: sum * 1e4, p, verdict: verdict(n, p, sum), excess, days };
+    return { key, sessions: n, avgBp: n ? sum / n * 1e4 : null, wins: excess.filter(x => x > 0).length, totalBp: sum * 1e4, p, verdict: verdict(n, p, sum), excess, days, vs };
   });
   const idx = new Map(keys.map((k, i) => [k, i]));
   return rows.sort((a, b) => (b.avgBp ?? -Infinity) - (a.avgBp ?? -Infinity) || idx.get(a.key)! - idx.get(b.key)!);

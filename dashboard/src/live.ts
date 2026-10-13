@@ -193,19 +193,21 @@ export const isDay = (st: Obj | null) => st?.mode === "day";
 // Books present for this mode. Day mode: the real bot first, the SPY benchmark last, and every simulated book the
 // engine reports in books_meta in between (falling back to whatever portfolios exist when books_meta is absent).
 // Daily mode adds the trend rule.
-export type Book = { key: string; id: string; name: string; p: Obj; sim: boolean; desc: string };
+// `note`: why a simulated book is sitting flat (e.g. Patient without its model's q995 threshold), else "".
+export type Book = { key: string; id: string; name: string; p: Obj; sim: boolean; desc: string; note: string };
 const DAY_NAMES: Obj = { ml: "Day bot", random: "Random picks", benchmark: "SPY hold" };
 export const books = (st: Obj): Book[] => {
   if (!isDay(st)) return [
-    { key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {}, sim: false, desc: "" },
-    { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {}, sim: true, desc: "" },
-    { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {}, sim: true, desc: "" }];
+    { key: "ml", id: "ML RIDGE", name: "ML Ridge", p: st.portfolios?.ml || {}, sim: false, desc: "", note: "" },
+    { key: "rule", id: "TREND RULE", name: "Trend rule", p: st.portfolios?.rule || {}, sim: true, desc: "", note: "" },
+    { key: "benchmark", id: "BUY & HOLD", name: "Buy & hold", p: st.portfolios?.benchmark || {}, sim: true, desc: "", note: "" }];
   const meta: Obj[] = Array.isArray(st.books_meta) ? st.books_meta : [];
   const keys = meta.length ? meta.map(m => String(m.key)) : ["ml", "random", ...Object.keys(st.portfolios || {}).filter(k => !["ml", "random", "benchmark"].includes(k)), "benchmark"];
   const order = [...new Set(["ml", ...keys.filter(k => k !== "ml" && k !== "benchmark"), ...(keys.includes("benchmark") || st.portfolios?.benchmark ? ["benchmark"] : [])])];
   return order.filter(k => k === "ml" || st.portfolios?.[k]).map(k => {
-    const m = meta.find(x => x.key === k) || {}, name = String(m.name || DAY_NAMES[k] || k);
-    return { key: k, id: name.toUpperCase(), name, p: st.portfolios?.[k] || {}, sim: m.simulated ?? k !== "ml", desc: String(m.description || "") };
+    const m = meta.find(x => x.key === k) || {}, name = String(m.name || DAY_NAMES[k] || k), p = st.portfolios?.[k] || {};
+    const note = String(p.note || ""), desc = String(m.description || "");
+    return { key: k, id: name.toUpperCase(), name, p, sim: m.simulated ?? k !== "ml", desc: note ? `${desc} · FLAT: ${note}` : desc, note };
   });
 };
 // Book colors: fixed for the three originals, then a muted, distinct palette in a stable order per key.

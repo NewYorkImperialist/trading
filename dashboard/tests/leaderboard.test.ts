@@ -73,6 +73,26 @@ test("leaderboard ranks by average daily excess over random, excludes the random
   assert.equal(b.sessions, 3); close(b.avgBp!, 0);
 });
 
+test("a book with a declared baseline is judged against it, and that baseline gets no row", () => {
+  const dates = ["2026-10-12", "2026-10-13"];
+  const pts: Point[] = [];
+  for (const d of dates) {
+    pts.push(...day("random", d, [100, 100.3]));          // +30bp
+    pts.push(...day("patient_random", d, [100, 99.9]));   // −10bp
+    pts.push(...day("patient", d, [100, 100]));           // 0: −30 vs random, +10 vs its own random
+    pts.push(...day("ml", d, [100, 100.1]));              // +10: −20 vs random
+  }
+  const rows = leaderboard(pts, ["ml", "random", "patient", "patient_random"], etSession, "random", { patient: "patient_random" });
+  assert.deepEqual(rows.map(r => r.key), ["patient", "ml"]);
+  close(rows[0].avgBp!, 10, 1e-9); assert.equal(rows[0].vs, "patient_random"); assert.equal(rows[0].wins, 2);
+  close(rows[1].avgBp!, -20, 1e-9); assert.equal(rows[1].vs, "random");
+  // Without the declaration it falls back to random and patient_random is just another book.
+  const plain = leaderboard(pts, ["ml", "random", "patient", "patient_random"], etSession);
+  assert.equal(plain.find(r => r.key === "patient")!.vs, "random");
+  close(plain.find(r => r.key === "patient")!.avgBp!, -30, 1e-9);
+  assert.ok(plain.some(r => r.key === "patient_random"));
+});
+
 let failed = 0;
 for (const [name, f] of tests) {
   try { f(); console.log("ok  ", name); } catch (e) { failed++; console.error("FAIL", name, "\n", e); }

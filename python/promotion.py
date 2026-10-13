@@ -26,11 +26,11 @@ import numpy as np
 
 # ---------------------------------------------------------------- rule (versioned) ----
 RULES = {
-    "version": "2026-10-12.1",
+    "version": "2026-10-13.1",
     "stocks": {
         "live": "ml",                      # the book trading the Alpaca paper account
         "random": "random",                # same-policy random baseline (shuffled scores)
-        "baselines": ["random", "benchmark", "rule"],   # never challengers
+        "baselines": ["random", "benchmark", "rule", "patient_random"],   # never challengers
         "min_sessions": 20,                # complete trading days (09:30 → 15:50 ET)
         "complete_after": (15, 45),        # a session counts once it has a point at/after 15:45 ET
         # Model challengers (nightly retrain, src/books.rs CHALLENGERS): the file a user-confirmed promotion would

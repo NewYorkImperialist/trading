@@ -245,7 +245,7 @@
             {@const cap = st.capital || 10000}{@const test = st.model?.test || {}}
             <table><thead><tr><th>Strategy</th><th>Live value</th><th>Live return</th><th>Max drawdown</th><th>Turnover</th><th>Backtest (test)</th><th>Backtest max DD</th></tr></thead><tbody>
               {#each books(st) as b (b.key)}{@const e = +b.p.equity || cap}{@const t = e / cap - 1}{@const bt = isDay(st) ? null : test[b.key]}
-                <tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:{b.key === "random" ? v("--accent") : bookColor(b.key)};margin-right:8px"></span>{b.name}</td><td>{money(e)}</td>
+                <tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:{b.key === "random" ? v("--accent") : bookColor(b.key)};margin-right:8px"></span>{b.name}{#if b.note}<span class="muted" title={b.note}> · flat</span>{/if}</td><td>{money(e)}</td>
                   <td class={cl(t)}>{sg(t * 100)}%</td><td class="down">{sg((+b.p.drawdown || 0) * 100)}%</td><td>{f(+b.p.turnover || 0)}×</td>
                   <td class={bt ? cl(bt.return_pct) : ""}>{bt ? sg(bt.return_pct) + "%" : "—"}</td><td class="down">{bt ? sg(bt.drawdown_pct) + "%" : "—"}</td></tr>
               {/each}

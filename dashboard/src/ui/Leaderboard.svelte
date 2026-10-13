@@ -1,6 +1,7 @@
 <script lang="ts">
   // WHO'S BEATING RANDOM: every book's daily return minus the random book's over the same day, ranked, with a
-  // sign-flip luck test. Full panel on the stock terminal (view 3), compact card on aux.
+  // sign-flip luck test. Full panel on the stock terminal (view 3), compact card on aux. A stock book can name its own
+  // same-policy random book in books_meta (`baseline`, e.g. Patient → Patient random); it is then judged against that.
   import { untrack } from "svelte";
   import { leaderboard, baseline, etSession, utcDay, MIN_SESSIONS, type Row } from "../leaderboard";
   import { books, bookColor, isDay, signed as sg, tone as cl, type Obj } from "../live";
@@ -32,19 +33,23 @@
       const keys = [...new Set(["ml", ...list.map(b => b.key), ...metaList.map(m => String(m.key)), ...points.map(p => String(p.s))])];
       const by = new Map<string, Obj>([...metaList.map(m => [String(m.key), { name: m.name, sim: m.simulated, desc: m.description }] as [string, Obj]),
         ...list.map(b => [b.key, { name: b.name, sim: b.sim, desc: b.desc }] as [string, Obj])]);
-      return keys.map(k => ({ key: k, name: String(by.get(k)?.name || (k === "ml" ? "Day bot" : k)), sim: by.get(k)?.sim ?? k !== "ml", desc: String(by.get(k)?.desc || "") }));
+      return keys.map(k => ({ key: k, name: String(by.get(k)?.name || (k === "ml" ? "Day bot" : k)), sim: by.get(k)?.sim ?? k !== "ml", desc: String(by.get(k)?.desc || ""),
+        baseline: String(metaList.find(m => String(m.key) === k)?.baseline || "") }));
     }
     const keys = [...new Set([...CRYPTO_BOOKS.map(b => b.key).filter(k => points.some(p => p.s === k)), ...points.map(p => String(p.s))])];
-    return keys.map(k => ({ key: k, name: CRYPTO_BOOKS.find(b => b.key === k)?.name || k.replace(/_/g, " "), sim: k !== "slow", desc: "" }));
+    return keys.map(k => ({ key: k, name: CRYPTO_BOOKS.find(b => b.key === k)?.name || k.replace(/_/g, " "), sim: k !== "slow", desc: "", baseline: "" }));
   });
   let dayOf = $derived(market === "stocks" ? etSession : utcDay);
-  let rows: (Row & { name: string; sim: boolean; desc: string })[] = $derived.by(() => {
+  let rows: (Row & { name: string; sim: boolean; desc: string; baseline: string })[] = $derived.by(() => {
     const m = new Map(meta.map(x => [x.key, x]));
-    return leaderboard(points as any, meta.map(x => x.key), dayOf).map(r => ({ ...r, ...m.get(r.key)! }));
+    // Declared baselines (books_meta `baseline`): that book is compared with its own random twin, which gets no row.
+    const own = Object.fromEntries(meta.filter(x => x.baseline).map(x => [x.key, x.baseline]));
+    return leaderboard(points as any, meta.map(x => x.key), dayOf, "random", own).map(r => ({ ...r, ...m.get(r.key)! }));
   });
   let base = $derived(baseline(points as any, dayOf));
   let hasRandom = $derived(points.some(p => p.s === "random"));
   const color = (k: string) => market === "crypto" ? (CRYPTO_BOOKS.find(b => b.key === k) ? v(CRYPTO_BOOKS.find(b => b.key === k)!.color) || bookColor(k, v) : bookColor(k, v)) : bookColor(k, v);
+  const nameOf = (k: string) => meta.find(x => x.key === k)?.name || k;
   const bp = (x: number | null, d = 1) => x == null ? "—" : sg(x, d);
   const pct = (bpv: number) => sg(bpv / 100, 2) + "%";
   const pTxt = (p: number | null) => p == null ? "" : p < .001 ? "p<0.001" : "p=" + p.toFixed(p < .1 ? 3 : 2);
@@ -80,7 +85,7 @@
         {#each rows as r, i (r.key)}
           <tr class:real={r.key === REAL[market]} title={r.desc}>
             <td class="dim">{r.sessions ? i + 1 : "—"}</td>
-            <td class="l"><span class="sw" style="background:{color(r.key)}"></span>{r.name}{#if r.key === REAL[market]}<em class="tag">REAL</em>{:else if !compact && r.sim && r.key !== "benchmark" && r.key !== "hold_btc" && r.key !== "hold_all"}<em>SIM</em>{/if}</td>
+            <td class="l"><span class="sw" style="background:{color(r.key)}"></span>{r.name}{#if r.key === REAL[market]}<em class="tag">REAL</em>{:else if !compact && r.sim && r.key !== "benchmark" && r.key !== "hold_btc" && r.key !== "hold_all"}<em>SIM</em>{/if}{#if r.vs !== "random"}<em title={`Judged against ${nameOf(r.vs)}: the same policy and timing on shuffled scores, not Random picks`}>vs {nameOf(r.vs).toUpperCase()}</em>{/if}</td>
             <td>{r.sessions}</td>
             <td class={r.avgBp == null ? "dim" : cl(r.avgBp)}><b>{bp(r.avgBp)}</b></td>
             <td>{r.sessions ? `${r.wins}/${r.sessions}` : "—"}</td>

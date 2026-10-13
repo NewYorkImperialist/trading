@@ -1,7 +1,7 @@
 // Intraday mode: 15-minute decision slots, long (and optionally short), flat by 15:50 ET.
 // Reuses the paper-mode safety rails: clean dedicated account, persisted intents, execution-ledger reconciliation.
-// Shadow books (random, challengers and the extra strategy books in books.rs) are simulated next to the real book
-// with the same slots, prices, costs and 15:50 flatten. They never place orders.
+// Shadow books (random, challengers, Patient and the extra strategy books in books.rs) are simulated next to the real
+// book with the same slots, prices, costs and 15:50 flatten. They never place orders.
 use super::books::{self, BORROW_PER_SLOT};
 use super::{event, num, put, py_script, reconcile, safe_qty, submit_limit, terminal, val, App, Result, DATA};
 use chrono::{Timelike, Utc};
@@ -55,12 +55,19 @@ pub fn targets(signals: &Value, threshold: f64, max: usize, allow_short: bool) -
 /// than MIN_HOLD_SLOTS slots ago. `held` is (symbol, side, entry slot). Returns (keep, enter with side, exit).
 pub fn plan(signals: &Value, threshold: f64, max: usize, allow_short: bool, held: &[(String, f64, u32)], slot: u32)
     -> (Vec<String>, Vec<(String, f64)>, Vec<String>) {
+    plan_with(signals, threshold, threshold / 2., MIN_HOLD_SLOTS, max, allow_short, held, slot)
+}
+
+/// `plan` with its own hold level (side-adjusted score to stay above) and minimum hold in slots.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with(signals: &Value, threshold: f64, hold: f64, min_hold: u32, max: usize, allow_short: bool, held: &[(String, f64, u32)], slot: u32)
+    -> (Vec<String>, Vec<(String, f64)>, Vec<String>) {
     let top = targets(signals, threshold, max, allow_short);
     let (mut keep, mut exit) = (vec![], vec![]);
     for (sym, side, entered) in held {
         let score = signals[sym]["score"].as_f64().unwrap_or(f64::NAN);
         let same_side_pick = top.iter().any(|(s, d)| s == sym && d == side);
-        if same_side_pick || side * score > threshold / 2. || slot.saturating_sub(*entered) < MIN_HOLD_SLOTS {
+        if same_side_pick || side * score > hold || slot.saturating_sub(*entered) < min_hold {
             keep.push(sym.clone());
         } else {
             exit.push(sym.clone());
@@ -599,34 +606,94 @@ fn retrain(a: &App, script: String) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A shadow book's policy: entry bar, hold level, minimum hold (slots), positions, weight each, shorts.
+pub struct Policy {
+    threshold: f64,
+    hold: f64,
+    min_hold: u32,
+    max: usize,
+    weight: f64,
+    allow_short: bool,
+}
+
+impl Policy {
+    /// The bot's own policy from the config (hold above threshold/2, MIN_HOLD_SLOTS).
+    fn bot(a: &App, threshold: f64) -> Policy {
+        Policy { threshold, hold: threshold / 2., min_hold: MIN_HOLD_SLOTS, max: a.cfg.max_positions, weight: a.cfg.max_allocation, allow_short: a.cfg.allow_short }
+    }
+
+    /// Patient (books::PATIENT_*): long only, top 5 at 10% each, keep while the score is above 0, 90-minute minimum hold.
+    pub fn patient(threshold: f64) -> Policy {
+        Policy { threshold, hold: books::PATIENT_KEEP, min_hold: books::PATIENT_MIN_HOLD_SLOTS, max: books::PATIENT_POSITIONS, weight: books::PATIENT_WEIGHT, allow_short: false }
+    }
+}
+
 fn shadow_step(a: &App, name: &str, signals: &Value, threshold: f64, prices: &Value, session: &str, slot: u32) -> Result<()> {
     let mut book = load_book(a, name);
     begin(a, &mut book, session, prices, slot);
+    shadow_apply(a, &mut book, signals, &Policy::bot(a, threshold), prices, slot);
+    save_book(a, name, &mut book, prices)?;
+    point(a, name, &book)
+}
+
+/// One slot of `policy` on a loaded book: exits first, then entries sized on the equity after them.
+fn shadow_apply(a: &App, book: &mut Value, signals: &Value, policy: &Policy, prices: &Value, slot: u32) {
     let held: Vec<(String, f64, u32)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| {
         (s.clone(), num(&p["qty"]).signum(), p["entered"].as_u64().unwrap_or(slot as u64) as u32)
     }).collect()).unwrap_or_default();
-    let (_, enter, exit) = plan(signals, threshold, a.cfg.max_positions, a.cfg.allow_short, &held, slot);
+    let (_, enter, exit) = plan_with(signals, policy.threshold, policy.hold, policy.min_hold, policy.max, policy.allow_short, &held, slot);
     for sym in exit {
         let px = num(&prices[&sym]["p"]);
         if px > 0. {
             let q = num(&book["positions"][&sym]["qty"]);
-            book_trade(a, &mut book, &sym, -q, px, slot);
+            book_trade(a, book, &sym, -q, px, slot);
         }
     }
-    let equity = book_equity(&book, prices);
+    let equity = book_equity(book, prices);
     for (sym, side) in enter {
         let px = num(&prices[&sym]["p"]);
         if px <= 0. {
             continue;
         }
-        let n = (equity * a.cfg.max_allocation / (px * (1. + SHADOW_COST))).floor();
+        let n = (equity * policy.weight / (px * (1. + SHADOW_COST))).floor();
         if n >= 1. {
-            book_trade(a, &mut book, &sym, side * n, px, slot);
+            book_trade(a, book, &sym, side * n, px, slot);
         }
     }
-    save_book(a, name, &mut book, prices)?;
-    point(a, name, &book)
+}
+
+/// Patient and its same-policy random twin, on the challenger_cal model's scores for this slot (`cal` = those
+/// signals and the model's threshold_q995, or why they are unavailable). They act only on Patient's hourly slots
+/// (books::patient_slot) and are just marked to market on the others. Without a model or a q995 threshold both
+/// close anything held and sit flat, with the reason in the book's `note` (logged once each time it changes).
+pub fn patient_step(a: &App, cal: &std::result::Result<(Value, f64), String>, prices: &Value, session: &str, slot: u32, seed: &str) -> Result<()> {
+    for (name, label, shuffle) in [("patient", "Patient", false), ("patient_random", "Patient random", true)] {
+        let mut book = load_book(a, name);
+        begin(a, &mut book, session, prices, slot);
+        if books::patient_slot(slot) {
+            match cal {
+                Ok((signals, thr)) => {
+                    book.as_object_mut().unwrap().remove("note");
+                    let s = if shuffle { shuffled(signals, seed) } else { signals.clone() };
+                    shadow_apply(a, &mut book, &s, &Policy::patient(*thr), prices, slot);
+                }
+                Err(reason) => {
+                    let left: Vec<(String, f64)> = book["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+                    for (s, q) in left {
+                        let px = if num(&prices[&s]["p"]) > 0. { num(&prices[&s]["p"]) } else { num(&book["positions"][&s]["px"]) };
+                        book_trade(a, &mut book, &s, -q, px, slot);
+                    }
+                    if book["note"].as_str() != Some(reason.as_str()) {
+                        event(a, &format!("{label} book flat: {reason}"));
+                    }
+                    book["note"] = json!(reason);
+                }
+            }
+        }
+        save_book(a, name, &mut book, prices)?;
+        point(a, name, &book)?;
+    }
+    Ok(())
 }
 
 fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
@@ -641,7 +708,7 @@ fn shadow_flatten(a: &App, name: &str, prices: &Value) -> Result<()> {
 }
 
 /// Book names: "random" first, then one per challenger script (file stem), then the strategy books; each
-/// challenger-model book (books::CHALLENGERS) only while its model file exists.
+/// challenger-model book (books::CHALLENGERS) only while its model file exists; then Patient and its random twin.
 pub fn shadow_names(a: &App) -> Vec<String> {
     let mut names = vec!["random".to_string()];
     for c in &a.cfg.challengers {
@@ -653,6 +720,8 @@ pub fn shadow_names(a: &App) -> Vec<String> {
             names.push(key.into());
         }
     }
+    // Always listed: without the calendar model (or its q995 threshold) they sit flat and say why.
+    names.extend(["patient", "patient_random"].map(String::from));
     names.push("scan".into());
     names
 }
@@ -968,16 +1037,29 @@ pub async fn tick(a: &App) -> Result<()> {
     if let Err(e) = pairs_step(a, &bars, &prices, &session, slot, minute, close_minute).await {
         event(a, &format!("Pairs book failed: {e}"));
     }
+    // Patient reuses the challenger_cal model's cached copy and this slot's scores from it (no second load or pass).
+    let mut cal: std::result::Result<(Value, f64), String> = Err(format!("{} missing or unreadable", books::CAL_MODEL));
     for (key, file) in books::CHALLENGERS {
-        let Some(model) = books::challenger_model(file) else { continue };
+        let model = books::challenger_model(file);
+        let q995 = (file == books::CAL_MODEL).then(|| books::patient_threshold(model.as_ref()));
+        let Some(model) = model else { continue };
         let result: Result<()> = super::intraday::infer(&model, now, &bars).map_err(|e| e.into()).and_then(|out| {
             let thr = out["threshold"].as_f64().ok_or("Challenger model threshold missing")?;
             put(a, &format!("signals:{key}"), &out)?;
+            if let Some(q) = &q995 {
+                cal = q.clone().map(|q| (out["signals"].clone(), q));
+            }
             shadow_step(a, key, &out["signals"], thr, &prices, &session, slot)
         });
         if let Err(e) = result {
+            if q995.is_some() && cal.is_err() {
+                cal = Err(format!("Calendar model failed: {e}"));
+            }
             event(a, &format!("Challenger model {key} failed: {e}"));
         }
+    }
+    if let Err(e) = patient_step(a, &cal, &prices, &session, slot, &format!("{key}-patient")) {
+        event(a, &format!("Patient book failed: {e}"));
     }
     if let Err(e) = scan_step(a, &session, prev, slot, minute).await {
         event(a, &format!("Scan book failed: {e}"));
@@ -1093,6 +1175,83 @@ mod tests {
         let mut got: Vec<f64> = x.as_object().unwrap().values().map(|v| v["score"].as_f64().unwrap()).collect();
         got.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert_eq!(got, vec![1., 2., 3., 4.]);
+    }
+    #[test]
+    fn patient_keeps_while_positive_after_ninety_minutes() {
+        let p = Policy::patient(0.003);
+        let run = |s: &Value, held: &[(String, f64, u32)], slot: u32| plan_with(s, p.threshold, p.hold, p.min_hold, p.max, p.allow_short, held, slot);
+        // A: small positive score (under thr/2): the bot drops it, Patient keeps it (keep > 0).
+        // B: negative score: kept inside the 90-minute minimum hold (entered slot 0, now slot 4), out at slot 8.
+        let s = json!({"A":{"score":0.0001},"B":{"score":-0.0001},"C":{"score":0.002},"D":{"score":-0.01}});
+        let held = vec![("A".to_string(), 1., 0), ("B".to_string(), 1., 0)];
+        let (keep, enter, exit) = run(&s, &held, 4);
+        assert_eq!(keep, vec!["A", "B"]);
+        assert!(exit.is_empty());
+        // C is above the bot's 95th-pct-style bar but not Patient's q995 bar: no entry. Long only: no short of D.
+        assert!(enter.is_empty());
+        let (keep, _, exit) = run(&s, &held, 8);
+        assert_eq!((keep, exit), (vec!["A".to_string()], vec!["B".to_string()]));
+        let (_, _, bot_exit) = plan(&s, 0.003, 5, false, &held, 8);
+        assert_eq!(bot_exit, vec!["A", "B"]);
+        // At most 5 entries, strongest first.
+        let many = json!({"A":{"score":0.009},"B":{"score":0.008},"C":{"score":0.007},"D":{"score":0.006},"E":{"score":0.005},"F":{"score":0.004},"G":{"score":0.001}});
+        let (_, enter, _) = run(&many, &[], 0);
+        assert_eq!(enter.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), vec!["A", "B", "C", "D", "E"]);
+    }
+    #[test]
+    fn patient_books_trade_hourly_and_sit_flat_without_a_model() {
+        let a = crate::tests::app_for(rusqlite::Connection::open_in_memory().unwrap());
+        let syms = ["A", "B", "C", "D", "E", "F", "G"];
+        let prices = json!(syms.iter().map(|s| (s.to_string(), json!({"p":100.}))).collect::<serde_json::Map<_, _>>());
+        let sig = |xs: [f64; 7]| json!(syms.iter().zip(xs).map(|(s, x)| (s.to_string(), json!({"score":x}))).collect::<serde_json::Map<_, _>>());
+        let pos = |name: &str| load_book(&a, name)["positions"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        let (session, thr) = ("2026-10-14", 0.003);
+        // 09:45 (slot 0): only A and B clear the q995 bar; each about 10% of equity.
+        let s0 = sig([0.009, 0.004, 0.002, 0.001, 0., -0.001, -0.002]);
+        patient_step(&a, &Ok((s0.clone(), thr)), &prices, session, 0, "k0-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["A", "B"]);
+        let qty = num(&load_book(&a, "patient")["positions"]["A"]["qty"]);
+        assert_eq!(qty, 9.); // floor(10000 × 10% / (100 × 1.0005))
+        // Random twin: same policy on the shuffled scores, so it holds whatever the shuffle put above the bar.
+        let shuffled_top: Vec<String> = targets(&shuffled(&s0, "k0-patient"), thr, 5, false).into_iter().map(|(s, _)| s).collect();
+        let mut rnd = pos("patient_random");
+        rnd.sort();
+        let mut want = shuffled_top.clone();
+        want.sort();
+        assert_eq!(rnd, want);
+        assert_eq!(rnd.len(), 2);
+        assert_ne!(shuffled(&s0, "k0-patient"), s0);
+        // 10:00 (slot 1) is not a decision slot: G jumps above the bar and A collapses, nothing changes.
+        let s1 = sig([-0.01, 0.004, 0., 0., 0., 0., 0.02]);
+        patient_step(&a, &Ok((s1.clone(), thr)), &prices, session, 1, "k1-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["A", "B"]);
+        // 10:45 (slot 4): A is negative but inside the 90-minute hold; G enters.
+        patient_step(&a, &Ok((s1.clone(), thr)), &prices, session, 4, "k4-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["A", "B", "G"]);
+        // 11:45 (slot 8): A is out (past the minimum hold, score below 0); B and G stay.
+        patient_step(&a, &Ok((s1, thr)), &prices, session, 8, "k8-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["B", "G"]);
+        assert!(load_book(&a, "patient")["note"].is_null());
+        // No model / no q995: both books close out and say why (logged once, not every slot).
+        let why: std::result::Result<(Value, f64), String> = books::patient_threshold(None).map(|t| (json!({}), t));
+        patient_step(&a, &why, &prices, session, 12, "k12-patient").unwrap();
+        patient_step(&a, &why, &prices, session, 16, "k16-patient").unwrap();
+        for name in ["patient", "patient_random"] {
+            assert!(pos(name).is_empty());
+            assert!(load_book(&a, name)["note"].as_str().unwrap().contains("missing"));
+        }
+        let logged: i64 = a.db.lock().unwrap().query_row("SELECT count(*) FROM events WHERE body LIKE '%book flat%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(logged, 2);
+        // The model comes back: the note clears and trading resumes.
+        patient_step(&a, &Ok((s0, thr)), &prices, session, 20, "k20-patient").unwrap();
+        assert_eq!(pos("patient"), vec!["A", "B"]);
+        assert!(load_book(&a, "patient")["note"].is_null());
+        // Both are always listed, with Patient judged against its own random book.
+        let names = shadow_names(&a);
+        assert!(names.contains(&"patient".to_string()) && names.contains(&"patient_random".to_string()));
+        let meta = books_meta(&a);
+        let p = meta.as_array().unwrap().iter().find(|m| m["key"] == "patient").unwrap();
+        assert_eq!(p["baseline"], "patient_random");
     }
     #[test]
     fn shadow_trade_accounting_long_and_short() {

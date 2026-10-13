@@ -13,7 +13,8 @@ the same inputs), training rows are reduced to running moments, and only validat
 calendar recipe adds a second 14-column moment matrix and one byte per held-out row (its calendar flags); its
 widened features are built per chunk / per session on demand, so the peak is the same as training the base alone.
 Measured on the Mac for 30 symbols x 1 year: peak RSS ~110-116 MB, ~160 s (almost all of it the data download).
-Output keys match day-active.json plus "role": "challenger", "recipe", "trainer" and "champion" (the active version).
+Output keys match day-active.json plus "role": "challenger", "recipe", "trainer", "champion" (the active version) and
+"threshold_q995" (99.5th percentile of validation scores, the Patient book's entry bar).
 
 Usage: .venv/bin/python python/retrain.py [--days 365] [--out models/day-challenger.json]
        [--out-cal models/day-challenger-cal.json] [--recipes base,calendar] [--cache file.npz] [--no-fetch]
@@ -349,7 +350,11 @@ def train(bars, digest, recipes=("base",)):
                 best = (lam, ic, m)
         lam, val_ic, model = best
         log(f"{recipe}: fit ridge={lam}, peak rss {peak_rss_mb()} MB")
-        thr = float(np.quantile(score(model, Xva, cal_bits=CB[va]), .95))
+        vs = score(model, Xva, cal_bits=CB[va])
+        # The policy threshold (95th pct) plus the 99.5th pct for the Patient shadow book (src/books.rs), from the
+        # same validation scores: an extra key, so `threshold` and everything that reads it are unchanged.
+        thr, thr_q995 = float(np.quantile(vs, .95)), float(np.quantile(vs, .995))
+        del vs
         results = {}
         for name, ds, mask in [("validation", val_dates, va), ("test", test_dates, te)]:
             daily, trades, picks = I.simulate(ds, view, model, thr)
@@ -357,7 +362,7 @@ def train(bars, digest, recipes=("base",)):
             results[name] = {"model": I.summarize(daily, trades), "random": I.summarize(rd, rt), "spy_intraday": I.summarize(I.spy_intraday(ds, S)),
                              "ic": rank_ic(score(model, X[mask], cal_bits=CB[mask]), ranks(Y[mask])), "samples": int(len(Y[mask]))}
         version = "day-" + now.strftime("%Y%m%dT%H%M%SZ") + "-" + digest[:8] + ("" if recipe == "base" else "-cal")
-        model.update(protocol=1, version=version, trained_at=now.isoformat(), features=features, threshold=thr, horizon_bars=I.HORIZON,
+        model.update(protocol=1, version=version, trained_at=now.isoformat(), features=features, threshold=thr, threshold_q995=thr_q995, horizon_bars=I.HORIZON,
                      slot_minutes=I.SLOT, positions=I.POSITIONS, weight=I.WEIGHT, cost_each_way=I.COST, universe=sorted(bars),
                      dataset_sha256=digest, dataset_range=[dates[0], dates[-1]], train_range=[dates[0], dates[a - 1]],
                      validation_range=[val_dates[0], val_dates[-1]], test_range=[test_dates[0], test_dates[-1]], validation_ic_for_lambda=val_ic,
