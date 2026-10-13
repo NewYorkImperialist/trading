@@ -89,6 +89,17 @@ fn db_init(c: &Connection) -> Result<()> {
     c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,time TEXT,strategy TEXT,symbol TEXT,body TEXT); CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY,symbol TEXT,side TEXT,qty INTEGER,status TEXT,body TEXT); CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,time TEXT,strategy TEXT,body TEXT); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,time TEXT,body TEXT); CREATE TABLE IF NOT EXISTS portfolios(strategy TEXT PRIMARY KEY,body TEXT); CREATE TABLE IF NOT EXISTS fills(id TEXT PRIMARY KEY,body TEXT);")?;
     Ok(())
 }
+/// Equity history older than `keep_days` is thinned to the last point per book per hour (user choice 2026-10-13:
+/// keep every minute for 90 days, hourly after that), so the 1GB volume never fills. Returns rows removed.
+pub fn thin_snapshots(c: &Connection, now: DateTime<Utc>, keep_days: i64) -> rusqlite::Result<usize> {
+    let cutoff = (now - chrono::Duration::days(keep_days)).to_rfc3339();
+    c.execute(
+        "DELETE FROM snapshots WHERE time < ?1 AND id NOT IN \
+         (SELECT MAX(id) FROM snapshots WHERE time < ?1 GROUP BY strategy, substr(time, 1, 13))",
+        params![cutoff],
+    )
+}
+pub const SNAPSHOT_KEEP_DAYS: i64 = 90;
 fn put(a: &App, k: &str, v: &Value) -> Result<()> {
     a.db.lock().unwrap().execute(
         "INSERT INTO kv VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -1313,6 +1324,18 @@ async fn main() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
+    // Thin old equity history every 6 hours (off the async workers; the delete is small after the first run).
+    let thin = a.db.clone();
+    tokio::spawn(async move {
+        loop {
+            let db = thin.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let c = db.lock().unwrap_or_else(|e| e.into_inner());
+                thin_snapshots(&c, Utc::now(), SNAPSHOT_KEEP_DAYS)
+            }).await;
+            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+        }
+    });
     // The crypto bot runs alongside the day bot in the same process when crypto.toml and its keys are present.
     let crypto_routes = if mode == "day" { crypto::start().await? } else { None };
     let mut router = Router::new()
@@ -1347,6 +1370,27 @@ async fn main() -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thin_snapshots_keeps_recent_minutes_and_hourly_history() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE snapshots(id INTEGER PRIMARY KEY,time TEXT,strategy TEXT,body TEXT);").unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-13T12:00:00+00:00").unwrap().with_timezone(&chrono::Utc);
+        for (days, s) in [(100, "ml"), (100, "random"), (1, "ml")] {
+            for m in 0..120 {
+                let t = now - chrono::Duration::days(days) + chrono::Duration::minutes(m);
+                c.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,'{}')", rusqlite::params![t.to_rfc3339(), s]).unwrap();
+            }
+        }
+        let removed = super::thin_snapshots(&c, now, 90).unwrap();
+        let n = |q: &str| c.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
+        // 2 old hours x 2 books keep one point each; the recent day keeps all 120 minutes.
+        assert_eq!(removed, 2 * 120 - 4);
+        assert_eq!(n("SELECT COUNT(*) FROM snapshots"), 4 + 120);
+        // Each kept old point is the last one in its hour.
+        assert_eq!(n("SELECT COUNT(*) FROM snapshots WHERE strategy='ml' AND time LIKE '2026-07-05T12:59%'"), 1);
+        assert_eq!(super::thin_snapshots(&c, now, 90).unwrap(), 0, "idempotent");
+    }
+
     use super::*;
     #[test]
     fn equity_buckets() {

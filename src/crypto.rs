@@ -406,7 +406,10 @@ async fn update_bars(c: &App) -> Result<()> {
             None => break,
         }
     }
-    c.db.lock().unwrap().execute("DELETE FROM bars WHERE t < ?1", [(now - Duration::days(10)).timestamp()])?;
+    let db = c.db.lock().unwrap();
+    db.execute("DELETE FROM bars WHERE t < ?1", [(now - Duration::days(10)).timestamp()])?;
+    // Same retention as the stock history: every point for 90 days, hourly after that.
+    crate::thin_snapshots(&db, now, crate::SNAPSHOT_KEEP_DAYS)?;
     Ok(())
 }
 
