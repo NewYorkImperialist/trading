@@ -18,6 +18,8 @@ pub const MIN_HOLD_SLOTS: u32 = 3;
 pub const SHADOW_COST: f64 = 0.0005;
 /// IOC attempts per order: each unfilled remainder is re-priced from the live quote and sent again.
 pub const ATTEMPTS: u32 = 3;
+/// Longest wait for one order to reach a final state before leaving it to reconcile.
+pub const SETTLE_SECS: u64 = 10;
 
 /// Slot index for an ET minute-of-day, or None outside 09:45–15:30.
 pub fn slot(minute: u32) -> Option<u32> {
@@ -256,9 +258,17 @@ pub fn stop_hit(side: f64, entry: f64, px: f64, pct: f64) -> bool {
 /// Wait briefly for an order to reach a final state at the broker and record it. None if it is still working
 /// (or cannot be read); reconcile then resolves it and the next slot waits for it.
 async fn settle(a: &App, id: &str) -> Option<Value> {
+    // Bounded: a slow broker must not hold the tick for minutes (each GET alone may retry for up to a minute),
+    // or the flatten could run past its market-order window.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(SETTLE_SECS);
     for ms in [250u64, 500, 1000, 1500, 2000] {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        let Ok(o) = a.get(&format!("/v2/orders:by_client_order_id?client_order_id={id}")).await else { continue };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let path = format!("/v2/orders:by_client_order_id?client_order_id={id}");
+        let Ok(Ok(o)) = tokio::time::timeout(left, a.get(&path)).await else { continue };
         let status = o["status"].as_str().unwrap_or("unknown").to_string();
         if terminal(&status) {
             let _ = a.db.lock().unwrap().execute("UPDATE intents SET status=?2,body=?3 WHERE id=?1", params![id, status, o.to_string()]);

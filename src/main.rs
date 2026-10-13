@@ -998,8 +998,13 @@ async fn market_get(a: &App, url: String, ttl: u64) -> Result<Value> {
     }
     let v = a.api(reqwest::Method::GET, url.clone(), None).await?;
     let mut cache = a.cache.lock().unwrap();
-    if cache.len() > 500 {
+    // Bars pages can be large and URLs carry dates (new keys every day): drop stale entries early, and never let
+    // the cache grow past a few hundred responses on a small machine.
+    if cache.len() > 100 {
         cache.retain(|_, (t, _)| t.elapsed().as_secs() < 600);
+        if cache.len() > 300 {
+            cache.clear();
+        }
     }
     cache.insert(url, (Instant::now(), v.clone()));
     Ok(v)
@@ -1054,25 +1059,58 @@ async fn market_quotes(State(a): State<App>) -> std::result::Result<Json<Value>,
 }
 async fn equity_history(State(a): State<App>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     // Optional ?days=N limits the history so the dashboard only downloads the range it shows.
-    let since = q
-        .get("days")
-        .and_then(|d| d.parse::<i64>().ok())
-        .map(|d| (Utc::now() - chrono::Duration::days(d.clamp(1, 3650))).to_rfc3339())
-        .unwrap_or_default();
-    let db = a.db.lock().unwrap();
-    let mut st = db
-        .prepare("SELECT time,strategy,body FROM snapshots WHERE time >= ?1 ORDER BY time ASC")
-        .unwrap();
-    let points: Vec<Value> = st
-        .query_map([since], |r| {
-            let body: String = r.get(2)?;
+    let days = q.get("days").and_then(|d| d.parse::<i64>().ok()).map(|d| d.clamp(1, 3650));
+    let since = days.map(|d| (Utc::now() - chrono::Duration::days(d)).to_rfc3339()).unwrap_or_default();
+    // Every book writes a point a minute; longer ranges get one point per book per 5 or 15 minutes, so a long
+    // history neither balloons memory nor holds the trading loop's DB lock for long.
+    let every = equity_step(days);
+    let rows: Vec<(String, String, String)> = {
+        let db = a.db.lock().unwrap();
+        let Ok(mut st) = db.prepare("SELECT time,strategy,body FROM snapshots WHERE time >= ?1 ORDER BY time ASC") else {
+            return Json(json!({"capital":a.cfg.capital,"points":[]}));
+        };
+        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut last: HashMap<String, (String, String)> = HashMap::new();
+        let mut out = vec![];
+        if let Ok(it) = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+            for (t, s, body) in it.flatten() {
+                let bucket = equity_bucket(&t, every);
+                if seen.get(&s) != Some(&bucket) {
+                    seen.insert(s.clone(), bucket);
+                    out.push((t.clone(), s.clone(), body.clone()));
+                    last.remove(&s);
+                } else {
+                    last.insert(s, (t, body));
+                }
+            }
+        }
+        // Always end each book on its newest point.
+        out.extend(last.into_iter().map(|(s, (t, body))| (t, s, body)));
+        out
+    };
+    let points: Vec<Value> = rows
+        .into_iter()
+        .map(|(t, s, body)| {
             let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-            Ok(json!({"t":r.get::<_, String>(0)?,"s":r.get::<_, String>(1)?,"e":num(&v["equity"])}))
+            json!({"t":t,"s":s,"e":num(&v["equity"])})
         })
-        .unwrap()
-        .filter_map(|r| r.ok())
         .collect();
     Json(json!({"capital":a.cfg.capital,"points":points}))
+}
+/// Minutes per kept equity point for a `days` range: every point for a day or two, then 5 and 15 minutes.
+fn equity_step(days: Option<i64>) -> u32 {
+    match days {
+        Some(d) if d <= 2 => 1,
+        Some(d) if d <= 8 => 5,
+        _ => 15,
+    }
+}
+/// Bucket of an RFC 3339 time ("YYYY-MM-DDTHH:MM…") at `every` minutes; unparseable times keep their own bucket.
+fn equity_bucket(t: &str, every: u32) -> String {
+    match (t.get(..13), t.get(14..16).and_then(|m| m.parse::<u32>().ok())) {
+        (Some(hour), Some(m)) => format!("{hour}:{}", m / every.max(1)),
+        _ => t.to_string(),
+    }
 }
 async fn control(State(a): State<App>, headers: HeaderMap, Json(body): Json<Value>) -> StatusCode {
     if headers.get("x-lab-token").and_then(|v| v.to_str().ok()) != Some(&a.token) {
@@ -1254,7 +1292,17 @@ async fn main() -> Result<()> {
     let worker = a.clone();
     tokio::spawn(async move {
         loop {
-            let result = if worker.mode == "day" { day::tick(&worker).await } else { tick(&worker).await };
+            // Each tick runs as its own task: a panic is reported like any other error instead of silently ending
+            // the trading loop (which would also skip the 15:50 flatten).
+            let w = worker.clone();
+            let result = match tokio::spawn(async move { if w.mode == "day" { day::tick(&w).await } else { tick(&w).await } }).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // A panic while holding the DB lock poisons it; SQLite itself stays consistent, so carry on.
+                    worker.db.clear_poison();
+                    Err(format!("Tick panicked: {e}").into())
+                }
+            };
             if let Err(e) = result {
                 let message = e.to_string();
                 if val(&worker, "error") != message {
@@ -1300,6 +1348,45 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equity_buckets() {
+        assert_eq!(equity_step(Some(2)), 1);
+        assert_eq!(equity_step(Some(8)), 5);
+        assert_eq!((equity_step(Some(32)), equity_step(None)), (15, 15));
+        let t = "2026-10-13T14:31:05.1+00:00";
+        assert_eq!(equity_bucket(t, 15), equity_bucket("2026-10-13T14:44:59+00:00", 15));
+        assert_ne!(equity_bucket(t, 15), equity_bucket("2026-10-13T14:45:00+00:00", 15));
+        assert_ne!(equity_bucket(t, 1), equity_bucket("2026-10-13T14:32:00+00:00", 1));
+        assert_eq!(equity_bucket("bad", 15), "bad");
+    }
+    #[tokio::test]
+    async fn equity_history_thins_long_ranges_and_keeps_the_newest_point() {
+        let a = app_for(Connection::open_in_memory().unwrap());
+        let now = Utc::now();
+        {
+            let db = a.db.lock().unwrap();
+            for i in 0..120i64 {
+                let t = (now - chrono::Duration::minutes(120 - i)).to_rfc3339();
+                for s in ["ml", "random"] {
+                    db.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)", params![t, s, json!({"equity": 100000 + i}).to_string()]).unwrap();
+                }
+            }
+        }
+        let get = |days: Option<&str>| {
+            let q: HashMap<String, String> = days.map(|d| HashMap::from([("days".to_string(), d.to_string())])).unwrap_or_default();
+            equity_history(State(a.clone()), Query(q))
+        };
+        let full = get(Some("1")).await.0["points"].as_array().unwrap().len();
+        assert_eq!(full, 240);
+        let thin = get(None).await.0;
+        let pts = thin["points"].as_array().unwrap();
+        assert!(pts.len() <= 2 * 10 && pts.len() >= 2 * 8, "{} points", pts.len());
+        for s in ["ml", "random"] {
+            let mine: Vec<&Value> = pts.iter().filter(|p| p["s"] == s).collect();
+            assert_eq!(mine.last().unwrap()["e"], 100119.0, "{s} ends on its newest point");
+            assert!(mine.windows(2).all(|w| w[0]["t"].as_str() < w[1]["t"].as_str()), "{s} stays in time order");
+        }
+    }
     #[test]
     fn endpoints() {
         assert_eq!(
