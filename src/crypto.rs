@@ -757,6 +757,26 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
 
     // Simulated books at the latest trade price.
     let now = Utc::now().to_rfc3339();
+    practice_books(c, i, &closes, px, half, &m, key, &signal, trail, &now)?;
+
+    // Equity snapshots for the race.
+    let db = c.db.lock().unwrap();
+    let mut snaps = vec![("slow", equity)];
+    snaps.extend(BOOKS_META.iter().map(|(k, _, _)| (*k, num(&val_db(&db, &format!("book:{k}"))["equity"]))));
+    for (s, e) in snaps {
+        db.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)", params![now, s, json!({"strategy":s,"equity":e}).to_string()])?;
+    }
+    Ok(())
+}
+
+/// The simulated books for one slot, on the 15-minute close grid ending at index `i` (latest trade prices in `px`).
+#[allow(clippy::too_many_arguments)]
+fn practice_books(c: &App, i: usize, closes: &[Vec<f64>], px: &HashMap<String, f64>, half: &HashMap<String, f64>, m: &Value, key: &str,
+    signal: &[bool], trail: f64, now: &str) -> Result<()> {
+    let max = c.cfg.max_positions;
+    let pairs = c.cfg.universe.clone();
+    let close = |j: usize| closes[j][i];
+    let price = |s: &str| px.get(s).copied().unwrap_or_else(|| pairs.iter().position(|p| p == s).map(|j| close(j)).unwrap_or(0.));
     let cap = c.cfg.capital;
     let pxmap: HashMap<String, f64> = pairs.iter().map(|s| (s.clone(), price(s))).collect();
     let load = |name: &str| { let b = val(c, &format!("book:{name}")); if b.is_null() { new_book(name, cap) } else { b } };
@@ -769,7 +789,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
     let fast_held: Vec<(String, f64)> = fast["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
     for (s, q) in &fast_held {
         if !top.contains(s) {
-            book_trade(&mut fast, s, -q, pxmap[s], cost(s, half, &m), cap, &now);
+            book_trade(&mut fast, s, -q, pxmap[s], cost(s, half, m), cap, now);
             feed_sim(c, "fast", "sell", s, *q, pxmap[s], "dropped out of top 3");
         }
     }
@@ -778,7 +798,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
         if fast["positions"][s].is_null() && pxmap[s] > 0. {
             let q = size(fast_eq / max as f64, pxmap[s], 1e-9);
             if q > 0. {
-                book_trade(&mut fast, s, q, pxmap[s], cost(s, half, &m), cap, &now);
+                book_trade(&mut fast, s, q, pxmap[s], cost(s, half, m), cap, now);
                 let r = ranked.iter().find(|(j, _)| pairs[*j] == *s).map(|x| x.1).unwrap_or(0.);
                 feed_sim(c, "fast", "buy", s, q, pxmap[s], &format!("momentum rank #{} ({:+.1}% / 1h)", rank + 1, r * 100.));
             }
@@ -787,7 +807,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
     mark_book(&mut fast, &pxmap);
     put(c, "book:fast", &fast)?;
     let fast_swaps = fast_held.iter().filter(|(s, _)| !top.contains(s)).count();
-    let sim = Sim { c, pxmap: &pxmap, half, m: &m, cap, now: &now, max };
+    let sim = Sim { c, pxmap: &pxmap, half, m, cap, now, max };
     let held_of = |b: &Value| -> Vec<String> { b["positions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default() };
     let idx = |s: &str| pairs.iter().position(|p| p == s);
 
@@ -846,7 +866,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
         let peak = num(&random["positions"][s]["peak"]).max(close(j));
         random["positions"][s]["peak"] = json!(peak);
         if close(j) < peak * (1. - trail) {
-            book_trade(&mut random, s, -q, pxmap[s], cost(s, half, &m), cap, &now);
+            book_trade(&mut random, s, -q, pxmap[s], cost(s, half, m), cap, now);
         }
     }
     let k = signal.iter().filter(|x| **x).count();
@@ -857,7 +877,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
     for s in free.into_iter().take(k.min(max.saturating_sub(open))) {
         let q = size(rnd_eq / max as f64, pxmap[&s], 1e-9);
         if q > 0. && pxmap[&s] > 0. {
-            book_trade(&mut random, &s, q, pxmap[&s], cost(&s, half, &m), cap, &now);
+            book_trade(&mut random, &s, q, pxmap[&s], cost(&s, half, m), cap, now);
             let j = pairs.iter().position(|p| *p == s).unwrap();
             random["positions"][&s]["peak"] = json!(close(j));
         }
@@ -874,8 +894,8 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
             for s in &targets {
                 if let Some(&p) = pxmap.get(s) {
                     if p > 0. {
-                        let co = cost(s, half, &m);
-                        book_trade(&mut b, s, per / (p * (1. + co)), p, co, cap, &now);
+                        let co = cost(s, half, m);
+                        book_trade(&mut b, s, per / (p * (1. + co)), p, co, cap, now);
                     }
                 }
             }
@@ -884,13 +904,6 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
         put(c, &format!("book:{name}"), &b)?;
     }
 
-    // Equity snapshots for the race.
-    let db = c.db.lock().unwrap();
-    let mut snaps = vec![("slow", equity)];
-    snaps.extend(BOOKS_META.iter().map(|(k, _, _)| (*k, num(&val_db(&db, &format!("book:{k}"))["equity"]))));
-    for (s, e) in snaps {
-        db.execute("INSERT INTO snapshots(time,strategy,body) VALUES(?1,?2,?3)", params![now, s, json!({"strategy":s,"equity":e}).to_string()])?;
-    }
     Ok(())
 }
 
@@ -1316,5 +1329,87 @@ mod tests {
         // Different slots give different picks at least sometimes.
         let picks: std::collections::HashSet<Vec<String>> = (0..20).map(|k| random_fast_swap(&[], &pairs, 0, 3, &format!("s{k}")).1).collect();
         assert!(picks.len() > 5);
+    }
+
+    // ---------- Practice-book replays on a synthetic path ----------
+
+    const T0: i64 = 1_790_812_800; // 2026-10-01 00:00 UTC
+
+    /// Seeded 15-minute closes per coin: a random walk with drifting regimes and occasional jumps, so every practice
+    /// rule enters and exits.
+    fn synth(pairs: usize, len: usize, seed: u64) -> Vec<Vec<f64>> {
+        (0..pairs).map(|j| {
+            let mut x = 0x9e3779b97f4a7c15u64 ^ (seed * 131 + j as u64 + 1);
+            let mut p = 100.;
+            (0..len).map(|k| {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                let u = (x % 10_000) as f64 / 10_000. - 0.5;
+                let drift = match (k / 60 + j) % 4 { 0 => 0.002, 2 => -0.0015, _ => 0. };
+                let jump = if x % 211 == 0 { -0.04 } else if x % 223 == 0 { 0.03 } else { 0. };
+                p *= 1. + drift + u * 0.012 + jump;
+                p
+            }).collect()
+        }).collect()
+    }
+
+    const TEST_TOML: &str = r#"universe = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "ADA/USD", "DOGE/USD", "LTC/USD", "DOT/USD"]
+capital = 1000000.0
+max_allocation = 0.3333
+max_positions = 3
+stale_seconds = 900
+python = ".venv/bin/python"
+"#;
+
+    fn sim_app(db: Connection, extra: &str) -> App {
+        crypto_db_init(&db).unwrap();
+        let cfg: Config = toml::from_str(&format!("{TEST_TOML}{extra}")).unwrap();
+        make_app(db, cfg, "t".into(), ("k".into(), "s".into())).unwrap()
+    }
+
+    /// Run the practice books over slots `from..to` of `cl`; one line per feed entry ("slot book side symbol qty price
+    /// reason"), as recorded by feed_sim.
+    fn run_books(c: &App, cl: &[Vec<f64>], from: usize, to: usize) -> Vec<String> {
+        let mut out = vec![];
+        let mut last: i64 = c.db.lock().unwrap().query_row("SELECT coalesce(max(id),0) FROM feed", [], |r| r.get(0)).unwrap();
+        let half: HashMap<String, f64> = c.cfg.universe.iter().enumerate().map(|(j, s)| (s.clone(), 0.0004 + 0.0001 * j as f64)).collect();
+        let signal = vec![false; c.cfg.universe.len()];
+        for i in from..to {
+            let bar = T0 + i as i64 * STEP;
+            let px: HashMap<String, f64> = c.cfg.universe.iter().enumerate().map(|(j, s)| (s.clone(), cl[j][i])).collect();
+            practice_books(c, i, cl, &px, &half, &json!({}), &slot_key(Utc.timestamp_opt(bar, 0).unwrap()), &signal, 0.06, &Utc::now().to_rfc3339()).unwrap();
+            let db = c.db.lock().unwrap();
+            let mut st = db.prepare("SELECT id, body FROM feed WHERE id > ?1 ORDER BY id").unwrap();
+            for (id, b) in st.query_map([last], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap().filter_map(|r| r.ok()) {
+                let v: Value = serde_json::from_str(&b).unwrap();
+                out.push(format!("{i} {} {} {} {:.9e} {:.6} {}", v["book"].as_str().unwrap(), v["side"].as_str().unwrap(), v["symbol"].as_str().unwrap(),
+                    num(&v["qty"]), num(&v["price"]), v["reason"].as_str().unwrap()));
+                last = id;
+            }
+        }
+        out
+    }
+
+    fn summary(c: &App) -> Vec<String> {
+        ["fast", "random_fast", "dip", "revert", "trend"].iter().map(|k| {
+            let b = val(c, &format!("book:{k}"));
+            format!("{k} cash {:.4} fees {:.4} trades {} eq {:.4}", num(&b["cash"]), num(&b["fees"]), b["trades"], num(&b["equity"]))
+        }).collect()
+    }
+
+    /// tests/fixtures/crypto_books_baseline.txt.gz was recorded from run_slot before the [books] knobs existed (same
+    /// path, same costs). Without a [books] section every practice decision must match it exactly.
+    #[test]
+    fn practice_books_match_pinned_baseline() {
+        let c = sim_app(Connection::open_in_memory().unwrap(), "");
+        let cl = synth(8, 700, 7);
+        let mut got = run_books(&c, &cl, 100, 700);
+        got.extend(summary(&c));
+        let mut want = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(std::fs::File::open("tests/fixtures/crypto_books_baseline.txt.gz").unwrap()), &mut want).unwrap();
+        let want: Vec<&str> = want.lines().collect();
+        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "first difference at line {k}");
+        }
+        assert_eq!(got.len(), want.len());
     }
 }
