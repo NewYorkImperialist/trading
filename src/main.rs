@@ -913,6 +913,21 @@ async fn tick(a: &App) -> Result<()> {
     put(a, "error", &Value::Null)?;
     Ok(())
 }
+/// /api/status is polled every few seconds per tab: send only the order fields the dashboard shows, not Alpaca's
+/// whole order object (~1KB each).
+fn slim_orders(rows: Vec<Value>) -> Vec<Value> {
+    const KEEP: [&str; 10] = ["client_order_id", "symbol", "side", "qty", "status", "created_at", "time", "filled_qty", "filled_avg_price", "limit_price"];
+    rows.into_iter().map(|o| Value::Object(KEEP.iter().filter_map(|k| o.get(*k).map(|v| (k.to_string(), v.clone()))).collect())).collect()
+}
+/// Decisions without their feature vectors (the dashboard explains scores from `signals`, which keeps them).
+fn slim_decisions(mut rows: Vec<Value>) -> Vec<Value> {
+    for d in &mut rows {
+        if let Some(o) = d.get_mut("output").and_then(Value::as_object_mut) {
+            o.remove("features");
+        }
+    }
+    rows
+}
 fn rows(a: &App, table: &str, limit: usize) -> Vec<Value> {
     let db = a.db.lock().unwrap();
     let sql = match table {
@@ -999,7 +1014,7 @@ async fn status(State(a): State<App>) -> Json<Value> {
             let mut books = json!({"ml":ml,"benchmark":val(&a,"benchmark")});
             for name in day::shadow_names(&a) { books[&name] = val(&a, &format!("book:{name}")); }
             books
-        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"books_meta":if a.mode == "day" { day::books_meta(&a) } else { json!([]) },"capital":a.cfg.capital,"orders":rows(&a,"intents",100),"fills":rows(&a,"fills",100),"decisions":rows(&a,"decisions",100),"events":rows(&a,"events",30),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
+        } else { json!({"ml":ml,"rule":portfolio(&a,"rule"),"benchmark":portfolio(&a,"benchmark")}) },"books_meta":if a.mode == "day" { day::books_meta(&a) } else { json!([]) },"capital":a.cfg.capital,"orders":slim_orders(rows(&a,"intents",100)),"fills":rows(&a,"fills",100),"decisions":slim_decisions(rows(&a,"decisions",100)),"events":rows(&a,"events",30),"signals":val(&a,"signals"),"universe_today":val(&a,"universe_today"),"model":model}),
     )
 }
 // Dashboard market data. Read-only and separate from trading: failures here never touch kv "error".
@@ -1399,6 +1414,14 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn status_rows_are_slimmed_for_the_dashboard() {
+        let o = slim_orders(vec![json!({"client_order_id":"day-1-x","symbol":"NVDA","side":"sell","qty":44,"status":"filled","created_at":"t",
+            "asset_id":"a","legs":null,"hwm":null,"filled_avg_price":"225.08"})]);
+        assert_eq!(o[0], json!({"client_order_id":"day-1-x","symbol":"NVDA","side":"sell","qty":44,"status":"filled","created_at":"t","filled_avg_price":"225.08"}));
+        let d = slim_decisions(vec![json!({"action":"SELL","output":{"score":1e-5,"bar_minute":130,"features":{"gap":-0.01}},"slot":"11:45"})]);
+        assert_eq!(d[0], json!({"action":"SELL","output":{"score":1e-5,"bar_minute":130},"slot":"11:45"}));
+    }
     #[test]
     fn equity_buckets() {
         assert_eq!(equity_step(Some(2)), 1);
