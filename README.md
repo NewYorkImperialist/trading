@@ -123,6 +123,7 @@ So far nothing qualifies:
 - Holding across days (`python/research_swing.py`) pays costs only on turnover; its recommended config runs live as `swing`.
 - A nightly walk-forward replay of that live Swing recipe over three years (`python/research_swing_robust.py`) shrinks its edge over random to +1.7 bp/day (p 0.12), all of it after mid-2025, and to +1.0 (p 0.25) after beta to SPY.
 - `python/idea_lab.py` screens new feature ideas (base + idea vs base, same policy as the live book, same bar) and appends a leaderboard to `data/idea_lab.json`; its first run tried 9 ideas and none passed.
+- A wider universe (`python/research_breadth.py`, 30 → 149 liquid names) doesn't help. The intraday book's lead over random grows, but it comes from trading less than random, not from better picks; it loses more after costs. Swing's gaps stay noise.
 - Pairs (cointegration, wide universe), intraday shorts (gap fade, relative-strength, VWAP fade), breakout, in-play, LightGBM and the crypto strategies all fail.
 - An early market-making backtest shows adverse selection exceeding the spread captured at retail fees.
 
