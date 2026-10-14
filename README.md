@@ -60,7 +60,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
   - **Storage:** history in `mm_sim_state`/`mm_sim_pts`/`mm_sim_hour` (positions only in the single state row). Memory is about 35 KB per underlying. Turn it off with `options_sim = false` in `mm.toml`.
 - **Parity:** `dashboard/src/mm-sim.ts` is the same simulator for the in-browser LIVE SESSION mode. A fixture test keeps the TypeScript and Rust versions identical.
 
-**Nightly retraining.** On weekdays at 17:10 ET the service runs `python/retrain.py`, which uses numpy only and peaks at about 118MB. It trains the three challenger recipes (base, calendar, swing) and writes them to `models/day-challenger*.json`. It never writes `models/day-active.json`. `python/promotion.py` gives read-only verdicts. **Promoting a model is a manual, user-confirmed step.**
+**Nightly retraining.** On weekdays at 17:10 ET the service runs `python/retrain.py`, which uses numpy only and peaks at about 118MB. It trains the three challenger recipes (base, calendar, swing) and writes them to `models/day-challenger*.json`. It never writes `models/day-active.json`. `python/promotion.py` gives read-only verdicts (PROMOTE / WAIT / REJECT). A challenger is judged on its gap to the live book and to its own random after matching market beta, Holm-corrected across every challenger judged at once, and the gap must survive dropping its best two days and come from enough trades. **Promoting a model is a manual, user-confirmed step.**
 
 ## Dashboard and desktop app
 
