@@ -286,34 +286,91 @@ async fn settle(a: &App, id: &str) -> Option<Value> {
     None
 }
 
+/// Execution id for a broker client order id: re-price attempts are sent as "{id}-r1", "{id}-r2".
+pub fn execution_id(client_order_id: &str) -> &str {
+    match client_order_id.rsplit_once("-r") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => client_order_id,
+    }
+}
+
+/// Cost record for one live order attempt: the price the bot priced it from, the quote at submit and the limit
+/// sent (null for a market order).
+pub fn attempt_record(id: &str, attempt: u32, px: f64, quote: Option<(f64, f64)>, limit: f64, at: chrono::DateTime<Utc>) -> Value {
+    let pos = |x: f64| if x > 0. && x.is_finite() { json!(x) } else { Value::Null };
+    let (bid, ask, mid, spread_bp) = match quote {
+        Some((b, a)) if b > 0. && a >= b => { let m = (b + a) / 2.; (json!(b), json!(a), json!(m), json!((a - b) / m * 1e4)) }
+        _ => (Value::Null, Value::Null, Value::Null, Value::Null),
+    };
+    json!({"id":id,"attempt":attempt,"px":pos(px),"bid":bid,"ask":ask,"mid":mid,"spread_bp":spread_bp,"limit":pos(limit),"submitted":at})
+}
+
+/// Extra fields for a live fill of order `client_order_id`, from its execution record. Expected price and quote
+/// are those of the first attempt (the decision), so the cost of re-pricing counts against the trade; the limit is
+/// the attempt that filled. Qty requested vs filled is over all attempts; latency_ms runs from that attempt's
+/// submit to the broker's fill time. Null without a record (fills from before this was recorded).
+pub fn fill_costs(exec: &Value, client_order_id: &str, fill_time: &str) -> Value {
+    let Some(orders) = exec["orders"].as_array().filter(|o| !o.is_empty()) else { return Value::Null };
+    let first = &orders[0];
+    let order = orders.iter().find(|o| o["id"] == client_order_id).unwrap_or(&Value::Null);
+    let at = |s: Option<&str>| s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+    let latency = match (at(order["submitted"].as_str()), at(Some(fill_time))) {
+        (Some(s), Some(f)) => json!((f - s).num_milliseconds()),
+        _ => Value::Null,
+    };
+    json!({"expected":first["px"],"bid":first["bid"],"ask":first["ask"],"mid":first["mid"],"spread_bp":first["spread_bp"],
+        "limit":order["limit"],"attempt":order["attempt"],"attempts":exec["attempts"],"requested":exec["requested"],
+        "filled":exec["filled"],"market":exec["market"],"latency_ms":latency})
+}
+
 /// Send `qty` as IOC limits priced from the live quote, re-pricing any unfilled remainder up to ATTEMPTS times.
 /// Each attempt is a new intent placed only once the previous one is confirmed final, so nothing is ever
 /// double-sent; POSTs themselves are never retried. `market` sends one market order (closing minutes).
-/// Returns the quantity filled; an error only when the first order could not be placed.
+/// Every attempt is also written to the executions table (price, quote, limit, fills) to measure what live trading
+/// costs; reconcile copies it onto each fill. Returns the quantity filled; an error only when the first order
+/// could not be placed.
 #[allow(clippy::too_many_arguments)]
 async fn execute(a: &App, id: &str, sym: &str, side: &str, qty: i64, last: f64, risk_reducing: bool, market: bool) -> Result<i64> {
     let (mut filled, mut left) = (0i64, qty);
+    let mut rec = json!({"id":id,"symbol":sym,"side":side,"requested":qty,"filled":0,"attempts":0,"market":market,"orders":[],"started":Utc::now()});
     for attempt in 0..ATTEMPTS {
         let oid = if attempt == 0 { id.to_string() } else { format!("{id}-r{attempt}") };
         let now = Utc::now();
         // Re-price from the newest print when the stream has one, else the price the caller fetched.
         let streamed = num(&a.feed.trades(&[sym.to_string()], now)[sym]["p"]);
         let px = if streamed > 0. { streamed } else { last };
-        let bound = if market { 0. } else { limit_price(side, px, a.feed.quote(sym, now), attempt) };
+        let quote = a.feed.quote(sym, now);
+        let bound = if market { 0. } else { limit_price(side, px, quote, attempt) };
         if !market && bound <= 0. { break; }
+        rec["orders"].as_array_mut().unwrap().push(attempt_record(&oid, attempt, px, quote, bound, now));
+        rec["attempts"] = json!(attempt + 1);
+        save_execution(a, id, &rec);
         if let Err(e) = submit_limit(a, &oid, sym, side, left, bound, risk_reducing).await {
-            if attempt == 0 { return Err(e); }
+            // Never sent: not a trading cost, so the cost report leaves it out.
+            if attempt == 0 { rec["unsent"] = json!(true); save_execution(a, id, &rec); return Err(e); }
             event(a, &format!("{side} {sym} remainder {left} not sent: {e}"));
             break;
         }
         let Some(o) = settle(a, &oid).await else { break };
-        filled += num(&o["filled_qty"]).floor() as i64;
+        let got = num(&o["filled_qty"]).floor() as i64;
+        filled += got;
+        let sent = rec["orders"].as_array_mut().unwrap().last_mut().unwrap();
+        sent["status"] = o["status"].clone();
+        sent["filled"] = json!(got);
+        rec["filled"] = json!(filled);
+        save_execution(a, id, &rec);
         match remainder(qty, filled, o["status"].as_str().unwrap_or(""), attempt, market) {
             Some(n) => left = n,
             None => break,
         }
     }
     Ok(filled)
+}
+
+/// Best effort: a failed write only loses cost data and never blocks trading.
+fn save_execution(a: &App, id: &str, rec: &Value) {
+    let _ = a.db.lock().unwrap().execute(
+        "INSERT INTO executions VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body", params![id, rec.to_string()]);
 }
 
 /// Close everything from 15:50 ET (or 10 minutes before an early close): sell longs, buy back shorts.
@@ -1238,6 +1295,31 @@ fn record(a: &App, id: &str, sym: &str, session: &str, slot: u32, signal: &Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fill_cost_fields_come_from_the_execution() {
+        assert_eq!(execution_id("day-2026-10-14-s3-AAPL-r2"), "day-2026-10-14-s3-AAPL");
+        assert_eq!(execution_id("day-2026-10-14-s3-AAPL"), "day-2026-10-14-s3-AAPL");
+        assert_eq!(execution_id("day-x-rule"), "day-x-rule");
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-10-14T14:00:00Z").unwrap().with_timezone(&Utc);
+        let first = attempt_record("e", 0, 100., Some((99.98, 100.02)), 100.08, t0);
+        assert_eq!(first["mid"], json!(100.));
+        assert!((num(&first["spread_bp"]) - 4.).abs() < 1e-9);
+        let retry = attempt_record("e-r1", 1, 100.1, None, 100.31, t0 + chrono::Duration::seconds(3));
+        assert!(retry["mid"].is_null() && retry["bid"].is_null());
+        // A market order (bound 0) and an unknown price record nulls, not zeros.
+        let mkt = attempt_record("m", 0, 0., None, 0., t0);
+        assert!(mkt["limit"].is_null() && mkt["px"].is_null());
+        let exec = json!({"id":"e","requested":100,"filled":100,"attempts":2,"market":false,"orders":[first,retry]});
+        // The retry's fill: expected price and quote from the first attempt, limit and latency from the retry.
+        let c = fill_costs(&exec, "e-r1", "2026-10-14T14:00:03.250Z");
+        assert_eq!(c["expected"], json!(100.));
+        assert_eq!(c["mid"], json!(100.));
+        assert_eq!(c["limit"], json!(100.31));
+        assert_eq!(c["attempt"], json!(1));
+        assert_eq!((c["attempts"].clone(), c["requested"].clone(), c["filled"].clone()), (json!(2), json!(100), json!(100)));
+        assert_eq!(c["latency_ms"], json!(250));
+        assert!(fill_costs(&Value::Null, "e", "2026-10-14T14:00:00Z").is_null());
+    }
     #[test]
     fn slots_cover_the_session() {
         assert_eq!(slot(9 * 60 + 44), None);

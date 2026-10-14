@@ -163,6 +163,22 @@ def baseline_report(status, rets):
     return out
 
 
+def costs(base):
+    """What the real bot's trades cost vs the price it expected and vs the quote mid (python/trade_costs.py).
+    Reads /api/costs (every live fill and order); an older service without it falls back to /api/status, which
+    only has the latest 100 fills and no order records."""
+    import trade_costs
+    section("STOCKS: what trading really costs")
+    try:
+        d = get(base, "/api/costs")
+        fills, execs = d.get("fills") or [], d.get("executions") or []
+    except Exception:
+        fills, execs = get(base, "/api/status").get("fills") or [], []
+        print("  (service has no /api/costs yet: using the latest 100 fills only, no partial/unfilled counts)")
+    for line in trade_costs.report(fills, execs):
+        print(line)
+
+
 # 2. crypto --------------------------------------------------------------------------------------------------------
 def crypto(base):
     section("CRYPTO: the race since $1,000,000")
@@ -332,7 +348,7 @@ def main():
     p.add_argument("--skip-backtest", action="store_true")
     a = p.parse_args()
     print(f"TRADING LAB CHECKUP · {dt.datetime.now(ET):%Y-%m-%d %H:%M} ET")
-    for step in (lambda: stocks(a.url), lambda: crypto(a.url), fees,
+    for step in (lambda: stocks(a.url), lambda: costs(a.url), lambda: crypto(a.url), fees,
                  lambda: mm(pull=not a.no_pull, backtest=not a.skip_backtest), lambda: promotion(a.url)):
         try:
             step()

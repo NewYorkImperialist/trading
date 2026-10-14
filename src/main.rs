@@ -88,8 +88,24 @@ fn num(v: &Value) -> f64 {
         .unwrap_or(0.)
 }
 fn db_init(c: &Connection) -> Result<()> {
-    c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,time TEXT,strategy TEXT,symbol TEXT,body TEXT); CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY,symbol TEXT,side TEXT,qty INTEGER,status TEXT,body TEXT); CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,time TEXT,strategy TEXT,body TEXT); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,time TEXT,body TEXT); CREATE TABLE IF NOT EXISTS portfolios(strategy TEXT PRIMARY KEY,body TEXT); CREATE TABLE IF NOT EXISTS fills(id TEXT PRIMARY KEY,body TEXT);")?;
+    c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,time TEXT,strategy TEXT,symbol TEXT,body TEXT); CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY,symbol TEXT,side TEXT,qty INTEGER,status TEXT,body TEXT); CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,time TEXT,strategy TEXT,body TEXT); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,time TEXT,body TEXT); CREATE TABLE IF NOT EXISTS portfolios(strategy TEXT PRIMARY KEY,body TEXT); CREATE TABLE IF NOT EXISTS fills(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY,body TEXT);")?;
     Ok(())
+}
+/// Cost fields (day::fill_costs) for a live fill of broker order `order_id`: broker id → our client order id via
+/// the stored order, then its execution record. Null for orders without one (older fills, non-day modes).
+fn fill_exec(db: &Connection, order_id: &str, fill_time: &str) -> Value {
+    if order_id.is_empty() {
+        return Value::Null;
+    }
+    let Ok(cid) = db.query_row("SELECT id FROM intents WHERE json_extract(body,'$.id')=?1", [order_id], |r| r.get::<_, String>(0)) else {
+        return Value::Null;
+    };
+    let exec = db
+        .query_row("SELECT body FROM executions WHERE id=?1", [day::execution_id(&cid)], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+        .unwrap_or(Value::Null);
+    day::fill_costs(&exec, &cid, fill_time)
 }
 /// Equity history older than `keep_days` is thinned to the last point per book per hour (user choice 2026-10-13:
 /// keep every minute for 90 days, hourly after that), so the 1GB volume never fills. Returns rows removed.
@@ -366,7 +382,12 @@ async fn reconcile(a: &App) -> Result<()> {
                     continue;
                 }
                 let id = f["id"].as_str().ok_or("Fill missing ID")?;
-                db.execute("INSERT INTO fills VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,json!({"strategy":"ml","symbol":f["symbol"],"side":f["side"],"qty":num(&f["qty"]),"price":num(&f["price"]),"time":f["transaction_time"],"order_id":f["order_id"],"source":"Alpaca actual execution"}).to_string()])?;
+                let mut body = json!({"strategy":"ml","symbol":f["symbol"],"side":f["side"],"qty":num(&f["qty"]),"price":num(&f["price"]),"time":f["transaction_time"],"order_id":f["order_id"],"source":"Alpaca actual execution"});
+                let exec = fill_exec(&db, f["order_id"].as_str().unwrap_or(""), f["transaction_time"].as_str().unwrap_or(""));
+                if !exec.is_null() {
+                    body["exec"] = exec;
+                }
+                db.execute("INSERT INTO fills VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,body.to_string()])?;
             }
         }
         if list.len() < 100 {
@@ -1070,6 +1091,13 @@ async fn market_quotes(State(a): State<App>) -> std::result::Result<Json<Value>,
         .map(Json)
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
+/// Live trading costs for python/checkup.py: every real (ml) fill, older ones without cost fields included, and
+/// every execution record (requested vs filled per order, for partial and unfilled rates).
+async fn trade_costs(State(a): State<App>) -> Json<Value> {
+    let mut fills = rows(&a, "fills", 100000);
+    fills.retain(|f| f["strategy"] == "ml");
+    Json(json!({"fills":fills,"executions":rows(&a,"executions",100000)}))
+}
 async fn equity_history(State(a): State<App>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     // Optional ?days=N limits the history so the dashboard only downloads the range it shows.
     let days = q.get("days").and_then(|d| d.parse::<i64>().ok()).map(|d| d.clamp(1, 3650));
@@ -1349,6 +1377,7 @@ async fn main() -> Result<()> {
         .route("/api/bars", get(market_bars))
         .route("/api/quotes", get(market_quotes))
         .route("/api/equity", get(equity_history))
+        .route("/api/costs", get(trade_costs))
         .with_state(a);
     if let Some(routes) = crypto_routes {
         router = router.nest("/api/crypto", routes);
@@ -1513,6 +1542,20 @@ mod tests {
             keys: None,
             feed: Default::default(),
         }
+    }
+    #[test]
+    fn live_fill_finds_its_execution() {
+        let c = Connection::open_in_memory().unwrap();
+        db_init(&c).unwrap();
+        c.execute("INSERT INTO intents VALUES('day-s-AAPL-r1','AAPL','buy',40,'filled',?1)", [json!({"id":"alp-2"}).to_string()]).unwrap();
+        let exec = json!({"id":"day-s-AAPL","requested":100,"filled":100,"attempts":2,"market":false,"orders":[
+            {"id":"day-s-AAPL","attempt":0,"px":100.,"mid":100.,"limit":100.08,"submitted":"2026-10-14T14:00:00Z"},
+            {"id":"day-s-AAPL-r1","attempt":1,"px":100.1,"mid":null,"limit":100.31,"submitted":"2026-10-14T14:00:03Z"}]});
+        c.execute("INSERT INTO executions VALUES('day-s-AAPL',?1)", [exec.to_string()]).unwrap();
+        let f = fill_exec(&c, "alp-2", "2026-10-14T14:00:03.5Z");
+        assert_eq!((f["expected"].clone(), f["limit"].clone(), f["latency_ms"].clone()), (json!(100.), json!(100.31), json!(500)));
+        assert!(fill_exec(&c, "unknown", "2026-10-14T14:00:00Z").is_null());
+        assert!(fill_exec(&c, "", "2026-10-14T14:00:00Z").is_null());
     }
     #[test]
     fn restart_retains_ambiguous_intent() {
