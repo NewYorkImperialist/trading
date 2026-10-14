@@ -67,6 +67,9 @@ struct Config {
     // models/day-challenger.json for the challenger-model shadow book. Absent = off.
     #[serde(default)]
     retrain_script: Option<String>,
+    // Crypto mode only: opt-in turnover controls for the simulated practice books. Absent = today's rules.
+    #[serde(default)]
+    books: crypto::Books,
 }
 #[derive(Clone)]
 struct App {
@@ -1559,6 +1562,7 @@ mod tests {
                 challengers: vec![],
                 stop_loss_pct: None,
                 retrain_script: None,
+                books: Default::default(),
             },
             mode: "paper".into(),
             token: "test-token".into(),
