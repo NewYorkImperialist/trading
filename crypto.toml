@@ -7,3 +7,28 @@ max_allocation = 0.3333
 max_positions = 3
 stale_seconds = 900
 python = ".venv/bin/python"
+
+# Optional turnover controls for the simulated practice books (python/research_crypto_costs.py, data/crypto_costs.json).
+# Absent = today's rules. Random (fast) always takes Fast momentum's cadence and entry cap; it has no section of its own.
+# Turning either option on changes the rules under the books' existing equity history.
+#
+# Option A: at most 2 new entries per UTC day in each practice book.
+# [books]
+# max_buys_per_day = 2
+#
+# Option B: A, plus one decision a day (at 00:00 UTC) with an entry threshold or exit band.
+# [books]
+# max_buys_per_day = 2        # fast, random_fast, dip, trend, revert
+# [books.fast]
+# every_minutes = 1440
+# min_entry_return_1h = 0.01  # enter a top-3 coin only above +1% / 1h
+# [books.dip]
+# every_minutes = 1440
+# min_drop_4h = 0.02          # enter a bottom-3 coin only below -2% / 4h
+# keep_rank = 5               # keep it while among the worst 5
+# [books.trend]
+# every_minutes = 1440
+# exit_band = 0.01            # sell only 1% below the 4h average
+# [books.revert]
+# every_minutes = 1440
+# entry_z = 3.0               # enter 3 std below the 24h mean (live 2)

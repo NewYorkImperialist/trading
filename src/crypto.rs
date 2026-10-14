@@ -6,6 +6,8 @@
 //   "dip", "revert", "trend" (practice strategies), "hold_btc", "hold_all" are simulated
 //   with taker fee + half-spread per side.
 // The decision rules mirror python/crypto.py (strategy "breakout"); `check-crypto` compares the two replays.
+// crypto.toml's optional [books] section adds turnover controls to the practice books (daily entry cap, decision
+// cadence, entry/exit thresholds; python/research_crypto_costs.py). Absent, the rules are exactly as described here.
 use super::{db_init, event, market_get, num, py_script, put, terminal, val, App, Config, Result, DATA};
 use axum::{
     extract::{Query, State},
@@ -16,6 +18,7 @@ use axum::{
 use chrono::{DateTime, Duration, TimeZone, Timelike, Utc};
 use fs2::FileExt;
 use rusqlite::{params, Connection};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -160,16 +163,16 @@ pub fn trend_entry(cl: &[f64], i: usize) -> Option<f64> {
     (cl[i] > ma4 && cl[i] > ma24 && r > 0.).then_some(r)
 }
 
-/// Trend 4h exit: back below the 4h average (or the average can't be computed).
-pub fn trend_exit(cl: &[f64], i: usize) -> bool {
-    mean_std(cl, i, H4).is_none_or(|(ma4, _)| !(cl[i] >= ma4))
+/// Trend 4h exit: more than `band` below the 4h average (live band 0: back below it), or the average can't be computed.
+pub fn trend_exit(cl: &[f64], i: usize, band: f64) -> bool {
+    mean_std(cl, i, H4).is_none_or(|(ma4, _)| !(cl[i] >= ma4 * (1. - band)))
 }
 
-/// Mean reversion entry: more than 2 standard deviations below the 24h mean; Some(z-score) when eligible.
-pub fn revert_entry(cl: &[f64], i: usize) -> Option<f64> {
+/// Mean reversion entry: more than `entry_z` (live 2) standard deviations below the 24h mean; Some(z-score) when eligible.
+pub fn revert_entry(cl: &[f64], i: usize, entry_z: f64) -> Option<f64> {
     let (mean, sd) = mean_std(cl, i, H24)?;
     let z = if sd > 0. { (cl[i] - mean) / sd } else { 0. };
-    (z < -2.).then_some(z)
+    (z < -entry_z).then_some(z)
 }
 
 /// Mean reversion exit: back at the 24h mean, or held for 12 hours.
@@ -194,6 +197,111 @@ pub fn random_fast_swap(held: &[String], pairs: &[String], swaps: usize, max: us
     shuffle(&mut free, &format!("{seed}:rf-buy"));
     let buys = free.into_iter().take(max.saturating_sub(keep)).collect();
     (sells, buys)
+}
+
+// ---------- [books]: opt-in turnover controls (python/research_crypto_costs.py) ----------
+
+/// crypto.toml `[books]`. Every field is optional and absent means today's rule. There is deliberately no
+/// `[books.random_fast]`: Random (fast) always takes Fast momentum's cadence and entry cap (see practice_books).
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Books {
+    /// New entries per UTC day for each of fast, random_fast, dip, trend and revert (research `max_buys`).
+    pub max_buys_per_day: Option<usize>,
+    #[serde(default)]
+    pub fast: FastRules,
+    #[serde(default)]
+    pub dip: DipRules,
+    #[serde(default)]
+    pub trend: TrendRules,
+    #[serde(default)]
+    pub revert: RevertRules,
+}
+
+/// Per-book rules. In each, `every_minutes`: decide only on slots whose close is on this many minutes' grid from
+/// 00:00 UTC (research `every`); between decisions the book holds and is still marked every slot. A multiple of 15
+/// that divides 1440; absent = every 15-minute slot.
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct FastRules {
+    pub every_minutes: Option<u32>,
+    /// Enter a top-3 coin only if its 1h return is above this (research fast `thr`); exits unchanged.
+    pub min_entry_return_1h: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct DipRules {
+    pub every_minutes: Option<u32>,
+    /// Enter a bottom-3 coin only if its 4h return is below minus this (research dip `thr`).
+    pub min_drop_4h: Option<f64>,
+    /// Keep a held coin while it is among the worst `keep_rank` 4h performers (research `keep`; live = max_positions).
+    pub keep_rank: Option<usize>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct TrendRules {
+    pub every_minutes: Option<u32>,
+    /// Sell only when the close is more than this fraction below the 4h average (research trend `keep`; live 0).
+    pub exit_band: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RevertRules {
+    pub every_minutes: Option<u32>,
+    /// Enter more than this many standard deviations below the 24h mean (research revert `thr`; live 2).
+    pub entry_z: Option<f64>,
+}
+
+pub const REVERT_Z: f64 = 2.;
+
+impl Books {
+    /// Reject values the research never meant (so a typo can't silently stop or distort a book).
+    pub fn check(&self, max_positions: usize) -> std::result::Result<(), String> {
+        for (name, every) in [("fast", self.fast.every_minutes), ("dip", self.dip.every_minutes), ("trend", self.trend.every_minutes), ("revert", self.revert.every_minutes)] {
+            if every.is_some_and(|e| e == 0 || e % 15 != 0 || 1440 % e != 0) {
+                return Err(format!("[books.{name}] every_minutes must be a multiple of 15 that divides 1440"));
+            }
+        }
+        let finite = |x: Option<f64>| x.is_none_or(|v| v.is_finite());
+        if self.max_buys_per_day == Some(0) { return Err("[books] max_buys_per_day must be at least 1".into()); }
+        if self.dip.keep_rank.is_some_and(|k| k < max_positions) { return Err("[books.dip] keep_rank must be >= max_positions".into()); }
+        if !finite(self.fast.min_entry_return_1h) || !finite(self.dip.min_drop_4h) { return Err("[books] thresholds must be finite".into()); }
+        if self.trend.exit_band.is_some_and(|b| !(0. ..1.).contains(&b)) { return Err("[books.trend] exit_band must be in [0, 1)".into()); }
+        if self.revert.entry_z.is_some_and(|z| !(z.is_finite() && z > 0.)) { return Err("[books.revert] entry_z must be > 0".into()); }
+        Ok(())
+    }
+}
+
+/// Whether the slot for the bar starting at `bar` decides: its close (bar + 15 min) is on the `every`-minute grid
+/// from 00:00 UTC, like the research's `((T // STEP) + 1) % (every / 15) == 0`. None = every slot.
+pub fn decides(bar: i64, every: Option<u32>) -> bool {
+    every.is_none_or(|e| (bar + STEP).rem_euclid(e as i64 * 60) == 0)
+}
+
+/// UTC day of a slot (its bar start), the day its entries count against.
+fn utc_day(bar: i64) -> String {
+    Utc.timestamp_opt(bar, 0).unwrap().format("%Y-%m-%d").to_string()
+}
+
+/// Entries the book has made on the slot's UTC day. The count is stored in the book itself (`buys_day`, persisted
+/// with it in kv), so it survives restarts and starts over on a new UTC day.
+fn buys_today(book: &Value, bar: i64) -> usize {
+    if book["buys_day"]["day"] == json!(utc_day(bar)) { book["buys_day"]["n"].as_u64().unwrap_or(0) as usize } else { 0 }
+}
+
+/// Entries the book may still make today under `cap` (None = unlimited).
+pub fn buys_left(book: &Value, bar: i64, cap: Option<usize>) -> usize {
+    cap.map_or(usize::MAX, |cap| cap.saturating_sub(buys_today(book, bar)))
+}
+
+/// Record `n` entries made this slot. Only written when a cap is set, so books without one keep today's JSON.
+pub fn count_buys(book: &mut Value, bar: i64, cap: Option<usize>, n: usize) {
+    if cap.is_some() {
+        book["buys_day"] = json!({"day":utc_day(bar),"n":buys_today(book, bar) + n});
+    }
 }
 
 /// Practice books shown next to the real bot: (key, plain name, description). The slow breakout is the real book.
@@ -282,6 +390,7 @@ fn crypto_db_init(c: &Connection) -> Result<()> {
 
 fn load_config() -> Result<Config> {
     let cfg: Config = toml::from_str(&std::fs::read_to_string("crypto.toml")?)?;
+    cfg.books.check(cfg.max_positions)?;
     let pairs_ok = !cfg.universe.is_empty() && cfg.universe.len() <= 40 && cfg.universe.iter().all(|s| s.ends_with("/USD") && s.len() > 4);
     if !pairs_ok || cfg.capital <= 0. || cfg.max_positions == 0 || cfg.max_positions > 10 {
         return Err("Invalid crypto.toml (universe of */USD pairs, capital, max_positions)".into());
@@ -757,7 +866,7 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
 
     // Simulated books at the latest trade price.
     let now = Utc::now().to_rfc3339();
-    practice_books(c, i, &closes, px, half, &m, key, &signal, trail, &now)?;
+    practice_books(c, bar, i, &closes, px, half, &m, key, &signal, trail, &now)?;
 
     // Equity snapshots for the race.
     let db = c.db.lock().unwrap();
@@ -770,92 +879,132 @@ async fn run_slot(c: &App, bar: i64, key: &str, px: &HashMap<String, f64>, half:
 }
 
 /// The simulated books for one slot, on the 15-minute close grid ending at index `i` (latest trade prices in `px`).
+/// `bar` is the slot's bar start: it decides the [books] cadence and the UTC day an entry counts against.
 #[allow(clippy::too_many_arguments)]
-fn practice_books(c: &App, i: usize, closes: &[Vec<f64>], px: &HashMap<String, f64>, half: &HashMap<String, f64>, m: &Value, key: &str,
+fn practice_books(c: &App, bar: i64, i: usize, closes: &[Vec<f64>], px: &HashMap<String, f64>, half: &HashMap<String, f64>, m: &Value, key: &str,
     signal: &[bool], trail: f64, now: &str) -> Result<()> {
     let max = c.cfg.max_positions;
     let pairs = c.cfg.universe.clone();
     let close = |j: usize| closes[j][i];
-    let price = |s: &str| px.get(s).copied().unwrap_or_else(|| pairs.iter().position(|p| p == s).map(|j| close(j)).unwrap_or(0.));
+    let price = |s: &str| px.get(s).copied().unwrap_or_else(|| pairs.iter().position(|p| p == s).map(close).unwrap_or(0.));
     let cap = c.cfg.capital;
     let pxmap: HashMap<String, f64> = pairs.iter().map(|s| (s.clone(), price(s))).collect();
     let load = |name: &str| { let b = val(c, &format!("book:{name}")); if b.is_null() { new_book(name, cap) } else { b } };
-
-    // Fast momentum: hold the top `max` by trailing 1h return, re-picked each slot.
-    let mut fast = load("fast");
-    let mut ranked: Vec<(usize, f64)> = (0..pairs.len()).filter_map(|j| { let r = if i >= 4 { close(j) / closes[j][i - 4] - 1. } else { f64::NAN }; r.is_finite().then_some((j, r)) }).collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let top: Vec<String> = ranked.iter().take(max).map(|(j, _)| pairs[*j].clone()).collect();
-    let fast_held: Vec<(String, f64)> = fast["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
-    for (s, q) in &fast_held {
-        if !top.contains(s) {
-            book_trade(&mut fast, s, -q, pxmap[s], cost(s, half, m), cap, now);
-            feed_sim(c, "fast", "sell", s, *q, pxmap[s], "dropped out of top 3");
-        }
-    }
-    let fast_eq = book_equity(&fast, &pxmap);
-    for (rank, s) in top.iter().enumerate() {
-        if fast["positions"][s].is_null() && pxmap[s] > 0. {
-            let q = size(fast_eq / max as f64, pxmap[s], 1e-9);
-            if q > 0. {
-                book_trade(&mut fast, s, q, pxmap[s], cost(s, half, m), cap, now);
-                let r = ranked.iter().find(|(j, _)| pairs[*j] == *s).map(|x| x.1).unwrap_or(0.);
-                feed_sim(c, "fast", "buy", s, q, pxmap[s], &format!("momentum rank #{} ({:+.1}% / 1h)", rank + 1, r * 100.));
-            }
-        }
-    }
-    mark_book(&mut fast, &pxmap);
-    put(c, "book:fast", &fast)?;
-    let fast_swaps = fast_held.iter().filter(|(s, _)| !top.contains(s)).count();
+    let rules = &c.cfg.books;
+    let day_cap = rules.max_buys_per_day;
     let sim = Sim { c, pxmap: &pxmap, half, m, cap, now, max };
     let held_of = |b: &Value| -> Vec<String> { b["positions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default() };
     let idx = |s: &str| pairs.iter().position(|p| p == s);
 
-    // Random (fast): Fast momentum's turnover with random coins.
+    // Fast momentum: hold the top `max` by trailing 1h return, re-picked each slot.
+    let mut fast = load("fast");
+    let fast_decides = decides(bar, rules.fast.every_minutes);
+    let mut fast_swaps = 0;
+    if fast_decides {
+        let mut ranked: Vec<(usize, f64)> = (0..pairs.len()).filter_map(|j| { let r = if i >= 4 { close(j) / closes[j][i - 4] - 1. } else { f64::NAN }; r.is_finite().then_some((j, r)) }).collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let top: Vec<String> = ranked.iter().take(max).map(|(j, _)| pairs[*j].clone()).collect();
+        let fast_held: Vec<(String, f64)> = fast["positions"].as_object().map(|m| m.iter().map(|(s, p)| (s.clone(), num(&p["qty"]))).collect()).unwrap_or_default();
+        for (s, q) in &fast_held {
+            if !top.contains(s) {
+                book_trade(&mut fast, s, -q, pxmap[s], cost(s, half, m), cap, now);
+                feed_sim(c, "fast", "sell", s, *q, pxmap[s], "dropped out of top 3");
+            }
+        }
+        let fast_eq = book_equity(&fast, &pxmap);
+        let (left, mut bought) = (buys_left(&fast, bar, day_cap), 0);
+        for (rank, s) in top.iter().enumerate() {
+            let r = ranked.iter().find(|(j, _)| pairs[*j] == *s).map(|x| x.1).unwrap_or(0.);
+            if fast["positions"][s].is_null() && pxmap[s] > 0. && bought < left && rules.fast.min_entry_return_1h.is_none_or(|t| r > t) {
+                let q = size(fast_eq / max as f64, pxmap[s], 1e-9);
+                if q > 0. {
+                    book_trade(&mut fast, s, q, pxmap[s], cost(s, half, m), cap, now);
+                    bought += 1;
+                    feed_sim(c, "fast", "buy", s, q, pxmap[s], &format!("momentum rank #{} ({:+.1}% / 1h)", rank + 1, r * 100.));
+                }
+            }
+        }
+        count_buys(&mut fast, bar, day_cap, bought);
+        fast_swaps = fast_held.iter().filter(|(s, _)| !top.contains(s)).count();
+    }
+    mark_book(&mut fast, &pxmap);
+    put(c, "book:fast", &fast)?;
+
+    // Random (fast): Fast momentum's turnover with random coins. It decides exactly when Fast momentum does and has
+    // the same daily entry cap (it has no [books] section of its own). When Fast momentum can hold fewer than `max`
+    // (entry threshold or cap), it refills only to Fast momentum's coin count, so both stay equally invested.
     let mut rf = load("random_fast");
-    let (sells, buys) = random_fast_swap(&held_of(&rf), &pairs, fast_swaps, max, key);
-    sim.rebalance(&mut rf, "random_fast", sells.into_iter().map(|s| (s, "random swap (matches Fast momentum's turnover)".to_string())).collect(),
-        buys.into_iter().map(|s| (s, "random pick".to_string())).collect());
+    if fast_decides {
+        let follow = rules.fast.min_entry_return_1h.is_some() || day_cap.is_some();
+        let target = if follow { held_of(&fast).len() } else { max };
+        let (sells, buys) = random_fast_swap(&held_of(&rf), &pairs, fast_swaps, target, key);
+        let left = buys_left(&rf, bar, day_cap);
+        let bought = sim.rebalance(&mut rf, "random_fast", sells.into_iter().map(|s| (s, "random swap (matches Fast momentum's turnover)".to_string())).collect(),
+            buys.into_iter().map(|s| (s, "random pick".to_string())).collect(), left);
+        count_buys(&mut rf, bar, day_cap, bought);
+    } else {
+        mark_book(&mut rf, &pxmap);
+    }
     put(c, "book:random_fast", &rf)?;
 
     // Buy the dip: the 3 worst 4h performers; trades only when that set changes.
     let mut dip = load("dip");
-    let worst = dip_pick(&closes, i, max);
+    let worst = if decides(bar, rules.dip.every_minutes) { dip_pick(closes, i, max) } else { vec![] };
     let held = held_of(&dip);
     if worst.is_empty() {
         mark_book(&mut dip, &pxmap);
     } else {
-        let target: Vec<String> = worst.iter().map(|(j, _)| pairs[*j].clone()).collect();
-        let sells = held.iter().filter(|s| !target.contains(s)).map(|s| (s.clone(), "no longer a bottom-3 performer over 4h".to_string())).collect();
-        let buys = worst.iter().enumerate().filter(|(_, (j, _))| !held.contains(&pairs[*j]))
+        // Kept while among the worst `keep_rank` (live: the same bottom 3 it buys from).
+        let keep = dip_pick(closes, i, rules.dip.keep_rank.unwrap_or(max));
+        let target: Vec<String> = keep.iter().map(|(j, _)| pairs[*j].clone()).collect();
+        let why = rules.dip.keep_rank.map_or("no longer a bottom-3 performer over 4h".to_string(), |k| format!("no longer a bottom-{k} performer over 4h"));
+        let sells = held.iter().filter(|s| !target.contains(s)).map(|s| (s.clone(), why.clone())).collect();
+        let buys = worst.iter().enumerate().filter(|(_, (j, r))| !held.contains(&pairs[*j]) && rules.dip.min_drop_4h.is_none_or(|d| *r < -d))
             .map(|(rank, (j, r))| (pairs[*j].clone(), format!("{:+.1}% over 4h (#{} worst)", r * 100., rank + 1))).collect();
-        sim.rebalance(&mut dip, "dip", sells, buys);
+        let left = buys_left(&dip, bar, day_cap);
+        let bought = sim.rebalance(&mut dip, "dip", sells, buys, left);
+        count_buys(&mut dip, bar, day_cap, bought);
     }
     put(c, "book:dip", &dip)?;
 
     // Mean reversion: more than 2 standard deviations below the 24h mean; out at the mean or after 12h.
     let mut rev = load("revert");
-    let held = held_of(&rev);
-    let slots_held = |b: &Value, s: &str| b["positions"][s]["entered"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() / STEP).unwrap_or(0);
-    let sells: Vec<(String, String)> = held.iter()
-        .filter_map(|s| idx(s).map_or(Some("no price history"), |j| revert_exit(&closes[j], i, slots_held(&rev, s))).map(|why| (s.clone(), why.to_string()))).collect();
-    let mut cands: Vec<(usize, f64)> = (0..pairs.len()).filter(|j| !held.contains(&pairs[*j])).filter_map(|j| revert_entry(&closes[j], i).map(|z| (j, z))).collect();
-    cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    let room = max.saturating_sub(held.len() - sells.len());
-    let buys = cands.into_iter().take(room).map(|(j, z)| (pairs[j].clone(), format!("{:.1} std below its 24h mean", -z))).collect();
-    sim.rebalance(&mut rev, "revert", sells, buys);
+    if decides(bar, rules.revert.every_minutes) {
+        let held = held_of(&rev);
+        let slots_held = |b: &Value, s: &str| b["positions"][s]["entered"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() / STEP).unwrap_or(0);
+        let sells: Vec<(String, String)> = held.iter()
+            .filter_map(|s| idx(s).map_or(Some("no price history"), |j| revert_exit(&closes[j], i, slots_held(&rev, s))).map(|why| (s.clone(), why.to_string()))).collect();
+        let z_in = rules.revert.entry_z.unwrap_or(REVERT_Z);
+        let mut cands: Vec<(usize, f64)> = (0..pairs.len()).filter(|j| !held.contains(&pairs[*j])).filter_map(|j| revert_entry(&closes[j], i, z_in).map(|z| (j, z))).collect();
+        cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let room = max.saturating_sub(held.len() - sells.len());
+        let buys = cands.into_iter().take(room).map(|(j, z)| (pairs[j].clone(), format!("{:.1} std below its 24h mean", -z))).collect();
+        let left = buys_left(&rev, bar, day_cap);
+        let bought = sim.rebalance(&mut rev, "revert", sells, buys, left);
+        count_buys(&mut rev, bar, day_cap, bought);
+    } else {
+        mark_book(&mut rev, &pxmap);
+    }
     put(c, "book:revert", &rev)?;
 
     // Trend 4h: above the 4h and 24h averages with positive momentum; out below the 4h average.
     let mut tr = load("trend");
-    let held = held_of(&tr);
-    let sells: Vec<(String, String)> = held.iter().filter(|s| idx(s).is_none_or(|j| trend_exit(&closes[j], i))).map(|s| (s.clone(), "fell below its 4h average".to_string())).collect();
-    let mut cands: Vec<(usize, f64)> = (0..pairs.len()).filter(|j| !held.contains(&pairs[*j])).filter_map(|j| trend_entry(&closes[j], i).map(|r| (j, r))).collect();
-    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let room = max.saturating_sub(held.len() - sells.len());
-    let buys = cands.into_iter().take(room).map(|(j, r)| (pairs[j].clone(), format!("above 4h & 24h averages, {:+.1}% / 4h", r * 100.))).collect();
-    sim.rebalance(&mut tr, "trend", sells, buys);
+    if decides(bar, rules.trend.every_minutes) {
+        let held = held_of(&tr);
+        let band = rules.trend.exit_band.unwrap_or(0.);
+        let why = if band > 0. { format!("fell more than {:.1}% below its 4h average", band * 100.) } else { "fell below its 4h average".to_string() };
+        let sells: Vec<(String, String)> = held.iter().filter(|s| idx(s).is_none_or(|j| trend_exit(&closes[j], i, band))).map(|s| (s.clone(), why.clone())).collect();
+        let mut cands: Vec<(usize, f64)> = (0..pairs.len()).filter(|j| !held.contains(&pairs[*j])).filter_map(|j| trend_entry(&closes[j], i).map(|r| (j, r))).collect();
+        cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let room = max.saturating_sub(held.len() - sells.len());
+        let buys = cands.into_iter().take(room).map(|(j, r)| (pairs[j].clone(), format!("above 4h & 24h averages, {:+.1}% / 4h", r * 100.))).collect();
+        let left = buys_left(&tr, bar, day_cap);
+        let bought = sim.rebalance(&mut tr, "trend", sells, buys, left);
+        count_buys(&mut tr, bar, day_cap, bought);
+    } else {
+        mark_book(&mut tr, &pxmap);
+    }
     put(c, "book:trend", &tr)?;
 
     // Random: the slow policy (same number of entry signals, same trailing stop) with randomly chosen pairs.
@@ -907,11 +1056,12 @@ fn practice_books(c: &App, i: usize, closes: &[Vec<f64>], px: &HashMap<String, f
     Ok(())
 }
 
-/// Shared trading for the simulated practice books: sells first, then equal-weight buys (equity / max each).
+/// Shared trading for the simulated practice books: sells first, then equal-weight buys (equity / max each), at most
+/// `limit` of them (the [books] daily entry cap). Returns the number of buys made.
 struct Sim<'a> { c: &'a App, pxmap: &'a HashMap<String, f64>, half: &'a HashMap<String, f64>, m: &'a Value, cap: f64, now: &'a str, max: usize }
 
 impl Sim<'_> {
-    fn rebalance(&self, book: &mut Value, name: &str, sells: Vec<(String, String)>, buys: Vec<(String, String)>) {
+    fn rebalance(&self, book: &mut Value, name: &str, sells: Vec<(String, String)>, buys: Vec<(String, String)>, limit: usize) -> usize {
         let px = |s: &str| self.pxmap.get(s).copied().unwrap_or(0.);
         for (s, why) in sells {
             let q = num(&book["positions"][s.as_str()]["qty"]);
@@ -921,7 +1071,9 @@ impl Sim<'_> {
             }
         }
         let eq = book_equity(book, self.pxmap);
+        let mut bought = 0;
         for (s, why) in buys {
+            if bought >= limit { break; }
             let open = book["positions"].as_object().map(|m| m.len()).unwrap_or(0);
             if open >= self.max || !book["positions"][s.as_str()].is_null() || px(&s) <= 0. { continue; }
             let notional = (eq / self.max as f64).min(num(&book["cash"]) * 0.995);
@@ -929,9 +1081,11 @@ impl Sim<'_> {
             if q > 0. {
                 book_trade(book, &s, q, px(&s), cost(&s, self.half, self.m), self.cap, self.now);
                 feed_sim(self.c, name, "buy", &s, q, px(&s), &why);
+                bought += 1;
             }
         }
         mark_book(book, self.pxmap);
+        bought
     }
 }
 
@@ -1286,10 +1440,10 @@ mod tests {
     fn trend_needs_both_averages_and_momentum() {
         let up = line(H24 + 1, 100., 0.5);
         assert!(trend_entry(&up, H24).is_some_and(|r| r > 0.));
-        assert!(!trend_exit(&up, H24));
+        assert!(!trend_exit(&up, H24, 0.));
         let down = line(H24 + 1, 200., -0.5);
         assert!(trend_entry(&down, H24).is_none());
-        assert!(trend_exit(&down, H24));
+        assert!(trend_exit(&down, H24, 0.));
         // Long downtrend, then a 4h bounce: above the 4h average with positive momentum, but still below the 24h one.
         let mut bounce = line(H24 + 1, 200., -1.);
         for k in 0..H4 { bounce[H24 - H4 + 1 + k] = 121. + k as f64; }
@@ -1305,8 +1459,8 @@ mod tests {
         let mut cl: Vec<f64> = (0..H24).map(|k| 100. + if k % 2 == 0 { 1. } else { -1. }).collect();
         cl.push(90.);
         let i = H24;
-        assert!(revert_entry(&cl, i).is_some_and(|z| z < -2.));
-        assert!(revert_entry(&cl, i - 1).is_none(), "an ordinary bar isn't 2 std below");
+        assert!(revert_entry(&cl, i, REVERT_Z).is_some_and(|z| z < -2.));
+        assert!(revert_entry(&cl, i - 1, REVERT_Z).is_none(), "an ordinary bar isn't 2 std below");
         assert_eq!(revert_exit(&cl, i, 0), None, "still below the mean: hold");
         assert_eq!(revert_exit(&cl, i, REVERT_MAX_SLOTS), Some("12h time limit"));
         cl.push(105.);
@@ -1345,7 +1499,7 @@ mod tests {
                 x ^= x << 13; x ^= x >> 7; x ^= x << 17;
                 let u = (x % 10_000) as f64 / 10_000. - 0.5;
                 let drift = match (k / 60 + j) % 4 { 0 => 0.002, 2 => -0.0015, _ => 0. };
-                let jump = if x % 211 == 0 { -0.04 } else if x % 223 == 0 { 0.03 } else { 0. };
+                let jump = if x.is_multiple_of(211) { -0.04 } else if x.is_multiple_of(223) { 0.03 } else { 0. };
                 p *= 1. + drift + u * 0.012 + jump;
                 p
             }).collect()
@@ -1376,7 +1530,7 @@ python = ".venv/bin/python"
         for i in from..to {
             let bar = T0 + i as i64 * STEP;
             let px: HashMap<String, f64> = c.cfg.universe.iter().enumerate().map(|(j, s)| (s.clone(), cl[j][i])).collect();
-            practice_books(c, i, cl, &px, &half, &json!({}), &slot_key(Utc.timestamp_opt(bar, 0).unwrap()), &signal, 0.06, &Utc::now().to_rfc3339()).unwrap();
+            practice_books(c, bar, i, cl, &px, &half, &json!({}), &slot_key(Utc.timestamp_opt(bar, 0).unwrap()), &signal, 0.06, &Utc::now().to_rfc3339()).unwrap();
             let db = c.db.lock().unwrap();
             let mut st = db.prepare("SELECT id, body FROM feed WHERE id > ?1 ORDER BY id").unwrap();
             for (id, b) in st.query_map([last], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap().filter_map(|r| r.ok()) {
@@ -1411,5 +1565,243 @@ python = ".venv/bin/python"
             assert_eq!(g, w, "first difference at line {k}");
         }
         assert_eq!(got.len(), want.len());
+    }
+
+    /// A feed line from run_books: (slot index, book, side, symbol).
+    fn parse(line: &str) -> (usize, String, String, String) {
+        let f: Vec<&str> = line.splitn(5, ' ').collect();
+        (f[0].parse().unwrap(), f[1].into(), f[2].into(), f[3].into())
+    }
+
+    fn of<'a>(trace: &'a [String], book: &'a str, side: &'a str) -> impl Iterator<Item = (usize, String)> + 'a {
+        trace.iter().map(|l| parse(l)).filter(move |(_, b, s, _)| b == book && s == side).map(|(i, _, _, sym)| (i, sym))
+    }
+
+    fn day_of(i: usize) -> i64 { (T0 + i as i64 * STEP).div_euclid(86400) }
+
+    /// `[books]` block of crypto.toml's commented example `name` ("A" or "B"), uncommented.
+    fn example(name: &str) -> String {
+        let text = std::fs::read_to_string("crypto.toml").unwrap();
+        let start = text.lines().position(|l| l.starts_with(&format!("# Option {name}:"))).unwrap();
+        text.lines().skip(start + 1).take_while(|l| *l != "#" && l.starts_with("# ")).map(|l| &l[2..]).collect::<Vec<_>>().join("\n") + "\n"
+    }
+
+    const SLOTS: (usize, usize) = (100, 700);
+
+    fn replay_with(extra: &str) -> Vec<String> {
+        let c = sim_app(Connection::open_in_memory().unwrap(), extra);
+        run_books(&c, &synth(8, SLOTS.1, 7), SLOTS.0, SLOTS.1)
+    }
+
+    #[test]
+    fn books_config_is_optional_and_validated() {
+        let cfg: Config = toml::from_str(TEST_TOML).unwrap();
+        let b = &cfg.books;
+        assert!(b.max_buys_per_day.is_none() && b.fast.every_minutes.is_none() && b.fast.min_entry_return_1h.is_none());
+        assert!(b.dip.every_minutes.is_none() && b.dip.min_drop_4h.is_none() && b.dip.keep_rank.is_none());
+        assert!(b.trend.every_minutes.is_none() && b.trend.exit_band.is_none() && b.revert.every_minutes.is_none() && b.revert.entry_z.is_none());
+        // The live crypto.toml sets nothing: merging this changes no live book.
+        let live: Config = toml::from_str(&std::fs::read_to_string("crypto.toml").unwrap()).unwrap();
+        assert!(live.books.max_buys_per_day.is_none() && live.books.fast.every_minutes.is_none() && live.books.dip.keep_rank.is_none());
+        // Both commented examples parse and pass the checks, with the research's values.
+        let a: Config = toml::from_str(&format!("{TEST_TOML}{}", example("A"))).unwrap();
+        a.books.check(3).unwrap();
+        assert_eq!(a.books.max_buys_per_day, Some(2));
+        assert!(a.books.fast.every_minutes.is_none());
+        let bb: Config = toml::from_str(&format!("{TEST_TOML}{}", example("B"))).unwrap();
+        bb.books.check(3).unwrap();
+        let r = &bb.books;
+        assert_eq!((r.max_buys_per_day, r.fast.every_minutes, r.fast.min_entry_return_1h), (Some(2), Some(1440), Some(0.01)));
+        assert_eq!((r.dip.every_minutes, r.dip.min_drop_4h, r.dip.keep_rank), (Some(1440), Some(0.02), Some(5)));
+        assert_eq!((r.trend.every_minutes, r.trend.exit_band, r.revert.every_minutes, r.revert.entry_z), (Some(1440), Some(0.01), Some(1440), Some(3.)));
+        // Random (fast) can't be configured apart from Fast momentum; knobs only go to the book they belong to.
+        for bad in ["[books.random_fast]\nevery_minutes = 60\n", "[books.trend]\nentry_z = 3.0\n", "[books]\nmax_buys = 2\n"] {
+            assert!(toml::from_str::<Config>(&format!("{TEST_TOML}{bad}")).is_err(), "{bad}");
+        }
+        for bad in ["[books.fast]\nevery_minutes = 20\n", "[books.dip]\nevery_minutes = 0\n", "[books.revert]\nevery_minutes = 420\n",
+            "[books]\nmax_buys_per_day = 0\n", "[books.dip]\nkeep_rank = 2\n", "[books.trend]\nexit_band = 1.5\n", "[books.revert]\nentry_z = -1.0\n"] {
+            let c: Config = toml::from_str(&format!("{TEST_TOML}{bad}")).unwrap();
+            assert!(c.books.check(3).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cadence_is_aligned_to_utc_midnight() {
+        let midnight = T0;
+        assert!(decides(midnight - STEP, Some(1440)), "the 23:45 bar closes at 00:00: the daily decision");
+        assert!(!decides(midnight, Some(1440)) && !decides(midnight + 3600, Some(1440)));
+        assert!(decides(midnight + 45 * 60, Some(60)) && !decides(midnight + 30 * 60, Some(60)));
+        assert!(decides(midnight + 3 * 3600 + 45 * 60, Some(240)) && !decides(midnight + 2 * 3600 + 45 * 60, Some(240)));
+        assert!((0..96).all(|k| decides(midnight + k * STEP, None) && decides(midnight + k * STEP, Some(15))));
+    }
+
+    #[test]
+    fn every_minutes_trades_only_on_its_grid_and_still_marks() {
+        let c = sim_app(Connection::open_in_memory().unwrap(),
+            "[books.fast]\nevery_minutes = 240\n[books.dip]\nevery_minutes = 1440\n[books.trend]\nevery_minutes = 60\n[books.revert]\nevery_minutes = 240\n");
+        let cl = synth(8, SLOTS.1, 7);
+        let grid = |book: &str| match book { "dip" => 96, "trend" => 4, _ => 16 };
+        let mut trace = vec![];
+        let mut eq_moved = HashMap::<&str, usize>::new();
+        for i in SLOTS.0..SLOTS.1 {
+            let before: Vec<(f64, u64)> = ["fast", "random_fast", "dip", "trend", "revert"].iter()
+                .map(|k| { let b = val(&c, &format!("book:{k}")); (num(&b["equity"]), b["trades"].as_u64().unwrap_or(0)) }).collect();
+            trace.extend(run_books(&c, &cl, i, i + 1));
+            for (k, (e0, t0)) in ["fast", "random_fast", "dip", "trend", "revert"].iter().zip(before) {
+                let b = val(&c, &format!("book:{k}"));
+                if (i + 1) % grid(k) != 0 {
+                    assert_eq!(b["trades"].as_u64().unwrap_or(0), t0, "{k} traded off its grid at slot {i}");
+                    if num(&b["equity"]) != e0 { *eq_moved.entry(k).or_default() += 1; }
+                }
+            }
+        }
+        for book in ["fast", "random_fast", "dip", "trend", "revert"] {
+            let slots: Vec<usize> = trace.iter().map(|l| parse(l)).filter(|x| x.1 == book).map(|x| x.0).collect();
+            assert!(!slots.is_empty(), "{book} never traded");
+            assert!(slots.iter().all(|i| (i + 1) % grid(book) == 0), "{book} decided off its grid");
+            assert!(eq_moved.get(book).copied().unwrap_or(0) > 10, "{book} not marked between decisions");
+        }
+        // Fewer trades than the 15-minute books.
+        let base = replay_with("");
+        for book in ["fast", "random_fast", "dip", "trend"] {
+            assert!(of(&trace, book, "buy").count() < of(&base, book, "buy").count(), "{book}");
+        }
+    }
+
+    #[test]
+    fn daily_cap_limits_entries_and_resets_at_utc_midnight() {
+        let trace = replay_with("[books]\nmax_buys_per_day = 2\n");
+        let base = replay_with("");
+        for book in ["fast", "random_fast", "dip", "trend", "revert"] {
+            let mut per_day = std::collections::BTreeMap::<i64, usize>::new();
+            for (i, _) in of(&trace, book, "buy") { *per_day.entry(day_of(i)).or_default() += 1; }
+            assert!(per_day.values().all(|n| *n <= 2), "{book}: {per_day:?}");
+            if book != "revert" {
+                // Busy books hit the cap and buy again after midnight, every day of the path.
+                assert!(per_day.len() >= 6 && per_day.values().filter(|n| **n == 2).count() >= 5, "{book}: {per_day:?}");
+                assert!(of(&trace, book, "buy").count() < of(&base, book, "buy").count());
+            }
+        }
+        // The first entries of each new day come at its very first slots (the count starts over at 00:00 UTC).
+        let fast_days: Vec<(usize, i64)> = of(&trace, "fast", "buy").map(|(i, _)| (i, day_of(i))).collect();
+        let starts = fast_days.windows(2).filter(|w| w[1].1 != w[0].1).map(|w| w[1].0 % 96).collect::<Vec<_>>();
+        assert!(starts.iter().all(|k| *k < 4), "first fast buy of a day lands right after midnight: {starts:?}");
+    }
+
+    #[test]
+    fn daily_cap_survives_a_restart() {
+        let extra = "[books]\nmax_buys_per_day = 2\n";
+        let cl = synth(8, SLOTS.1, 7);
+        let straight = replay_with(extra);
+        // Restart right after Fast momentum's first capped day filled up, mid-day.
+        let (k, _) = of(&straight, "fast", "buy").nth(1).unwrap();
+        let (k, day) = (k + 1, day_of(k));
+        assert!(day_of(k + 8) == day, "restart point is mid-day");
+        let path = std::env::temp_dir().join(format!("crypto-books-restart-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let run = |wipe: bool| {
+            let _ = std::fs::remove_file(&path);
+            let c = sim_app(Connection::open(&path).unwrap(), extra);
+            let mut t = run_books(&c, &cl, SLOTS.0, k);
+            let fast_before = val(&c, "book:fast");
+            drop(c);
+            let c = sim_app(Connection::open(&path).unwrap(), extra);
+            assert_eq!(val(&c, "book:fast")["buys_day"], fast_before["buys_day"], "the count is in the persisted book");
+            if wipe {
+                for b in ["fast", "random_fast", "dip", "trend", "revert"] {
+                    let mut v = val(&c, &format!("book:{b}"));
+                    v.as_object_mut().unwrap().remove("buys_day");
+                    put(&c, &format!("book:{b}"), &v).unwrap();
+                }
+            }
+            t.extend(run_books(&c, &cl, k, SLOTS.1));
+            drop(c);
+            t
+        };
+        assert_eq!(run(false), straight, "a restart changes no decision");
+        let forgot = run(true);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        // Sanity: had the count been lost at the restart, the same day would have gone past the cap.
+        assert!(of(&forgot, "fast", "buy").filter(|(i, _)| day_of(*i) == day).count() > 2);
+    }
+
+    /// Per slot: (buys, sells) of a book.
+    fn turnover(trace: &[String], book: &str) -> std::collections::BTreeMap<usize, (usize, usize)> {
+        let mut m = std::collections::BTreeMap::new();
+        for (i, b, side, _) in trace.iter().map(|l| parse(l)) {
+            if b == book {
+                let e: &mut (usize, usize) = m.entry(i).or_default();
+                if side == "buy" { e.0 += 1 } else { e.1 += 1 }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn random_fast_follows_fast_cadence_cap_and_turnover() {
+        for extra in ["", "[books]\nmax_buys_per_day = 2\n", "[books.fast]\nevery_minutes = 60\n",
+            "[books]\nmax_buys_per_day = 3\n[books.fast]\nevery_minutes = 60\nmin_entry_return_1h = 0.005\n", &example("B")] {
+            let trace = replay_with(extra);
+            let (f, r) = (turnover(&trace, "fast"), turnover(&trace, "random_fast"));
+            assert!(!f.is_empty(), "{extra}");
+            assert_eq!(f, r, "random_fast trades in the same slots, as many coins each way, as fast ({extra})");
+        }
+        // With an entry threshold, Fast momentum is sometimes not fully invested; Random (fast) matches its coin count.
+        let c = sim_app(Connection::open_in_memory().unwrap(), "[books.fast]\nmin_entry_return_1h = 0.01\n");
+        let cl = synth(8, SLOTS.1, 7);
+        let mut partial = 0;
+        for i in SLOTS.0..SLOTS.1 {
+            run_books(&c, &cl, i, i + 1);
+            let n = |k: &str| val(&c, &format!("book:{k}"))["positions"].as_object().map(|m| m.len()).unwrap_or(0);
+            assert_eq!(n("fast"), n("random_fast"), "slot {i}");
+            partial += (n("fast") < 3) as usize;
+        }
+        assert!(partial > 20);
+    }
+
+    #[test]
+    fn entry_thresholds_and_exit_band_follow_the_research_rules() {
+        let cl = synth(8, SLOTS.1, 7);
+        let j = |s: &str| ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "ADA/USD", "DOGE/USD", "LTC/USD", "DOT/USD"].iter().position(|p| *p == s).unwrap();
+        let base = replay_with("");
+
+        // Fast: buys a top-3 coin only above +1% / 1h; exits unchanged (dropped out of the top 3).
+        let t = replay_with("[books.fast]\nmin_entry_return_1h = 0.01\n");
+        assert!(of(&t, "fast", "buy").count() > 10);
+        assert!(of(&t, "fast", "buy").all(|(i, s)| ret(&cl[j(&s)], i, 4) > 0.01));
+        assert!(of(&base, "fast", "buy").any(|(i, s)| ret(&cl[j(&s)], i, 4) <= 0.01), "the live rule buys below the threshold");
+
+        // Dip: buys a bottom-3 coin only below -2% / 4h, keeps it while among the worst 5.
+        let t = replay_with("[books.dip]\nmin_drop_4h = 0.02\nkeep_rank = 5\n");
+        assert!(of(&t, "dip", "buy").count() > 5);
+        assert!(of(&t, "dip", "buy").all(|(i, s)| ret(&cl[j(&s)], i, H4) < -0.02 && dip_pick(&cl, i, 3).iter().any(|x| x.0 == j(&s))));
+        assert!(of(&t, "dip", "sell").all(|(i, s)| !dip_pick(&cl, i, 5).iter().any(|x| x.0 == j(&s))));
+        assert!(of(&base, "dip", "sell").any(|(i, s)| dip_pick(&cl, i, 5).iter().any(|x| x.0 == j(&s))), "the live rule sells ranks 4-5");
+        assert!(of(&t, "dip", "buy").count() < of(&base, "dip", "buy").count());
+        // keep_rank alone: same entries rule, fewer sells.
+        let k = replay_with("[books.dip]\nkeep_rank = 5\n");
+        assert!(of(&k, "dip", "sell").count() < of(&base, "dip", "sell").count());
+
+        // Trend: sells only more than 1% below the 4h average.
+        let t = replay_with("[books.trend]\nexit_band = 0.01\n");
+        assert!(of(&t, "trend", "sell").count() > 3);
+        assert!(of(&t, "trend", "sell").all(|(i, s)| { let c = &cl[j(&s)]; c[i] < mean_std(c, i, H4).unwrap().0 * 0.99 }));
+        assert!(of(&base, "trend", "sell").any(|(i, s)| { let c = &cl[j(&s)]; c[i] >= mean_std(c, i, H4).unwrap().0 * 0.99 }));
+        assert!(of(&t, "trend", "sell").count() < of(&base, "trend", "sell").count());
+
+        // Mean reversion: enters only more than 3 std below the 24h mean.
+        let t = replay_with("[books.revert]\nentry_z = 3.0\n");
+        let z = |i: usize, s: &str| { let c = &cl[j(s)]; let (mu, sd) = mean_std(c, i, H24).unwrap(); (c[i] - mu) / sd };
+        assert!(of(&t, "revert", "buy").count() > 0);
+        assert!(of(&t, "revert", "buy").all(|(i, s)| z(i, &s) < -3.));
+        assert!(of(&base, "revert", "buy").any(|(i, s)| z(i, &s) >= -3.));
+        assert!(of(&t, "revert", "buy").count() < of(&base, "revert", "buy").count());
+
+        // No knob for one book touches another.
+        let only = |t: &[String], book: &str| t.iter().filter(|l| parse(l).1 == book).cloned().collect::<Vec<_>>();
+        let t = replay_with("[books.trend]\nexit_band = 0.01\n[books.revert]\nentry_z = 3.0\n");
+        for book in ["fast", "random_fast", "dip"] { assert_eq!(only(&t, book), only(&base, book), "{book}"); }
     }
 }
