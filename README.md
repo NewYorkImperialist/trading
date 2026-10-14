@@ -79,7 +79,7 @@ scripts/checkup.sh            # scores vs random, crypto race, crypto fee check,
 scripts/checkup.sh --no-pull --skip-backtest
 ```
 
-`checkup.sh` is read-only. It reuses an open tunnel on port 8080, or opens a temporary one.
+`checkup.sh` is read-only. It reuses an open tunnel on port 8080, or opens a temporary one. Once 2 full UTC days of the Kraken book are on the Mac, it runs the market-making backtest over those days by itself (about a minute, streamed hour by hour) and caches the result in `data/mm_fly/backtest/`; `--skip-backtest` only prints a cached result.
 
 ## Running on Fly.io
 

@@ -1,6 +1,11 @@
 #!/bin/sh
 # Read-only checkup of the live bots: scores vs random, crypto fees, market-making data, promotion verdicts.
 # Uses an existing dashboard tunnel on 8080 if one is up, otherwise opens a temporary one on 18080.
+#   scripts/checkup.sh [--no-pull] [--skip-backtest]
+#   --no-pull        don't download new market-making hour files from Fly
+#   --skip-backtest  don't start a new market-making backtest (it runs by itself once 2 full days are recorded and
+#                    takes about a minute the first time); a cached result for the same days is still printed
+# The MM backtest result is cached in data/mm_fly/backtest/, keyed by the set of full days, so reruns are instant.
 set -eu
 cd "$(dirname "$0")/.."
 URL=http://127.0.0.1:8080
