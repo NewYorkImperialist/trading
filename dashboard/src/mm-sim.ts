@@ -109,6 +109,8 @@ export const DEFAULTS: Config = {
   // takerBp 5: Kraken Pro's top tier taker fee, 0.05% at $500M+ 30-day volume (kraken.com/features/fee-schedule, 2026-10-13).
   // retailMedian 0.01 BTC ≈ $1,100: close to the SEC's median US retail order, $1,019 (34-96495 Table 23). assumption:
   // retailSigma 1.1 (the equities fit is ≈2.5, but BTC limits here are sized to the narrower spread of sizes).
+  // refSpreadBp only prices the old non-retail comparison modes (STOCK-LIKE 3bp); retail books quote off the app
+  // markup and hedge at Kraken's real best bid/offer.
   retail: true, refSpreadBp: 3, improve: 0.6, skewBp: 2, invPenaltyBp: 2, invHard: 0.6, hedgeAt: 0.4, takerBp: 5, netting: true,
   wSize: 0.8, wAcct: 3, wBroker: 2, wVol: 0.3, toxBias: 2.5, sharpLoss: 0.7, wImb: 0.3, wMom: 0.2, wLead: 0.5,
   makerBp: 16, invLimit: 0.25, guardMs: 60,

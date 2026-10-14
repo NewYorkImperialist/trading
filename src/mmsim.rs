@@ -223,6 +223,8 @@ impl Default for Config {
         Config {
             lot: 0.05, rebate_bp: 0.2,
             retail_rate: 3., retail_median: 0.01, retail_sigma: 1.1, sharp_median: 0.04, informed_rate: 0.8, accuracy: 0.85, horizon: 10.,
+            // ref_spread_bp only prices the old non-retail comparison modes (STOCK-LIKE 3bp); retail books quote off the app
+            // markup and hedge at Kraken's real best bid/offer.
             retail: true, ref_spread_bp: 3., improve: 0.6, skew_bp: 2., inv_penalty_bp: 2., inv_hard: 0.6, hedge_at: 0.4, taker_bp: 5., netting: true,
             w_size: 0.8, w_acct: 3., w_broker: 2., w_vol: 0.3, tox_bias: 2.5, sharp_loss: 0.7, w_imb: 0.3, w_mom: 0.2, w_lead: 0.5,
             maker_bp: 16., inv_limit: 0.25, guard_ms: 60.,
