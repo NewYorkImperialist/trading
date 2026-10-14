@@ -121,6 +121,7 @@ So far nothing qualifies:
 - Calendar features improve it, but it still loses after costs. They're running as `challenger_cal`.
 - Trading less (`python/research_costs.py`) is the biggest lever but doesn't pass either; the best config (p 0.22) runs live as `patient`.
 - Holding across days (`python/research_swing.py`) pays costs only on turnover; its recommended config runs live as `swing`.
+- `python/idea_lab.py` screens new feature ideas (base + idea vs base, same policy as the live book, same bar) and appends a leaderboard to `data/idea_lab.json`; its first run tried 9 ideas and none passed.
 - Pairs (cointegration, wide universe), intraday shorts (gap fade, relative-strength, VWAP fade), breakout, in-play, LightGBM and the crypto strategies all fail.
 - An early market-making backtest shows adverse selection exceeding the spread captured at retail fees.
 
