@@ -121,6 +121,7 @@ So far nothing qualifies:
 - Calendar features improve it, but it still loses after costs. They're running as `challenger_cal`.
 - Trading less (`python/research_costs.py`) is the biggest lever but doesn't pass either; the best config (p 0.22) runs live as `patient`.
 - Holding across days (`python/research_swing.py`) pays costs only on turnover; its recommended config runs live as `swing`.
+- A nightly walk-forward replay of that live Swing recipe over three years (`python/research_swing_robust.py`) shrinks its edge over random to +1.7 bp/day (p 0.12), all of it after mid-2025, and to +1.0 (p 0.25) after beta to SPY.
 - Pairs (cointegration, wide universe), intraday shorts (gap fade, relative-strength, VWAP fade), breakout, in-play, LightGBM and the crypto strategies all fail.
 - An early market-making backtest shows adverse selection exceeding the spread captured at retail fees.
 
