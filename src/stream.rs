@@ -407,7 +407,10 @@ mod live_check {
             let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await else { break };
             let t = t.to_string();
             if parse(&t).contains(&Msg::Authenticated) {
-                ws.send(Message::text(json!({"action":"subscribe","trades":["SPY"],"quotes":["SPY"],"bars":["SPY"]}).to_string())).await.unwrap();
+                // The production subscription for 30 symbols (the free plan's cap); a 405 here means it does not fit.
+                let syms: Vec<String> = ["SPY", "QQQ", "IWM", "DIA", "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE", "XLC",
+                    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD", "AVGO", "JPM", "NFLX", "COST", "WMT", "XOM", "UNH"].map(String::from).to_vec();
+                ws.send(Message::text(Feed::default().subscription(&syms).to_string())).await.unwrap();
             }
             seen.push(t.chars().take(120).collect::<String>());
             if seen.last().unwrap().contains("subscription") { break; }
