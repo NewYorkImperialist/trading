@@ -121,6 +121,7 @@ So far nothing qualifies:
 - Calendar features improve it, but it still loses after costs. They're running as `challenger_cal`.
 - Trading less (`python/research_costs.py`) is the biggest lever but doesn't pass either; the best config (p 0.22) runs live as `patient`.
 - Holding across days (`python/research_swing.py`) pays costs only on turnover; its recommended config runs live as `swing`.
+- A wider universe (`python/research_breadth.py`, 30 → 149 liquid names) doesn't help. The intraday book's lead over random grows, but it comes from trading less than random, not from better picks; it loses more after costs. Swing's gaps stay noise.
 - Pairs (cointegration, wide universe), intraday shorts (gap fade, relative-strength, VWAP fade), breakout, in-play, LightGBM and the crypto strategies all fail.
 - An early market-making backtest shows adverse selection exceeding the spread captured at retail fees.
 
