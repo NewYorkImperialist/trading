@@ -111,9 +111,88 @@ class CheckupTests(unittest.TestCase):
         self.assertEqual(out.count("luck test (sign-flip)"), 2)
 
 
+def fill(sym, side, qty, price, expected=None, mid=None, t="2026-10-13T14:00:00Z", strategy="ml", **ex):
+    f = {"strategy": strategy, "symbol": sym, "side": side, "qty": qty, "price": price, "time": t}
+    if expected is not None:
+        f["exec"] = {"expected": expected, "mid": mid, "spread_bp": 2.0 if mid else None, "latency_ms": ex.get("ms", 400),
+                     "attempts": ex.get("attempts", 1), "requested": qty, "filled": qty}
+    return f
+
+
+# Two sessions of live fills with cost fields, one older fill without them and one shadow fill (not live).
+FILLS = [
+    fill("AAPL", "buy", 100, 100.03, 100.00, 100.00, ms=300),                       # paid 3 bp over both
+    fill("AAPL", "sell", 100, 100.98, 101.00, 100.99, t="2026-10-13T16:00:00Z"),  # got 1.98 bp under expected
+    fill("MSFT", "buy", 50, 400.40, 400.00, None, t="2026-10-14T15:00:00Z", ms=2500, attempts=2),  # +10 bp, no quote
+    fill("NVDA", "buy", 10, 180.0, t="2026-10-10T14:00:00Z"),                       # before cost tracking
+    fill("SPY", "buy", 5, 600.0, 590.0, 590.0, strategy="random"),                  # shadow book: ignored
+]
+EXECS = [
+    {"requested": 100, "filled": 100, "attempts": 1}, {"requested": 100, "filled": 100, "attempts": 1},
+    {"requested": 50, "filled": 50, "attempts": 2}, {"requested": 40, "filled": 25, "attempts": 3},
+    {"requested": 30, "filled": 0, "attempts": 3}, {"requested": 20, "filled": 0, "attempts": 1, "unsent": True},
+]
+
+
+def fake_costs(base, path):
+    assert path == "/api/costs"
+    return {"fills": FILLS, "executions": EXECS}
+
+
+class CostTests(unittest.TestCase):
+    def test_summary_per_session_and_overall(self):
+        import trade_costs as T
+        s = T.summarize(FILLS, EXECS)
+        self.assertEqual((s["fills"], s["skipped"]), (3, 1))
+        a = s["sessions"]["2026-10-13"]
+        n1, n2 = 100 * 100.03, 100 * 100.98
+        sell = -(100.98 / 101 - 1) * 1e4
+        self.assertAlmostEqual(a["vs_expected_bp"], (3 * n1 + sell * n2) / (n1 + n2), places=6)
+        self.assertAlmostEqual(a["vs_mid_bp"], (3 * n1 - (100.98 / 100.99 - 1) * 1e4 * n2) / (n1 + n2), places=6)
+        b = s["sessions"]["2026-10-14"]
+        self.assertAlmostEqual(b["vs_expected_bp"], 10.0)
+        self.assertIsNone(b["vs_mid_bp"])                                   # no quote that time
+        self.assertEqual(s["with_quote"], 2)
+        # Sent orders only (the unsent one is not a trading cost): 3 full, 1 partial, 1 never filled, 3 re-priced.
+        self.assertEqual((s["orders"], s["full"], s["partial"], s["unfilled"], s["repriced"]), (5, 3, 1, 1, 3))
+        self.assertEqual(s["median_latency_ms"], 400)
+
+    def test_measured_cost_hook_waits_for_enough_fills(self):
+        import trade_costs as T
+        self.assertIsNone(T.measured_cost_per_side(FILLS))
+        many = [fill("AAPL", "buy", 10, 100.04, 100.00, 100.0) for _ in range(T.MIN_FILLS)]
+        self.assertAlmostEqual(T.measured_cost_per_side(many), 0.0004)
+        self.assertIsNone(T.measured_cost_per_side(many[:-1]))
+        self.assertIsNone(T.measured_cost_per_side([]))
+
+    def test_checkup_section(self):
+        buf = io.StringIO()
+        with mock.patch.object(C, "get", fake_costs), contextlib.redirect_stdout(buf):
+            C.costs("http://test")
+        out = buf.getvalue()
+        self.assertIn("== STOCKS: what trading really costs", out)
+        self.assertIn("  2026-10-13       2", out)
+        self.assertRegex(out, r"  2026-10-14 +1 +\+10.0 bp +—\n")
+        self.assertIn("overall: 3 fill(s)", out)
+        self.assertIn("skipped 1 older fill(s)", out)
+        self.assertIn("5 sent; 3 filled in full, 1 only partly (20%), 1 not filled at all (20%); 3 needed a re-price (60%)", out)
+        self.assertIn("research assumes 5.0 bp per side", out)
+        self.assertIn("only 3 fill(s)", out)
+
+    def test_checkup_section_without_cost_data(self):
+        old = [fill("NVDA", "buy", 10, 180.0)]
+        buf = io.StringIO()
+        with mock.patch.object(C, "get", lambda b, p: {"fills": old, "executions": []}), contextlib.redirect_stdout(buf):
+            C.costs("http://test")
+        self.assertIn("no fills with cost data yet; skipped 1 older fill(s)", buf.getvalue())
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--demo"]:
         with mock.patch.object(C, "get", fake_get("challenger_cal model has no threshold_q995")):
             C.stocks("http://test")
+    elif sys.argv[1:] == ["--costs-demo"]:
+        with mock.patch.object(C, "get", fake_costs):
+            C.costs("http://test")
     else:
         unittest.main()

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read-only checkup of the live bots: scores vs random, crypto fees, market-making data, promotion verdicts.
+# Read-only checkup of the live bots: scores vs random, live trading costs, crypto fees, market-making data, promotion verdicts.
 # Uses an existing dashboard tunnel on 8080 if one is up, otherwise opens a temporary one on 18080.
 #   scripts/checkup.sh [--no-pull] [--skip-backtest]
 #   --no-pull        don't download new market-making hour files from Fly

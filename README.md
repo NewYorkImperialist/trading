@@ -75,7 +75,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 ## Checking on it
 
 ```sh
-scripts/checkup.sh            # scores vs random, crypto race, crypto fee check, MM data pull + backtest, promotion verdicts
+scripts/checkup.sh            # scores vs random, live trading costs, crypto race, crypto fee check, MM data pull + backtest, promotion verdicts
 scripts/checkup.sh --no-pull --skip-backtest
 ```
 
