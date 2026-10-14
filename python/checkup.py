@@ -396,19 +396,44 @@ def promotion(base):
     except Exception:
         print(f"  could not run: {(r.stderr or r.stdout).strip()[-300:]}")
         return
+    for line in promotion_lines(res):
+        print(line)
+
+
+def promotion_lines(res):
+    """Concise lines from `promotion.py report --json`: per kind, how many challengers were judged together (Holm),
+    then per challenger its verdict, raw vs beta-adjusted gap to live, failing checks and the power note."""
     need = {"stocks": 20, "crypto": 30}
+    out = []
     for k in res:
-        n, kind = k.get("complete_sessions", 0), k["kind"]
+        kind = k["kind"]
+        if "error" in k:
+            out.append(f"  {kind}: {k['error']}")
+            continue
+        n, m = k.get("complete_sessions", 0), k.get("min_sessions", need[kind])
         unit = "stock sessions" if kind == "stocks" else "crypto days"
         decided = [v for v in k.get("verdicts", []) if v.get("verdict") and v.get("role") != "live"]
-        if n < need[kind]:
-            print(f"  {kind}: not enough data yet ({n}/{need[kind]} {unit})")
+        if n < m:
+            out.append(f"  {kind}: not enough data yet ({n}/{m} {unit})")
         elif not decided:
-            print(f"  {kind}: {n} {unit}, no challenger books yet, keeping the live bot")
+            out.append(f"  {kind}: {n} {unit}, no challenger books yet, keeping the live bot")
+        else:
+            out.append(f"  {kind}: {k.get('judged', len(decided))} challenger(s) judged together (Holm-corrected, family α {k.get('alpha', 0.10):.2f})")
         for v in decided:
-            if n >= need[kind]:
-                print(f"  {kind}: {v['book']} → {v['verdict']}" + (f" ({'; '.join(v.get('reasons', []))})" if v.get("reasons") else ""))
-    print("  (Read-only: a PROMOTE verdict only suggests a swap. Nothing changes without your OK.)")
+            if n < m:
+                continue
+            g = v.get("vs_live", {})
+            failed = [c["check"] for c in v.get("checks", []) if c.get("ok") is False] or v.get("reasons", [])
+            gap = (f"vs live raw {g['mean_bp']:+.1f}, beta-adj {g['adj']['mean_bp']:+.1f} bp/day" if g.get("adj")
+                   else f"vs live raw {g['mean_bp']:+.1f} bp/day" if g.get("sessions") else "")
+            out.append(f"  {kind}: {v['book']} → {v['verdict']}" + (f" [{gap}]" if gap else "")
+                       + (f" (failed: {', '.join(failed)})" if failed else ""))
+            if v.get("power_note") and v["verdict"] != "PROMOTE":
+                out.append(f"      {v['power_note']}")
+    if any(v.get("checks") for k in res for v in k.get("verdicts", [])):
+        out.append("  (one reason per check: .venv/bin/python python/promotion.py report)")
+    out.append("  (Read-only: a PROMOTE verdict only suggests a swap. Nothing changes without your OK.)")
+    return out
 
 
 def main():
