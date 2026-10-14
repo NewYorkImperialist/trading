@@ -6,6 +6,11 @@ Needs the dashboard tunnel (`fly proxy 8080:8080 -a paper-lab-jl`; scripts/check
 the `fly` CLI for the fee check and the market-making data pull. It never places orders, never swaps models and never
 prints API keys: the fee check runs inside the Fly machine, reads the keys from its environment there, and prints
 only counts.
+
+Market-making backtest: once data/mm_fly holds 2 full UTC days (all 24 hour files each), the checkup runs
+python/mm_backtest.py --scenarios over the full days only (streamed hour by hour, so memory stays small) and caches the
+result in data/mm_fly/backtest/, keyed by the set of days and their file sizes; reruns print the cached result
+instantly. --skip-backtest never starts a new run (the first one takes about a minute) but still prints a cached result.
 """
 import argparse, base64, datetime as dt, json, pathlib, subprocess, sys, urllib.request
 from zoneinfo import ZoneInfo
@@ -279,25 +284,90 @@ def mm(pull=True, backtest=True):
                 print(f"  pull failed for {rel}: {(r.stderr or r.stdout).strip()[:200]}")
     local = sorted(p.relative_to(local_dir).as_posix() for p in local_dir.glob("*/*.jsonl.gz")) if local_dir.exists() else []
     hours = len(local)
-    full_days = sum(1 for d in {p.split("/")[0] for p in local} if sum(1 for p in local if p.startswith(d + "/")) == 24)
+    full_days = len(full_mm_days(local_dir)) if local_dir.exists() else 0
     size = sum((local_dir / p).stat().st_size for p in local) / 1e6
     print(f"  on Fly: {len(remote)} hour files ({sum(remote.values()) / 1e6:.1f} MB), {len(complete)} complete")
     print(f"  here:   {hours} hours ({size:.1f} MB) in {MM_LOCAL.relative_to(ROOT)}; {full_days} full day(s); pulled {pulled} new")
-    if full_days < 2:
-        print(f"  backtest waits for 2 full days of data (have {full_days}). About {max(0, 48 - hours)} more hours.")
+    if full_days < MM_MIN_DAYS:
+        print(f"  backtest waits for {MM_MIN_DAYS} full days of data (have {full_days}). About {max(0, 24 * MM_MIN_DAYS - hours)} more hours.")
         return
-    if not backtest:
-        print("  backtest skipped (--skip-backtest)")
+    mm_backtest_report(local_dir, run=backtest)
+
+
+MM_MIN_DAYS = 2
+KRAKEN_MAKER = ("retail_0.25%", 0.0025)  # Kraken Pro's entry-tier maker fee (under $10k 30-day volume)
+
+
+def full_mm_days(local_dir):
+    """UTC day directories holding all 24 hour files, oldest first."""
+    days = sorted(p.name for p in local_dir.glob("*") if p.is_dir())
+    return [d for d in days if len(list((local_dir / d).glob("*.jsonl.gz"))) == 24]
+
+
+def mm_cache_path(local_dir, days):
+    """Result cache keyed by the set of full days plus their file sizes (a re-pulled, larger hour invalidates it)."""
+    import hashlib
+    key = hashlib.sha1(json.dumps([(d, sorted((p.name, p.stat().st_size) for p in (local_dir / d).glob("*.jsonl.gz")))
+                                   for d in days]).encode()).hexdigest()[:10]
+    return local_dir.parent.parent / "backtest" / f"{days[0]}_{days[-1]}_{len(days)}d_{key}.json"
+
+
+def mm_backtest_report(local_dir, run=True):
+    """Run (or reuse) python/mm_backtest.py --scenarios over the full days only and print a short summary."""
+    days = full_mm_days(local_dir)
+    if len(days) < MM_MIN_DAYS:
+        print(f"  backtest waits for {MM_MIN_DAYS} full days of data (have {len(days)}).")
         return
-    out = MM_LOCAL / "report.json"
-    r = subprocess.run([sys.executable, str(ROOT / "python/mm_backtest.py"), "--data", str(MM_LOCAL), "--product", PRODUCT,
-                        "--scenarios", "--out", str(out)], capture_output=True, text=True, timeout=3600)
-    if r.returncode != 0:
-        print(f"  backtest failed: {(r.stderr or r.stdout).strip()[-400:]}")
+    cache = mm_cache_path(local_dir, days)
+    cached = cache.exists()
+    if not cached and not run:
+        print("  backtest skipped (--skip-backtest); no cached result for these days yet")
         return
-    print("  backtest (naive quoting at several widths vs Avellaneda–Stoikov, each at several fee levels):")
-    for line in r.stdout.strip().splitlines()[-25:]:
-        print("    " + line)
+    if not cached:
+        print(f"  running the backtest over {len(days)} full days (5 strategies, one pass each; about a minute)...", flush=True)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".part")
+        r = subprocess.run([sys.executable, str(ROOT / "python/mm_backtest.py"), "--data", str(local_dir.parent.parent), "--product", PRODUCT,
+                            "--scenarios", "--days", ",".join(days), "--out", str(tmp)], capture_output=True, text=True, timeout=3600)
+        if r.returncode != 0 or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            print(f"  backtest failed: {(r.stderr or r.stdout).strip()[-400:]}")
+            return
+        tmp.rename(cache)
+    for line in mm_summary(json.loads(cache.read_text()), cached):
+        print(line)
+
+
+def mm_summary(rep, cached=False):
+    meta = rep.get("meta", {})
+    fee_name, fee = KRAKEN_MAKER
+    rows = [r for r in rep.get("runs", []) if r.get("fee_scenario") == fee_name]
+    days = meta.get("days") or []
+    hrs = (meta.get("to_ms", 0) - meta.get("from_ms", 0)) / 3.6e6
+    how = "cached" if cached else f"ran in {meta.get('runtime_s', 0):.0f}s"
+    out = [f"  backtest over {len(days)} full day{'' if len(days) == 1 else 's'} ({', '.join(days)} UTC; {hrs:.0f} h, {meta.get('books', 0):,} book snapshots,"
+           f" {meta.get('trades', 0):,} trades) · {how}",
+           f"  {'strategy':<24}{'fills':>7}{'before fees':>13}{f'after {fee * 100:.2f}% fee':>17}{'markout 10s':>13}{'break-even fee':>16}"]
+    for r in rows:
+        p = r.get("params") or {}
+        name = f"Naive ±{p.get('h', 0) * 1e4:g} bp" if r["strategy"] == "naive" else "Avellaneda–Stoikov" if r["strategy"] == "as" else r["strategy"]
+        mk = (r.get("markout_bp") or {}).get("10s")
+        be = r.get("break_even_fee")
+        out.append(f"  {name:<24}{r.get('fills', 0):>7,}{money(r.get('gross_pnl', 0)):>13}{money(r.get('net_pnl', 0)):>17}"
+                   f"{(f'{mk:+.2f} bp' if mk is not None else '—'):>13}{(f'{be * 100:+.4f}%' if be is not None else '—'):>16}")
+    if rows:
+        best = max(rows, key=lambda r: r.get("gross_pnl", 0))
+        winners = [r for r in rows if r.get("net_pnl", 0) > 0]
+        out.append(f"  {len(winners)}/{len(rows)} strategies make money after Kraken's {fee * 100:.2f}% maker fee; best before fees:"
+                   f" {money(best.get('gross_pnl', 0))}. A strategy only pays if its break-even fee is above the fee it pays.")
+    out.append("  (markout 10s = how the mid moved in our favour in the 10 s after each fill, per $ traded; negative = picked off.)")
+    out.append("  Honest read: this is a simulation of 0.01 BTC quotes on real recorded Kraken book data (our own queue model, 200 ms"
+               " latency, no market impact). It is expected to lose at retail fees; it says nothing about live trading.")
+    return out
+
+
+def money(x):
+    return f"{'-' if x < 0 else ''}${abs(x):,.2f}"
 
 
 # 5. promotion judge -----------------------------------------------------------------------------------------------
@@ -329,7 +399,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--url", default="http://127.0.0.1:8080")
     p.add_argument("--no-pull", action="store_true", help="don't download new market-making files")
-    p.add_argument("--skip-backtest", action="store_true")
+    p.add_argument("--skip-backtest", action="store_true",
+                   help="don't start a new market-making backtest run; a cached result for the same days is still shown")
     a = p.parse_args()
     print(f"TRADING LAB CHECKUP · {dt.datetime.now(ET):%Y-%m-%d %H:%M} ET")
     for step in (lambda: stocks(a.url), lambda: crypto(a.url), fees,

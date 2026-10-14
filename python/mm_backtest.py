@@ -29,34 +29,60 @@ ASSUMPTIONS (read these before trusting any number)
 CLI:
   python python/mm_backtest.py --data data/mm_sample --product BTC-USD --strategy as|naive [--fee F] --out report.json
   python python/mm_backtest.py --data ... --scenarios     # all strategies × fee scenarios
+  python python/mm_backtest.py --data data/mm_fly --scenarios --days 2026-10-13,2026-10-14 --out r.json
+ The CLI streams the hour files (one hour in memory at a time, re-read per strategy), so multi-day runs stay small.
   python python/mm_backtest.py --selftest
 """
 import argparse, bisect, glob, gzip, json, math, os, sys, time
+from array import array
 
 FEE_SCENARIOS = {"retail_0.40%": 0.0040, "retail_0.25%": 0.0025, "mid_0.05%": 0.0005, "zero": 0.0, "rebate_-0.01%": -0.0001}
 
 
 # ---------------- data ----------------
-def load(data_dir, product):
+def list_files(data_dir, product, days=None):
+    """Hour files, oldest first; `days` (iterable of "YYYY-MM-DD") keeps only those day directories."""
     files = sorted(glob.glob(os.path.join(data_dir, "mm", product, "*", "*.jsonl.gz")))
+    if days is not None:
+        keep = set(days)
+        files = [f for f in files if os.path.basename(os.path.dirname(f)) in keep]
+    return files
+
+
+def read_file(f):
+    """One hour file as sorted events. The recorder files each record by its own timestamp's hour, but trades and
+    books within an hour are appended out of order, so each file is sorted on its own."""
     ev = []
+    try:
+        with gzip.open(f, "rt") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("k") == "b":
+                    b = [(float(p), float(s)) for p, s in r.get("b", [])]
+                    a = [(float(p), float(s)) for p, s in r.get("a", [])]
+                    if b and a:
+                        ev.append((r["t"], 0, b, a))
+                elif r.get("k") == "t":
+                    ev.append((r["t"], 1, float(r["p"]), float(r["s"]), r.get("side")))
+    except (OSError, EOFError):
+        pass  # a partially written current hour: keep what was read
+    ev.sort(key=lambda e: (e[0], e[1]))
+    return ev
+
+
+def stream(files):
+    """Events of all `files` in time order, holding one hour in memory at a time (multi-day runs stay small)."""
     for f in files:
-        try:
-            with gzip.open(f, "rt") as fh:
-                for line in fh:
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    if r.get("k") == "b":
-                        b = [(float(p), float(s)) for p, s in r.get("b", [])]
-                        a = [(float(p), float(s)) for p, s in r.get("a", [])]
-                        if b and a:
-                            ev.append((r["t"], 0, b, a))
-                    elif r.get("k") == "t":
-                        ev.append((r["t"], 1, float(r["p"]), float(r["s"]), r.get("side")))
-        except (OSError, EOFError):
-            continue  # a partially written current hour
+        yield from read_file(f)
+
+
+def load(data_dir, product):
+    """Everything in memory, globally sorted (fine for hours of data; use stream() for days)."""
+    files = list_files(data_dir, product)
+    ev = [e for f in files for e in read_file(f)]
     ev.sort(key=lambda e: (e[0], e[1]))
     return ev, files
 
@@ -108,17 +134,20 @@ def level_size(levels, px, tick):
 
 
 def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="conservative", tick=None, vol_window_s=60):
+    """`ev` is a list or any time-ordered iterable of events (e.g. stream(files)); with an iterable, pass `tick`."""
     tick = tick or infer_tick(ev)
     rnd = lambda x, up: (math.ceil(x / tick - 1e-9) if up else math.floor(x / tick + 1e-9)) * tick
     cash = inv = 0.0
     orders = {"bid": None, "ask": None}
     pending = []                                   # orders not yet live
     fills = []                                     # (t, side_sign, px, qty, mid)
-    mids_t, mids = [], []
+    mids_t, mids = array("d"), array("d")          # compact: a 2-day run keeps ~170k of each
+    first_t = last_t = None
+    n_ev = [0, 0]                                  # books, trades seen
     book = None
     last_decision = -1e18
     traded_at_level = {"bid": 0.0, "ask": 0.0}      # trade volume at our level since the last snapshot
-    inv_samples = []
+    inv_samples = array("d")
 
     def mid_at(t):
         i = bisect.bisect_right(mids_t, t) - 1
@@ -134,6 +163,10 @@ def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="co
 
     for e in ev:
         t = e[0]
+        if first_t is None:
+            first_t = t
+        last_t = t
+        n_ev[e[1]] += 1
         # Activate pending quotes and apply cancels whose latency has elapsed.
         for side in ("bid", "ask"):
             o = orders[side]
@@ -233,10 +266,11 @@ def simulate(ev, strat, fee=0.0, latency_ms=200, refresh_ms=1000, queue_mode="co
             if m2 is not None:
                 tot += s * q * (m2 - m)
         adv[f"{d}s"] = tot
-    hours = (ev[-1][0] - ev[0][0]) / 3.6e6 if ev else 0
+    hours = (last_t - first_t) / 3.6e6 if first_t is not None else 0
     return {
         "strategy": strat.name, "params": {k: v for k, v in vars(strat).items()}, "fee": fee, "latency_ms": latency_ms,
         "queue_mode": queue_mode, "tick": tick, "hours": round(hours, 3),
+        "events": n_ev[0] + n_ev[1], "books": n_ev[0], "trades": n_ev[1], "from_ms": first_t, "to_ms": last_t,
         "fills": len(fills), "buys": sum(1 for f in fills if f[1] > 0), "sells": sum(1 for f in fills if f[1] < 0),
         "filled_notional": round(notional, 2), "spread_captured": round(spread, 4),
         "adverse_selection_1s": round(adv["1s"], 4), "adverse_selection_10s": round(adv["10s"], 4),
@@ -311,30 +345,35 @@ def main():
     p.add_argument("--vol-mult", type=float, default=1.5)
     p.add_argument("--skew-bp", type=float, default=3.0)
     p.add_argument("--scenarios", action="store_true", help="naive (several h) + as, each × all fee scenarios, + do-nothing")
+    p.add_argument("--days", help="comma-separated YYYY-MM-DD day directories to use (default: all)")
     p.add_argument("--out")
     p.add_argument("--selftest", action="store_true")
     a = p.parse_args()
     if a.selftest:
         return selftest()
     t0 = time.time()
-    ev, files = load(a.data, a.product)
-    if not ev:
-        raise SystemExit(f"no data under {a.data}/mm/{a.product}")
-    meta = {"files": len(files), "events": len(ev), "books": sum(1 for e in ev if e[1] == 0), "trades": sum(1 for e in ev if e[1] == 1),
-            "from_ms": ev[0][0], "to_ms": ev[-1][0]}
-    kw = dict(latency_ms=a.latency_ms, refresh_ms=a.refresh_ms, queue_mode=a.queue_mode)
+    # Streamed: each run re-reads the hour files one at a time instead of holding days of events in memory.
+    files = list_files(a.data, a.product, a.days.split(",") if a.days else None)
+    head = next((h for h in map(read_file, files) if h), None)
+    if not head:
+        raise SystemExit(f"no data under {a.data}/mm/{a.product}" + (f" for {a.days}" if a.days else ""))
+    ev = lambda: stream(files)
+    meta = {"files": len(files), "days": sorted({os.path.basename(os.path.dirname(f)) for f in files})}
+    kw = dict(latency_ms=a.latency_ms, refresh_ms=a.refresh_ms, queue_mode=a.queue_mode, tick=infer_tick(head))
     if a.scenarios:
         runs = [{"strategy": "do_nothing", "net_pnl": 0.0, "fills": 0}]
         strats = [Naive(h, a.size, a.max_inv) for h in (0.5, 1.0, 2.0, 5.0)] + [AvellanedaStoikov(a.size, a.max_inv, a.h_min_bp, a.vol_mult, skew_bp=a.skew_bp)]
         for s in strats:
-            base = simulate(ev, s, fee=0.0, **kw)       # fills don't depend on fee; reprice fees per scenario
+            base = simulate(ev(), s, fee=0.0, **kw)       # fills don't depend on fee; reprice fees per scenario
             for name, f in FEE_SCENARIOS.items():
                 r = dict(base); r["fee_scenario"] = name; r["fee"] = f
                 r["fees"] = round(base["filled_notional"] * f, 4); r["net_pnl"] = round(base["gross_pnl"] - r["fees"], 4)
                 runs.append(r)
         out = {"meta": meta, "runs": runs}
     else:
-        out = {"meta": meta, "run": simulate(ev, make(a.strategy, a), fee=a.fee, **kw)}
+        out = {"meta": meta, "run": simulate(ev(), make(a.strategy, a), fee=a.fee, **kw)}
+    first = out["runs"][1] if a.scenarios else out["run"]
+    meta.update({k: first[k] for k in ("events", "books", "trades", "from_ms", "to_ms")})
     out["meta"]["runtime_s"] = round(time.time() - t0, 2)
     text = json.dumps(out, indent=2)
     if a.out:
