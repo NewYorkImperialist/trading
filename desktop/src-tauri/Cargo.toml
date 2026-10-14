@@ -11,7 +11,7 @@ description = "Trading Lab desktop app: native windows for the Paper Lab dashboa
 tauri-build = { version = "=2.5.2", features = [] }
 
 [dependencies]
-tauri = { version = "=2.9.3", features = ["tray-icon"] }
+tauri = { version = "=2.9.3", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

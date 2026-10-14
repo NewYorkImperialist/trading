@@ -68,7 +68,7 @@ Everything runs in one process, `paper-lab day`, on one Fly machine (see [Runnin
 - **Second-monitor view (`/aux`):** the same data in the same terminal theme.
 - **Equity charts:** a Robinhood-style headline with value, range change, net since start, and cash and invested. Click any line, headline number or book row to select that book. A **luck range** band shows where random picking plausibly lands.
 - **Leaderboard ("who's beating random"):** each book's per-session return minus the random book's, with wins and a sign-flip luck test.
-- **Desktop app:** `desktop/` is a Tauri v2 app (`desktop/dist-app/Trading Lab.app`). It has two windows, manages its own `fly proxy`, and shows a menu-bar P&L readout and a Dock badge. It never sends notifications.
+- **Desktop app:** `desktop/` is a Tauri v2 app (`desktop/dist-app/Trading Lab.app`). It has two windows, and manages its own `fly proxy`. It has no menu-bar readout, Dock badge or notifications.
 
 `dashboard/` uses Svelte 5 and Vite. Build it with `./scripts/dashboard.sh`. Run the dashboard tests with `cd dashboard && npm test`.
 
