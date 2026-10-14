@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::{compression::CompressionLayer, services::{ServeDir, ServeFile}};
 mod books;
 mod crypto;
 mod day;
@@ -1361,7 +1361,9 @@ async fn main() -> Result<()> {
     }
     let router = router
         .route_service("/aux", ServeFile::new("dashboard/dist/aux.html"))
-        .fallback_service(ServeDir::new("dashboard/dist"));
+        .fallback_service(ServeDir::new("dashboard/dist"))
+        // gzip for browsers that ask: /api/status is ~130KB of JSON every few seconds per tab, and Fly bills egress.
+        .layer(CompressionLayer::new().gzip(true));
     println!(
         "Paper Lab ({mode}) listening on {bind}, open http://127.0.0.1:8080 — control token stored in data/control-token"
     );
