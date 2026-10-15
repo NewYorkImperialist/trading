@@ -86,7 +86,7 @@ scripts/checkup.sh --no-pull --skip-backtest
 `Dockerfile` and `fly.toml` run **one** machine: app `paper-lab-jl` in iad, shared-cpu-1x, 256MB plus 512MB swap, and a 1GB volume at `/app/var`. `data/` and `models/` are symlinks into the volume. There is no public IP. Open the dashboard with:
 
 ```sh
-fly proxy 8080:8080 -a paper-lab-jl     # then http://127.0.0.1:8080, or just open the Trading Lab app
+fly proxy 18917:8080 -a paper-lab-jl    # then http://127.0.0.1:18917, or just open the Trading Lab app (not 8080: macOS's web filter breaks it)
 ```
 
 - **Secrets:** `APCA_API_KEY_ID`/`APCA_API_SECRET_KEY` for the stock account and `CRYPTO_APCA_API_KEY_ID`/`CRYPTO_APCA_API_SECRET_KEY` for the crypto account. Import them from `.env` and `.env.crypto` with `fly secrets import`, and never print them.
