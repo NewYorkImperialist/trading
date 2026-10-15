@@ -17,9 +17,18 @@ use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, Webvie
 
 // Not 8080: macOS's web content filter (webfilterproxyd, Screen Time content limits) intercepts local
 // connections to 8080 and resets them, so the dashboard looked "down" with a perfectly good tunnel.
-const PORT: &str = "18917";
-const HOST: &str = "127.0.0.1:18917";
-const BASE: &str = "http://127.0.0.1:18917";
+// If something ever intercepts the port in use (accepts connections with no real program listening, as
+// the filter does on 8080), the app moves to the next one.
+const PORTS: [&str; 3] = ["18917", "28917", "38917"];
+fn port() -> &'static str {
+    PORTS[*st().port.lock().unwrap() % PORTS.len()]
+}
+fn host() -> String {
+    format!("127.0.0.1:{}", port())
+}
+fn base() -> String {
+    format!("http://127.0.0.1:{}", port())
+}
 const FLY_APP: &str = "paper-lab-jl";
 const WINDOWS: [(&str, &str, &str); 2] = [("terminal", "Trading Lab — Terminal", "/"), ("aux", "Trading Lab — Aux", "/aux")];
 
@@ -30,6 +39,8 @@ struct State {
     /// The proxy this app started, if any. A tunnel that was already running is never touched.
     child: Mutex<Option<Child>>,
     last_error: Mutex<String>,
+    /// Index into PORTS of the tunnel port in use.
+    port: Mutex<usize>,
     /// Watchdog bookkeeping: failed checks in a row, tunnel restarts since the last success, last tick.
     heal: Mutex<(u32, u32, Option<Instant>)>,
 }
@@ -41,13 +52,13 @@ fn st() -> &'static State {
 // ---------- Tunnel ----------
 
 fn port_open() -> bool {
-    let addr: SocketAddr = HOST.parse().unwrap();
+    let addr: SocketAddr = host().parse().unwrap();
     TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
 }
 
 /// GET /api/status over the tunnel; Ok when it answers 200.
 fn dashboard_reachable() -> Result<(), String> {
-    let addr: SocketAddr = HOST.parse().unwrap();
+    let addr: SocketAddr = host().parse().unwrap();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|e| format!("tunnel not listening ({e})"))?;
     s.set_read_timeout(Some(Duration::from_secs(4))).ok();
     s.set_write_timeout(Some(Duration::from_secs(2))).ok();
@@ -73,7 +84,29 @@ fn fly_binary() -> String {
     "fly".into()
 }
 
-/// Start `fly proxy` only if nothing listens on PORT and our own proxy isn't alive.
+/// Whether any process on the Mac (any user) is listening on `port`. netstat sees all of them; lsof only
+/// sees this user's.
+fn has_listener(port: &str) -> bool {
+    let Ok(out) = Command::new("/usr/sbin/netstat").args(["-an", "-p", "tcp"]).output() else { return true };
+    listening_in(&String::from_utf8_lossy(&out.stdout), port)
+}
+fn listening_in(netstat: &str, port: &str) -> bool {
+    netstat.lines().any(|l| l.contains("LISTEN") && l.split_whitespace().nth(3).is_some_and(|a| a.ends_with(&format!(".{port}"))))
+}
+
+/// Move to the next tunnel port and point every window's target at it.
+fn switch_port() -> String {
+    let old = base();
+    { let mut i = st().port.lock().unwrap(); *i = (*i + 1) % PORTS.len(); }
+    let new = base();
+    for t in st().targets.lock().unwrap().values_mut() {
+        if let Some(rest) = t.strip_prefix(&old) { *t = format!("{new}{rest}"); }
+    }
+    format!("port {} was intercepted by something on this Mac; moved the tunnel to {}", old.rsplit(':').next().unwrap_or(""), port())
+}
+
+/// Start `fly proxy` only if nothing listens on the port and our own proxy isn't alive. A port that
+/// answers with no listener behind it (a filter intercepting it) is abandoned for the next one.
 fn ensure_proxy() {
     let mut child = st().child.lock().unwrap();
     if let Some(c) = child.as_mut() {
@@ -81,6 +114,16 @@ fn ensure_proxy() {
             return;
         }
         *child = None;
+    }
+    for _ in 0..PORTS.len() {
+        if !port_open() {
+            break;
+        }
+        if has_listener(port()) {
+            return;
+        }
+        let note = switch_port();
+        *st().last_error.lock().unwrap() = note;
     }
     if port_open() {
         return;
@@ -91,7 +134,7 @@ fn ensure_proxy() {
         Err(_) => (Stdio::null(), Stdio::null()),
     };
     match Command::new(fly_binary())
-        .args(["proxy", &format!("{PORT}:8080"), "-a", FLY_APP])
+        .args(["proxy", &format!("{}:8080", port()), "-a", FLY_APP])
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -109,9 +152,9 @@ fn proxy_log() -> std::path::PathBuf {
     dir.join("fly-proxy.log")
 }
 
-/// The command line of whatever listens on PORT, if anything.
+/// The command line of whatever (of this user's) listens on the tunnel port, if anything.
 fn port_owner() -> Option<(String, String)> {
-    let out = Command::new("/usr/sbin/lsof").args(["-nP", "-t", &format!("-iTCP:{PORT}"), "-sTCP:LISTEN"]).output().ok()?;
+    let out = Command::new("/usr/sbin/lsof").args(["-nP", "-t", &format!("-iTCP:{}", port()), "-sTCP:LISTEN"]).output().ok()?;
     let pid = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
     let cmd = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid]).output().ok()?;
     Some((pid, String::from_utf8_lossy(&cmd.stdout).trim().to_string()))
@@ -119,7 +162,7 @@ fn port_owner() -> Option<(String, String)> {
 
 /// A `fly proxy` for this app: safe to replace even if another process started it.
 fn is_our_tunnel_cmd(cmd: &str) -> bool {
-    (cmd.contains("fly") || cmd.contains("flyctl")) && cmd.contains(" proxy ") && cmd.contains(&format!("{PORT}:8080")) && cmd.contains(FLY_APP)
+    (cmd.contains("fly") || cmd.contains("flyctl")) && cmd.contains(" proxy ") && PORTS.iter().any(|p| cmd.contains(&format!("{p}:8080"))) && cmd.contains(FLY_APP)
 }
 
 /// What the watchdog should do after a failed check: None = wait, Some(false) = replace the tunnel,
@@ -128,17 +171,22 @@ fn heal_action(fails: u32, woke: bool, heals: u32) -> Option<bool> {
     (woke || fails >= 2).then_some((heals + 1) % 3 == 0)
 }
 
-/// Replace the tunnel: stop ours, stop a stale `fly proxy` for this app started elsewhere, optionally
-/// restart the Fly agent, then start a fresh proxy and give it a few seconds to listen. Anything else on
-/// PORT is left alone (and reported).
+/// Replace the tunnel: stop ours, stop a stale `fly proxy` for this app started elsewhere, move to the next
+/// port if anything else still holds this one, optionally restart the Fly agent, then start a fresh proxy
+/// and give it a few seconds to listen. Other programs are never killed. Returns a note on a port move.
 fn restart_tunnel(agent: bool) -> Option<String> {
     stop_own_proxy();
     if let Some((pid, cmd)) = port_owner() {
-        if !is_our_tunnel_cmd(&cmd) {
-            return Some(format!("port {PORT} is used by another program ({cmd}); quit it to let Trading Lab reconnect"));
+        if is_our_tunnel_cmd(&cmd) {
+            let _ = Command::new("/bin/kill").arg(&pid).status();
+            std::thread::sleep(Duration::from_millis(500));
         }
-        let _ = Command::new("/bin/kill").arg(&pid).status();
-        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Still taken (another program, one we can't see, or a filter): use the next port instead.
+    let mut note = None;
+    for _ in 0..PORTS.len() {
+        if !port_open() { break; }
+        note = Some(switch_port());
     }
     if agent {
         let _ = Command::new(fly_binary()).args(["agent", "restart"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -148,7 +196,7 @@ fn restart_tunnel(agent: bool) -> Option<String> {
         if port_open() { break; }
         std::thread::sleep(Duration::from_millis(250));
     }
-    None
+    note
 }
 
 /// A hint from the proxy's log when the cause is something the app can't fix itself.
@@ -178,8 +226,8 @@ fn enc(s: &str) -> String {
 
 fn dashboard_url(path: &str, mode: Option<&str>) -> String {
     match mode {
-        Some(m) => format!("{BASE}{path}?mode={m}"),
-        None => format!("{BASE}{path}"),
+        Some(m) => format!("{}{path}?mode={m}", base()),
+        None => format!("{}{path}", base()),
     }
 }
 
@@ -452,6 +500,16 @@ fn selftest() -> i32 {
     check("own tunnel detected", is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 18917:8080 -a paper-lab-jl"), "fly proxy for this app".into());
     check("other programs left alone", !is_our_tunnel_cmd("python3 -m http.server 18917") && !is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 18917:8080 -a other-app") && !is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 8080:8080 -a paper-lab-jl"), "http.server, other app".into());
     let plan: Vec<_> = [(1, false, 0), (2, false, 0), (1, true, 0), (2, false, 1), (2, false, 2)].iter().map(|&(f, w, h)| heal_action(f, w, h)).collect();
+    let ns = "tcp4  0  0  *.18917   *.*   LISTEN\ntcp4  0  0  127.0.0.1.54864  127.0.0.1.28917  ESTABLISHED\n";
+    check("listener detection", listening_in(ns, "18917") && !listening_in(ns, "28917") && !listening_in(ns, "8917"), "LISTEN rows only, exact port".into());
+    check("backup ports recognised", is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 28917:8080 -a paper-lab-jl"), "28917".into());
+    let before = target_of("aux");
+    st().targets.lock().unwrap().insert("aux".into(), format!("{}/aux?mode=crypto", base()));
+    let note = switch_port();
+    let moved = target_of("aux");
+    check("port switch moves windows", moved == "http://127.0.0.1:28917/aux?mode=crypto" && base() == "http://127.0.0.1:28917", format!("{before} -> {moved}; {note}"));
+    while port() != PORTS[0] { switch_port(); }
+    st().targets.lock().unwrap().clear();
     check("heal plan", plan == [None, Some(false), Some(false), Some(false), Some(true)], format!("{plan:?}"));
     if ok { 0 } else { 1 }
 }
