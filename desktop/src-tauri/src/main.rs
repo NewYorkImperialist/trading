@@ -478,6 +478,9 @@ fn main() {
     app.run(|_app, event| {
         if let RunEvent::Exit = event {
             stop_own_proxy();
+            // Nothing of Trading Lab's keeps running once it quits: also stop Fly's background agent (any
+            // `fly` command starts it again on demand).
+            let _ = Command::new(fly_binary()).args(["agent", "stop"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     });
 }
