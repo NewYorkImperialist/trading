@@ -1,6 +1,8 @@
 // Trading Lab: two native windows (Terminal, Aux) around the Paper Lab dashboards served from Fly
 // through `fly proxy`. The app reuses an existing tunnel on 127.0.0.1:8080 or starts one, shows a
-// local status page while the dashboard is unreachable, and remembers each window's place.
+// local status page while the dashboard is unreachable, and remembers each window's place. A tunnel
+// that stops answering (common after sleep or a network change) is replaced, and the Fly agent is
+// restarted if that alone doesn't bring it back.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
@@ -25,6 +27,8 @@ struct State {
     /// The proxy this app started, if any. A tunnel that was already running is never touched.
     child: Mutex<Option<Child>>,
     last_error: Mutex<String>,
+    /// Watchdog bookkeeping: failed checks in a row, tunnel restarts since the last success, last tick.
+    heal: Mutex<(u32, u32, Option<Instant>)>,
 }
 static STATE: OnceLock<State> = OnceLock::new();
 fn st() -> &'static State {
@@ -78,16 +82,79 @@ fn ensure_proxy() {
     if port_open() {
         return;
     }
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(proxy_log());
+    let (out, err) = match log.and_then(|f| Ok((f.try_clone()?, f))) {
+        Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     match Command::new(fly_binary())
         .args(["proxy", "8080:8080", "-a", FLY_APP])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .spawn()
     {
         Ok(c) => *child = Some(c),
         Err(e) => *st().last_error.lock().unwrap() = format!("could not start fly proxy: {e}"),
     }
+}
+
+/// Log file for the proxy's own output, so a failing tunnel can be diagnosed afterwards.
+fn proxy_log() -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Logs/TradingLab");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("fly-proxy.log")
+}
+
+/// The command line of whatever listens on 8080, if anything.
+fn port_owner() -> Option<(String, String)> {
+    let out = Command::new("/usr/sbin/lsof").args(["-nP", "-t", "-iTCP:8080", "-sTCP:LISTEN"]).output().ok()?;
+    let pid = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    let cmd = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid]).output().ok()?;
+    Some((pid, String::from_utf8_lossy(&cmd.stdout).trim().to_string()))
+}
+
+/// A `fly proxy` for this app: safe to replace even if another process started it.
+fn is_our_tunnel_cmd(cmd: &str) -> bool {
+    (cmd.contains("fly") || cmd.contains("flyctl")) && cmd.contains(" proxy ") && cmd.contains("8080") && cmd.contains(FLY_APP)
+}
+
+/// What the watchdog should do after a failed check: None = wait, Some(false) = replace the tunnel,
+/// Some(true) = also restart the Fly agent (every third restart that didn't help).
+fn heal_action(fails: u32, woke: bool, heals: u32) -> Option<bool> {
+    (woke || fails >= 2).then_some((heals + 1) % 3 == 0)
+}
+
+/// Replace the tunnel: stop ours, stop a stale `fly proxy` for this app started elsewhere, optionally
+/// restart the Fly agent, then start a fresh proxy and give it a few seconds to listen. Anything else on
+/// 8080 is left alone (and reported).
+fn restart_tunnel(agent: bool) -> Option<String> {
+    stop_own_proxy();
+    if let Some((pid, cmd)) = port_owner() {
+        if !is_our_tunnel_cmd(&cmd) {
+            return Some(format!("port 8080 is used by another program ({cmd}); quit it to let Trading Lab reconnect"));
+        }
+        let _ = Command::new("/bin/kill").arg(&pid).status();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if agent {
+        let _ = Command::new(fly_binary()).args(["agent", "restart"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    ensure_proxy();
+    for _ in 0..20 {
+        if port_open() { break; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+/// A hint from the proxy's log when the cause is something the app can't fix itself.
+fn proxy_hint() -> Option<&'static str> {
+    let log = std::fs::read_to_string(proxy_log()).ok()?;
+    let tail = &log[log.len().saturating_sub(4000)..];
+    let t = tail.to_lowercase();
+    (t.contains("not logged in") || t.contains("unauthorized") || t.contains("auth token") || t.contains("fly auth login"))
+        .then_some("Fly login expired: run `fly auth login` in Terminal")
 }
 
 fn stop_own_proxy() {
@@ -253,7 +320,32 @@ fn on_offline_page(win: &WebviewWindow) -> bool {
 fn watchdog(app: AppHandle) {
     std::thread::spawn(move || loop {
         ensure_proxy();
-        let status = dashboard_reachable();
+        let mut status = dashboard_reachable();
+        // A tick far later than 10 s means the Mac slept: its tunnel is very likely dead, so heal at once.
+        let now = Instant::now();
+        let woke = st().heal.lock().unwrap().2.is_some_and(|t| now.duration_since(t) > Duration::from_secs(45));
+        st().heal.lock().unwrap().2 = Some(now);
+        match &status {
+            Ok(()) => *st().heal.lock().unwrap() = (0, 0, Some(now)),
+            Err(e) => {
+                let (fails, heals) = { let mut h = st().heal.lock().unwrap(); h.0 += 1; (h.0, h.1) };
+                if let Some(agent) = heal_action(fails, woke, heals) {
+                    { let mut h = st().heal.lock().unwrap(); h.0 = 0; h.1 += 1; }
+                    let blocked = restart_tunnel(agent);
+                    status = dashboard_reachable();
+                    if let Err(e2) = &status {
+                        let n = heals + 1;
+                        let why = blocked.or_else(|| proxy_hint().map(String::from));
+                        status = Err(match why {
+                            Some(w) => format!("{e2}; {w}"),
+                            None => format!("{e2}; restarted the tunnel{} (attempt {n})", if agent { " and the Fly agent" } else { "" }),
+                        });
+                    }
+                } else {
+                    status = Err(e.clone());
+                }
+            }
+        }
         for (label, _, _) in WINDOWS {
             let Some(win) = app.get_webview_window(label) else { continue };
             let target = target_of(label);
@@ -354,6 +446,10 @@ fn selftest() -> i32 {
         Err(e) => check("dashboard reachable", true, format!("not reachable: {e} (offline page would show)")),
     }
     check("fly binary", true, fly_binary());
+    check("own tunnel detected", is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 8080:8080 -a paper-lab-jl"), "fly proxy for this app".into());
+    check("other programs left alone", !is_our_tunnel_cmd("python3 -m http.server 8080") && !is_our_tunnel_cmd("/opt/homebrew/bin/fly proxy 8080:8080 -a other-app"), "http.server, other app".into());
+    let plan: Vec<_> = [(1, false, 0), (2, false, 0), (1, true, 0), (2, false, 1), (2, false, 2)].iter().map(|&(f, w, h)| heal_action(f, w, h)).collect();
+    check("heal plan", plan == [None, Some(false), Some(false), Some(false), Some(true)], format!("{plan:?}"));
     if ok { 0 } else { 1 }
 }
 
