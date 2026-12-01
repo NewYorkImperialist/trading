@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Lab</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0e1013;
+    --panel: #14171c;
+    --raised: #1a1e24;
+    --line: #23272f;
+    --text: #d9dce2;
+    --hi: #f4f5f7;
+    --muted: #7f8592;
+    --faint: #555b66;
+    --up: #10b07c;
+    --down: #f0454b;
+    --accent: #d4f03c;
+    --s-rule: #5b9bd5;
+    --s-bh: #8a8f99;
+    --vwap: #a68cf0;
+    --sma: #e8a33d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+  body {
+    font: clamp(12px, .72vw, 15px)/1.4 Barlow, "Helvetica Neue", Arial, sans-serif;
+    font-variant-numeric: tabular-nums;
+    display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100vh; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; }
+  .cond { font-family: "Barlow Semi Condensed", Barlow, sans-serif; text-transform: uppercase; letter-spacing: .06em; }
+  .up { color: var(--up); } .down { color: var(--down); } .muted { color: var(--muted); } .hi { color: var(--hi); }
+
+  /* Top bar */
+  .top { display: flex; align-items: center; gap: 28px; padding: 0 16px; height: 3.6em; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 9px; font: 600 1.15em/1 "Barlow Semi Condensed", sans-serif; letter-spacing: .14em; color: var(--hi); }
+  .brand i { width: .7em; height: .7em; background: var(--accent); }
+  .stat { display: flex; flex-direction: column; line-height: 1.15; }
+  .stat .l { font-size: .78em; color: var(--muted); }
+  .stat .v { font-weight: 600; color: var(--hi); }
+  .grow { flex: 1; }
+  .mkt { display: flex; align-items: center; gap: 7px; color: var(--muted); }
+  .mkt b { width: 7px; height: 7px; background: var(--up); display: inline-block; }
+  .btn { all: unset; cursor: pointer; padding: .35em .9em; border: 1px solid var(--line); color: var(--text); font-weight: 500; }
+  .btn:hover { border-color: var(--muted); color: var(--hi); }
+
+  /* Layout */
+  .app { display: grid; min-height: 0; gap: 1px; background: var(--line);
+    grid-template-columns: clamp(250px, 16vw, 330px) minmax(0, 1fr) clamp(320px, 21vw, 440px); }
+  .col { background: var(--bg); min-height: 0; display: flex; flex-direction: column; }
+  .center { display: grid; grid-template-rows: auto minmax(0, 1fr) minmax(200px, 30%); gap: 1px; background: var(--line); }
+  .center > * { background: var(--bg); min-height: 0; }
+  .ph { display: flex; align-items: center; justify-content: space-between; padding: .7em 14px .5em; }
+  .ph h3 { margin: 0; font-size: .82em; font-weight: 600; color: var(--muted); }
+  .scroll { overflow: auto; min-height: 0; }
+
+  /* Watchlist */
+  .wl-row { display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto auto; column-gap: 10px; padding: .6em 14px; cursor: pointer; border-left: 2px solid transparent; }
+  .wl-row:hover { background: var(--panel); }
+  .wl-row.sel { background: var(--raised); border-left-color: var(--accent); }
+  .wl-sym { font-weight: 700; color: var(--hi); }
+  .wl-name { font-size: .85em; color: var(--muted); grid-column: 1; }
+  .wl-px { text-align: right; font-weight: 600; color: var(--hi); }
+  .wl-ch { text-align: right; font-size: .9em; font-weight: 600; }
+  .wl-spark { grid-column: 1 / -1; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .sig { font-size: .78em; font-weight: 600; letter-spacing: .05em; }
+  .sig.buy { color: var(--accent); } .sig.cash { color: var(--faint); }
+  .tick-u { color: var(--up) !important; } .tick-d { color: var(--down) !important; }
+
+  /* Symbol header + chart */
+  .symhead { display: flex; align-items: flex-end; gap: 22px; padding: 12px 16px 10px; flex-wrap: wrap; }
+  .symhead .t { font: 600 1.25em/1 Barlow, sans-serif; color: var(--hi); }
+  .symhead .n { color: var(--muted); margin-top: 4px; }
+  .price { font: 600 2.2em/1 Barlow, sans-serif; color: var(--hi); letter-spacing: -.01em; }
+  .chg { font-weight: 600; font-size: 1.05em; padding-bottom: 2px; }
+  .ohlc { display: flex; gap: 14px; color: var(--muted); padding-bottom: 3px; flex-wrap: wrap; }
+  .ohlc b { color: var(--text); font-weight: 500; margin-left: 4px; }
+  .tfs { margin-left: auto; display: flex; gap: 2px; align-items: center; flex-wrap: wrap; }
+  .toolbar { display: flex; align-items: center; gap: 14px; padding: 0 16px 6px; flex-wrap: wrap; }
+  .custom { display: flex; align-items: center; gap: 6px; color: var(--muted); margin-left: 8px; }
+  .custom input { all: unset; color-scheme: dark; background: var(--panel); border: 1px solid var(--line); padding: .2em .5em; color: var(--text); font: inherit; width: 8.2em; }
+  .custom input:focus { border-color: var(--accent); }
+  .custom button { all: unset; cursor: pointer; padding: .2em .7em; background: var(--raised); color: var(--hi); font-weight: 600; }
+  .custom button:hover { background: #242a33; }
+  .eqr { display: flex; gap: 2px; }
+  .eqr button { all: unset; cursor: pointer; padding: .1em .5em; color: var(--muted); font-weight: 600; font-size: .85em; }
+  .eqr button.on { color: var(--hi); background: var(--raised); }
+  .tfs button { all: unset; cursor: pointer; padding: .3em .7em; color: var(--muted); font-weight: 600; }
+  .tfs button.on { color: var(--hi); background: var(--raised); }
+  .tfs button:disabled { color: var(--faint); cursor: default; }
+  .chartbox { position: relative; display: flex; flex-direction: column; }
+  .legend { display: flex; gap: 14px; padding: 0 16px 4px; color: var(--muted); font-size: .88em; }
+  .legend i { display: inline-block; width: 12px; height: 2px; vertical-align: .3em; margin-right: 6px; }
+  .fill { position: relative; flex: 1; min-height: 0; }
+  .fill svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* Bottom tabs */
+  .btabs { display: flex; gap: 22px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .btabs button { all: unset; cursor: pointer; padding: .7em 0 .55em; color: var(--muted); font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .btabs button.on { color: var(--hi); border-bottom-color: var(--accent); }
+  .bottom { display: flex; flex-direction: column; }
+  table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+  th { font-weight: 500; color: var(--muted); text-align: right; padding: .55em 12px; font-size: .88em; position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+  td { text-align: right; padding: .5em 12px; border-bottom: 1px solid #1a1d23; }
+  th:first-child, td:first-child { text-align: left; padding-left: 16px; }
+  tbody tr:hover td { background: var(--panel); }
+  .tsym { font-weight: 700; color: var(--hi); }
+
+  /* Right column */
+  .card { padding: 4px 16px 14px; border-bottom: 1px solid var(--line); }
+  .bigv { font: 600 1.9em/1.1 Barlow, sans-serif; color: var(--hi); }
+  .eqbox { height: clamp(120px, 15vh, 220px); position: relative; margin: 8px -4px 0 -4px; }
+  .eqbox svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .race { display: grid; grid-template-columns: auto 1fr auto auto; gap: .45em 10px; align-items: center; margin-top: 4px; }
+  .race .rank { color: var(--faint); font-weight: 600; }
+  .race .nm { display: flex; align-items: center; gap: 8px; }
+  .race .nm i { width: 8px; height: 8px; display: inline-block; }
+  .meter { position: relative; height: 6px; background: var(--raised); margin: 12px 0 6px; }
+  .meter .bar { position: absolute; top: 0; bottom: 0; }
+  .meter .mk { position: absolute; top: -5px; bottom: -5px; width: 2px; background: var(--hi); }
+  .meter .zero { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--faint); left: 50%; }
+  .scale { display: flex; justify-content: space-between; font-size: .8em; color: var(--faint); }
+  .verdict { display: flex; justify-content: space-between; align-items: baseline; margin-top: 10px; }
+  .verdict b { font: 600 1.05em "Barlow Semi Condensed", sans-serif; letter-spacing: .06em; }
+  .contrib { display: grid; grid-template-columns: 1fr 90px 52px; gap: .35em 10px; align-items: center; margin-top: 12px; font-size: .92em; }
+  .cbar { position: relative; height: 5px; }
+  .cbar span { position: absolute; top: 0; bottom: 0; }
+  .cbar em { position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: var(--faint); }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: .3em 14px; margin-top: 4px; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; text-align: right; color: var(--text); }
+
+  @media (max-width: 1280px) {
+    body { height: auto; overflow: auto; }
+    .app { grid-template-columns: 240px minmax(0, 1fr); }
+    .center { grid-template-rows: auto 460px auto; }
+    .right { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); }
+    .right .card { border-right: 1px solid var(--line); }
+  }
+  @media (max-width: 820px) {
+    .app { grid-template-columns: minmax(0, 1fr); }
+    .left { max-height: 320px; }
+    .center { grid-template-rows: auto 380px auto; }
+    .right { grid-template-columns: 1fr; }
+    .top { gap: 16px; padding: 8px 16px; height: auto; }
+  }
+</style>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><i></i>PAPER LAB</div>
+    <div class="stat"><span class="l">Net value · ML</span><span class="v" id="nav">—</span></div>
+    <div class="stat"><span class="l">Today</span><span class="v" id="navDay">—</span></div>
+    <div class="stat"><span class="l">Cash</span><span class="v" id="cash">—</span></div>
+    <div class="stat"><span class="l">Since start</span><span class="v" id="navTot">—</span></div>
+    <span class="grow"></span>
+    <span class="muted">Sample data</span>
+    <span class="mkt"><b></b>Market open · <span id="clock">--:--:--</span> ET</span>
+    <button class="btn">Pause</button>
+    <button class="btn">Stop new orders</button>
+  </header>
+
+  <div class="app">
+    <aside class="col left">
+      <div class="ph"><h3 class="cond">Watchlist</h3><span class="muted" style="font-size:.82em">Model signal</span></div>
+      <div class="scroll" id="watch"></div>
+    </aside>
+
+    <section class="center">
+      <div class="symhead" id="symhead"></div>
+      <div class="chartbox">
+        <div class="toolbar">
+          <div class="legend" style="padding:0"><span><i style="background:var(--sma)"></i>SMA 20</span><span id="vwapLeg"><i style="background:var(--vwap)"></i>VWAP</span><span>▲ bot buy &nbsp;▼ bot sell</span><span class="muted" id="chartTitle"></span></div>
+          <div class="tfs" id="tfs"><button data-r="1D" class="on">1D</button><button data-r="1W">1W</button><button data-r="1M">1M</button><button data-r="3M">3M</button><button data-r="6M">6M</button><button data-r="1Y">1Y</button>
+            <span class="custom"><input type="date" id="from"><span>to</span><input type="date" id="to"><button id="go">Apply</button></span>
+          </div>
+        </div>
+        <div class="fill"><svg id="candles"></svg></div>
+      </div>
+      <div class="bottom">
+        <div class="btabs" id="btabs">
+          <button class="on" data-t="pos">Positions</button><button data-t="ord">Orders</button><button data-t="dec">Decisions</button><button data-t="perf">Performance</button>
+        </div>
+        <div class="scroll" id="btab"></div>
+      </div>
+    </section>
+
+    <aside class="col right scroll">
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">ML Ridge · paper account</h3><span class="eqr" id="eqr"><button data-r="5">1W</button><button data-r="22">1M</button><button data-r="60" class="on">All</button></span></div>
+        <div class="bigv" id="mlv">—</div>
+        <div id="mlch" style="font-weight:600;margin-top:2px"></div>
+        <div class="eqbox"><svg id="equity"></svg></div>
+      </div>
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Standings</h3><span class="muted" style="font-size:.82em">since start</span></div>
+        <div class="race" id="race"></div>
+      </div>
+      <div class="card" id="signal"></div>
+      <div class="card">
+        <div class="ph" style="padding:12px 0 6px"><h3 class="cond">System</h3><span class="muted" style="font-size:.82em">Fly · iad</span></div>
+        <dl class="kv">
+          <dt>Status</dt><dd class="up">Running</dd>
+          <dt>Broker check</dt><dd id="rec">—</dd>
+          <dt>Market data</dt><dd>IEX, fresh</dd>
+          <dt>Next decision</dt><dd>15:00 ET</dd>
+          <dt>Open orders</dt><dd>0</dd>
+          <dt>Model</dt><dd>302b5b15</dd>
+        </dl>
+      </div>
+    </aside>
+  </div>
+
+<script src="charts.js"></script>
+<script>
+  const css = getComputedStyle(document.documentElement), v = k => css.getPropertyValue(k).trim();
+  const COLORS = { up: v("--up"), down: v("--down"), grid: "#1a1d23", axis: "#7f8592", axisLine: "#23272f", cross: "#7f8592",
+    crossTag: "#2a2f38", crossText: "#f4f5f7", tagText: "#fff", sma: v("--sma"), vwap: v("--vwap") };
+  const FONT = "Barlow", f = PL.fmt;
+  const money = (x, d = 2) => (x < 0 ? "−" : "") + "$" + f(Math.abs(x), d);
+  const sg = (x, d = 2) => { const r = +x.toFixed(d); return (r > 0 ? "+" : r < 0 ? "−" : "") + f(Math.abs(r), d); };
+  const cl = x => x > 0 ? "up" : x < 0 ? "down" : "muted";
+  const fs = () => parseFloat(getComputedStyle(document.body).fontSize) * .92;
+
+  const MODEL = { mean: [.0003244, .0016315, .0068653, .0112085, .0027348], std: [.0122819, .0261673, .0506283, .0043207, .0281854],
+    coef: [.0003095, .0001939, -.0007414, .0006550, .0002062, -.0004130] };
+  const FEATS = ["Previous day", "5-day momentum", "20-day momentum", "20-day volatility", "vs 20-day average"];
+  const score = x => MODEL.coef[0] + x.reduce((a, xi, k) => a + (xi - MODEL.mean[k]) / MODEL.std[k] * MODEL.coef[k + 1], 0);
+
+  PL.setSeed(21);
+  const U = [
+    { s: "SPY", n: "SPDR S&P 500 ETF", px: 571.20, vol: .0016, x: [.0042, .0118, .0241, .0081, .0093] },
+    { s: "QQQ", n: "Invesco QQQ Trust", px: 497.85, vol: .0021, x: [-.0051, -.0210, .0812, .0060, -.0104] },
+    { s: "IWM", n: "iShares Russell 2000", px: 224.13, vol: .0026, x: [-.0031, -.0072, .0034, .0139, -.0041] },
+    { s: "DIA", n: "SPDR Dow Jones", px: 428.66, vol: .0013, x: [-.0030, -.0150, .0650, .0058, -.0060] },
+    { s: "TLT", n: "iShares 20+ Yr Treasury", px: 88.41, vol: .0019, x: [-.0055, -.0132, -.0208, .0094, -.0117] },
+  ];
+  U.forEach(u => {
+    u.score = score(u.x); u.buy = u.score > .001;
+    Object.assign(u, PL.symbolData(u.px, u.vol));
+  });
+  const markers = { SPY: [{ i: 0, side: "S", label: "Sell 3" }], QQQ: [{ i: 0, side: "B", label: "Buy 4" }], IWM: [], DIA: [{ i: 0, side: "B", label: "Buy 4" }], TLT: [{ i: 0, side: "S", label: "Sell 6" }] };
+  let sel = "QQQ", range = "1D", vw = PL.view(U[1], "1D");
+
+  // Watchlist
+  function renderWatch() {
+    document.getElementById("watch").innerHTML = U.map(u => {
+      const ch = u.px - u.prevClose;
+      return `<div class="wl-row ${u.s === sel ? "sel" : ""}" data-s="${u.s}">
+        <span class="wl-sym">${u.s}</span><span class="wl-px" data-px="${u.s}">${f(u.px)}</span>
+        <span class="wl-name">${u.n}</span><span class="wl-ch ${cl(ch)}" data-ch="${u.s}">${sg(ch / u.prevClose * 100)}%</span>
+        <div class="wl-spark">${PL.spark(u.intra.map(b => b.c), 150, 22, COLORS.up, COLORS.down)}<span class="sig ${u.buy ? "buy" : "cash"} cond">${u.buy ? "Buy" : "Cash"}</span></div>
+      </div>`;
+    }).join("");
+    document.querySelectorAll(".wl-row").forEach(r => r.onclick = () => { sel = r.dataset.s; setChart(); });
+  }
+
+  function renderHead(b) {
+    const u = U.find(z => z.s === sel), ch = u.px - u.prevClose, bar = b || vw.bars[vw.bars.length - 1];
+    document.getElementById("symhead").innerHTML = `
+      <div><div class="t">${u.s}</div><div class="n">${u.n}</div></div>
+      <div class="price" data-head>${f(u.px)}</div>
+      <div class="chg ${cl(ch)}">${sg(ch)} (${sg(ch / u.prevClose * 100)}%)</div>
+      <div class="ohlc"><span>O<b>${f(bar.o)}</b></span><span>H<b>${f(bar.h)}</b></span><span>L<b>${f(bar.l)}</b></span><span>C<b>${f(bar.c)}</b></span><span>Vol<b>${(bar.v / 1e6).toFixed(2)}M</b></span>
+        <span>${vw.label(bar, 0, true)}</span></div>`;
+  }
+
+  const opts = { colors: COLORS, font: FONT, fontSize: fs(), sma: 20, vwap: true, axisW: 72, markers: [],
+    timeLabel: (b, i, full) => vw.label(b, i, full),
+    onHover: b => { hover = b; renderHead(b); } };
+  const chart = PL.candles(document.getElementById("candles"), U[1].intra, opts);
+
+  function setChart() {
+    const u = U.find(z => z.s === sel);
+    vw = PL.view(u, range);
+    if (vw.bars.length < 2) { document.getElementById("chartTitle").textContent = "No sessions in range"; return; }
+    opts.fontSize = fs(); opts.vwap = vw.vwap; opts.tickAt = vw.tickAt; opts.prevClose = u.prevClose;
+    opts.markers = vw.today < 0 ? [] : markers[sel].map(m => ({ ...m, i: vw.today }));
+    document.getElementById("vwapLeg").style.display = vw.vwap ? "" : "none";
+    document.getElementById("chartTitle").textContent = vw.title.charAt(0) + vw.title.slice(1).toLowerCase();
+    document.querySelectorAll("#tfs button[data-r]").forEach(b => b.classList.toggle("on", b.dataset.r === range));
+    chart.setData(vw.bars);
+    document.querySelectorAll(".wl-row").forEach(r => r.classList.toggle("sel", r.dataset.s === sel));
+    renderSignal();
+  }
+
+  // Signal card with real model math
+  function renderSignal() {
+    const u = U.find(z => z.s === sel), lim = .0025, pos = x => 50 + Math.max(-1, Math.min(1, x / lim)) * 50;
+    const parts = u.x.map((xi, k) => ({ k, c: (xi - MODEL.mean[k]) / MODEL.std[k] * MODEL.coef[k + 1] }));
+    const mx = Math.max(...parts.map(p => Math.abs(p.c)));
+    document.getElementById("signal").innerHTML = `
+      <div class="ph" style="padding:12px 0 6px"><h3 class="cond">Model signal · ${u.s}</h3><span class="muted" style="font-size:.82em">09:30 decision</span></div>
+      <div class="bigv ${u.score > 0 ? "up" : "down"}">${sg(u.score * 100, 3)}%</div>
+      <div class="muted">predicted next-session return</div>
+      <div class="meter">
+        <div class="bar" style="left:${Math.min(50, pos(u.score))}%;width:${Math.abs(pos(u.score) - 50)}%;background:${u.score >= 0 ? "var(--up)" : "var(--down)"}"></div>
+        <div class="zero"></div><div class="mk" style="left:${pos(.001)}%" title="Buy threshold"></div>
+      </div>
+      <div class="scale"><span>−0.25%</span><span>0</span><span>buy at +0.10%</span><span>+0.25%</span></div>
+      <div class="verdict"><span class="muted">Decision</span><b style="color:${u.buy ? "var(--accent)" : "var(--muted)"}">${u.buy ? "BUY · UP TO 20%" : "STAY IN CASH"}</b></div>
+      <div class="contrib">${parts.map(p => { const w = Math.abs(p.c) / mx * 50; return `<span class="muted">${FEATS[p.k]}</span>
+        <span class="cbar"><span style="left:${p.c >= 0 ? 50 : 50 - w}%;width:${w}%;background:${p.c >= 0 ? "var(--up)" : "var(--down)"}"></span><em></em></span>
+        <span class="${cl(p.c)}" style="text-align:right">${sg(p.c * 1e4, 1)}bp</span>`; }).join("")}</div>`;
+  }
+
+  // Books
+  PL.setSeed(52);
+  const days = PL.sessions(60, new Date(2026, 9, 12));
+  const books = [
+    { id: "ML Ridge", c: COLORS.up, curve: PL.walk(60, .00045, .0045), exp: .359, turn: 1.84 },
+    { id: "Trend rule", c: v("--s-rule"), curve: PL.walk(60, .0001, .006), exp: .40, turn: 2.61 },
+    { id: "Buy & hold", c: v("--s-bh"), curve: PL.walk(60, .0005, .0075), exp: .998, turn: 1 },
+  ];
+  const ml = books[0].curve, nav = ml[59], prev = ml[58];
+  books[0].exp = (4 * U[1].px + 4 * U[3].px) / nav;
+  document.getElementById("nav").textContent = money(nav);
+  document.getElementById("navDay").innerHTML = `<span class="${cl(nav - prev)}">${sg(nav - prev)} (${sg((nav / prev - 1) * 100)}%)</span>`;
+  document.getElementById("cash").textContent = money(nav * (1 - books[0].exp));
+  document.getElementById("navTot").innerHTML = `<span class="${cl(nav - 1e4)}">${sg((nav / 1e4 - 1) * 100)}%</span>`;
+  const eqOpts = { colors: COLORS, font: FONT, fontSize: fs() * .9, axisW: 56, dateLabel: d => d.toLocaleDateString("en-US", { month: "short", day: "numeric" }),
+    onHover: j => {
+      const i = j + (typeof eqOff === "number" ? eqOff : 0);
+      document.getElementById("mlv").textContent = money(ml[i]);
+      document.getElementById("mlch").innerHTML = `<span class="${cl(ml[i] - 1e4)}">${sg(ml[i] - 1e4)} (${sg((ml[i] / 1e4 - 1) * 100)}%)</span> <span class="muted" style="font-weight:400">${days[i].toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span>`;
+    } };
+  let eqOff = 0;
+  const eq = PL.equity(document.getElementById("equity"), [{ values: ml, color: COLORS.up }], days, eqOpts);
+  document.querySelectorAll("#eqr button").forEach(btn => btn.onclick = () => {
+    eqOff = 60 - +btn.dataset.r;
+    document.querySelectorAll("#eqr button").forEach(x => x.classList.toggle("on", x === btn));
+    eq.set([{ values: ml.slice(eqOff), color: COLORS.up }], days.slice(eqOff));
+  });
+  document.getElementById("race").innerHTML = [...books].sort((a, b) => b.curve[59] - a.curve[59]).map((b, i) => {
+    const t = b.curve[59] / 1e4 - 1;
+    return `<span class="rank">${i + 1}</span><span class="nm"><i style="background:${b.c}"></i>${b.id}</span><span class="hi">${money(b.curve[59], 0)}</span><span class="${cl(t)}" style="font-weight:600">${sg(t * 100)}%</span>`;
+  }).join("");
+
+  // Bottom tabs
+  const tabs = {
+    pos: () => `<table><thead><tr><th>Symbol</th><th>Shares</th><th>Avg cost</th><th>Last</th><th>Market value</th><th>Weight</th><th>Today</th><th>Unrealized</th></tr></thead><tbody>` +
+      [["QQQ", 4, 489.32], ["DIA", 4, 430.02]].map(([s, q, avg]) => {
+        const u = U.find(z => z.s === s), mv = u.px * q, pl = (u.px - avg) * q, d = (u.px - u.prevClose) * q;
+        return `<tr><td class="tsym">${s}</td><td>${q}</td><td>${f(avg)}</td><td class="hi">${f(u.px)}</td><td>${money(mv)}</td><td>${(mv / nav * 100).toFixed(1)}%</td>
+          <td class="${cl(d)}">${sg(d)}</td><td class="${cl(pl)}">${sg(pl)} (${sg((u.px / avg - 1) * 100)}%)</td></tr>`;
+      }).join("") + `<tr><td class="tsym">Cash</td><td></td><td></td><td></td><td>${money(nav * (1 - books[0].exp))}</td><td>${((1 - books[0].exp) * 100).toFixed(1)}%</td><td></td><td></td></tr></tbody></table>`,
+    ord: () => `<table><thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Qty</th><th>Type</th><th>Fill price</th><th>Amount</th><th>Status</th></tr></thead><tbody>` +
+      [["09:30:02", "Sell", "TLT", 6, 88.92], ["09:30:02", "Sell", "SPY", 3, 569.74], ["09:30:03", "Buy", "QQQ", 4, 489.32], ["09:30:03", "Buy", "DIA", 4, 430.02]]
+        .map(o => `<tr><td class="muted">${o[0]}</td><td class="${o[1] === "Buy" ? "up" : "down"}" style="font-weight:600">${o[1]}</td><td class="tsym">${o[2]}</td><td>${o[3]}</td><td class="muted">Market · day</td><td>${f(o[4])}</td><td>${money(o[3] * o[4])}</td><td class="up">Filled ${o[3]}/${o[3]}</td></tr>`).join("") + `</tbody></table>`,
+    dec: () => `<table><thead><tr><th>Slot</th><th>Symbol</th><th>Prediction</th><th>Threshold</th><th>Decision</th><th>Order</th></tr></thead><tbody>` +
+      U.map(u => `<tr><td class="muted">Today 09:30</td><td class="tsym">${u.s}</td><td class="${cl(u.score)}">${sg(u.score * 100, 3)}%</td><td class="muted">+0.100%</td>
+        <td style="color:${u.buy ? "var(--accent)" : "var(--muted)"};font-weight:600">${u.buy ? "Buy" : "Cash"}</td><td class="muted">${markers[u.s][0] ? markers[u.s][0].label : "None"}</td></tr>`).join("") + `</tbody></table>`,
+    perf: () => `<table><thead><tr><th>Strategy</th><th>Live value</th><th>Live return</th><th>Max drawdown</th><th>Invested</th><th>Backtest (test)</th><th>Backtest max DD</th></tr></thead><tbody>` +
+      books.map((b, i) => {
+        let pk = 0, dd = 0; b.curve.forEach(x => { pk = Math.max(pk, x); dd = Math.min(dd, x / pk - 1); });
+        const bt = [[6.94, -2.25], [0.74, -9.78], [20.61, -7.25]][i], t = b.curve[59] / 1e4 - 1;
+        return `<tr><td class="tsym"><span style="display:inline-block;width:8px;height:8px;background:${b.c};margin-right:8px"></span>${b.id}</td><td>${money(b.curve[59])}</td>
+          <td class="${cl(t)}">${sg(t * 100)}%</td><td class="down">${sg(dd * 100)}%</td><td>${(b.exp * 100).toFixed(0)}%</td><td class="${cl(bt[0])}">${sg(bt[0])}%</td><td class="down">${sg(bt[1])}%</td></tr>`;
+      }).join("") + `</tbody></table>`,
+  };
+  let tab = "pos";
+  const renderTab = () => { document.getElementById("btab").innerHTML = tabs[tab](); document.querySelectorAll("#btabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab)); };
+  document.querySelectorAll("#btabs button").forEach(b => b.onclick = () => { tab = b.dataset.t; renderTab(); });
+
+  document.querySelectorAll("#tfs button[data-r]").forEach(b => b.onclick = () => { range = b.dataset.r; setChart(); });
+  const fromEl = document.getElementById("from"), toEl = document.getElementById("to");
+  fromEl.min = toEl.min = PL.ISO(U[0].daily[0].t); fromEl.max = toEl.max = PL.ISO(U[0].daily[249].t);
+  fromEl.value = PL.ISO(U[0].daily[207].t); toEl.value = PL.ISO(U[0].daily[249].t);
+  document.getElementById("go").onclick = () => {
+    if (!fromEl.value || !toEl.value || fromEl.value > toEl.value) return;
+    range = { from: fromEl.value, to: toEl.value }; setChart();
+  };
+
+  renderWatch(); setChart(); renderTab();
+
+  // Live ticks
+  setInterval(() => {
+    const u = U[Math.floor(PL.rnd() * U.length)], b = u.intra[u.intra.length - 1], d = u.daily[u.daily.length - 1], old = u.px;
+    u.px = Math.round(u.px * (1 + PL.gauss() * u.vol * .15) * 100) / 100;
+    if (u.px === old) return;
+    const wk = u.week[u.week.length - 1];
+    b.c = d.c = wk.c = u.px; b.h = Math.max(b.h, u.px); b.l = Math.min(b.l, u.px); wk.h = Math.max(wk.h, u.px); wk.l = Math.min(wk.l, u.px); d.h = Math.max(d.h, u.px); d.l = Math.min(d.l, u.px); b.v += 4000;
+    const pe = document.querySelector(`[data-px="${u.s}"]`), ce = document.querySelector(`[data-ch="${u.s}"]`), ch = u.px - u.prevClose;
+    pe.textContent = f(u.px); pe.classList.add(u.px > old ? "tick-u" : "tick-d"); setTimeout(() => pe.classList.remove("tick-u", "tick-d"), 350);
+    ce.textContent = sg(ch / u.prevClose * 100) + "%"; ce.className = "wl-ch " + cl(ch);
+    if (u.s === sel) chart.redraw();
+    if (tab === "pos") renderTab();
+  }, 900);
+
+  const clock = () => {
+    const t = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false });
+    document.getElementById("clock").textContent = t;
+    document.getElementById("rec").textContent = new Date().getSeconds() + "s ago";
+  };
+  clock(); setInterval(clock, 1000);
+  window.addEventListener("resize", () => { opts.fontSize = fs(); eqOpts.fontSize = fs() * .9; });
+</script>
+</body>
+</html>

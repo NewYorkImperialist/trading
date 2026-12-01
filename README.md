@@ -1,5 +1,7 @@
 # Trading Lab
 
+> **Archived 2026-11-30.** The lab ran live on paper money from 2026-10-12 to 2026-11-30 and has been shut down. Results and lessons are in [FINDINGS.md](FINDINGS.md); the final data snapshot is in the [`final-data` release](../../releases/tag/final-data). The rest of this README describes the lab as it ran.
+
 A paper-money trading lab. One Rust service runs an intraday stock bot, a 24/7 crypto bot and a set of simulated market makers. Python trains small models and runs research. A Svelte dashboard, also packaged as the **Trading Lab** desktop app, shows everything live. **Paper money only:** the trading host is hard-coded to Alpaca's paper API, and no live mode exists. This is an educational experiment, not financial advice.
 
 The question it is built to answer: **does an active trading bot beat a same-policy random picker, live, after costs?**

@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Citadel Mode</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #000; --panel: #0a0a0a; --bar: #171717; --rule: #262626; --grid: #141414;
+    --label: #f0a020; --text: #d4d4d4; --hi: #fff; --dim: #6b6b6b;
+    --up: #1dc46e; --down: #ff4646; --fan: #e8a33d; --cit: #4fb3e8; --real: #b48cff;
+  }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12px/1.35 "IBM Plex Mono", ui-monospace, monospace; }
+  body { display: flex; flex-direction: column; min-height: 100vh; }
+  .head { display: flex; align-items: stretch; background: var(--bar); border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+  .head > div { padding: 5px 12px; border-right: 1px solid var(--rule); display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+  .head .name { background: var(--label); color: #000; font-weight: 600; }
+  .head span { color: var(--dim); } .head b { color: var(--hi); font-weight: 500; }
+  .head .grow { flex: 1; border-right: 0; }
+  .sim { color: #000 !important; background: var(--down); padding: 0 6px; font-weight: 600; }
+  .lat { gap: 10px !important; }
+  .lat input { width: 220px; accent-color: var(--label); }
+  .lat .val { color: var(--label); min-width: 13ch; }
+  main { flex: 1; display: grid; grid-template-columns: 300px 1fr; gap: 1px; background: var(--rule); min-height: 0; }
+  .p { background: var(--panel); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  h2 { margin: 0; font: inherit; color: var(--label); font-weight: 500; padding: 4px 10px; border-bottom: 1px solid var(--rule); background: var(--bar); display: flex; gap: 10px; align-items: center; }
+  h2 .r { margin-left: auto; color: var(--dim); font-weight: 400; }
+  .ladder { flex: 1; overflow: hidden; }
+  .row { display: grid; grid-template-columns: 46px 1fr 92px 1fr; align-items: center; height: 18px; padding: 0 10px; position: relative; }
+  .row .tags { display: flex; gap: 2px; }
+  .row .tags i { font-style: normal; font-size: 10px; padding: 0 3px; color: #000; font-weight: 600; }
+  .row .px { text-align: center; color: var(--hi); }
+  .row .sz { position: relative; height: 12px; }
+  .row .sz b { position: absolute; top: 0; bottom: 0; opacity: .28; }
+  .row .sz span { position: absolute; top: -2px; font-size: 11px; color: var(--text); }
+  .row.ask .sz.r b { left: 0; background: var(--down); } .row.ask .sz.r span { left: 4px; }
+  .row.bid .sz.l b { right: 0; background: var(--up); } .row.bid .sz.l span { right: 4px; }
+  .row.ask .px { color: #ff8a8a; } .row.bid .px { color: #6fe3a5; }
+  .mid { text-align: center; padding: 3px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); color: var(--hi); font-weight: 600; }
+  .mid span { color: var(--dim); font-weight: 400; }
+  .tape { height: 190px; border-top: 1px solid var(--rule); overflow: hidden; }
+  .tape div { display: grid; grid-template-columns: 88px 1fr 1fr; padding: 0 10px; height: 16px; }
+  .modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--rule); min-height: 0; }
+  .mode { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  .mode h2 i { font-style: normal; width: 10px; height: 10px; display: inline-block; }
+  .explain { padding: 6px 10px; color: var(--dim); border-bottom: 1px solid var(--grid); min-height: 52px; }
+  .pnl { padding: 8px 10px 2px; display: flex; align-items: baseline; gap: 10px; }
+  .pnl b { font-size: 2.4em; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pnl span { color: var(--dim); }
+  .chart { height: 150px; padding: 0 10px; }
+  .chart canvas { width: 100%; height: 100%; display: block; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 14px; padding: 6px 10px; border-top: 1px solid var(--grid); border-bottom: 1px solid var(--grid); }
+  .stats div { display: flex; justify-content: space-between; } .stats span { color: var(--dim); } .stats b { font-weight: 500; color: var(--hi); font-variant-numeric: tabular-nums; }
+  .inv { padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+  .inv .g { position: relative; height: 8px; background: var(--grid); margin-top: 4px; }
+  .inv .g em { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--dim); }
+  .inv .g b { position: absolute; top: 0; bottom: 0; }
+  .inv .l { display: flex; justify-content: space-between; color: var(--dim); font-size: 11px; }
+  .feed { flex: 1; overflow: hidden; }
+  .feed div { display: grid; grid-template-columns: 88px 44px 1fr 76px; padding: 0 10px; height: 16px; white-space: nowrap; }
+  .up { color: var(--up); } .down { color: var(--down); } .dim { color: var(--dim); } .hi { color: var(--hi); }
+  .status { display: flex; background: var(--bar); border-top: 1px solid var(--rule); flex-wrap: wrap; }
+  .status div { padding: 3px 12px; border-right: 1px solid var(--rule); color: var(--dim); }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } .modes { grid-template-columns: 1fr; } .ladder { max-height: 380px; } }
+  @media (max-width: 600px) { .lat input { width: 140px; } .head > div { padding: 5px 8px; } }
+</style>
+</head>
+<body>
+<div class="head">
+  <div class="name">TRADING LAB</div>
+  <div><span>SCREEN</span><b>CITADEL MODE</b></div>
+  <div><span>MARKET</span><b>BTC-USD · KRAKEN BOOK</b></div>
+  <div><b class="sim">SIMULATION · MOCKUP DATA</b></div>
+  <div class="lat"><span>OUR SPEED</span><input id="lat" type="range" min="0" max="5" step="0.01" value="1.52"><span class="val" id="latv"></span></div>
+  <div class="grow"></div>
+  <div><span id="clock"></span></div>
+</div>
+
+<main>
+  <section class="p">
+    <h2>ORDER BOOK<span class="r">our quotes tagged</span></h2>
+    <div class="ladder" id="ladder"></div>
+    <h2>MARKET TRADES<span class="r">everyone</span></h2>
+    <div class="tape" id="tape"></div>
+  </section>
+  <div class="modes" id="modes"></div>
+</main>
+
+<div class="status">
+  <div>F = FANTASY quote · C = CITADEL-STYLE quote · R = REALISTIC quote</div>
+  <div>SPREAD = gap between the best buy and sell offers; market makers earn it</div>
+  <div>PAPER / SIMULATED ONLY · NO ORDERS</div>
+</div>
+
+<script>
+// Mockup only: everything below is invented, animated data shaped like the real thing.
+const MODES = [
+  { key: "fan", name: "FANTASY", color: "var(--fan)", hex: "#e8a33d",
+    explain: "Pretend we are first in line at every price and never get picked off. Every trade that crosses the spread pays us. Not possible in real life." },
+  { key: "cit", name: "CITADEL-STYLE", color: "var(--cit)", hex: "#4fb3e8",
+    explain: "We buy retail orders (like Robinhood's), fill them at the best price, and hedge the leftover on the exchange. Retail traders rarely know where price goes next, so the gap mostly sticks." },
+  { key: "real", name: "REALISTIC", color: "var(--real)", hex: "#b48cff",
+    explain: "Us quoting on Kraken against everyone. We wait in line behind faster firms, and when price jumps they pick off our stale quotes. Drag OUR SPEED to see what speed is worth." },
+];
+const LAT = [100e-3, 10e-3, 1e-3, 100e-6, 10e-6, 1e-6];
+const LAT_NAME = ["100 ms", "10 ms", "1 ms", "100 µs", "10 µs", "1 µs"];
+const latEl = document.getElementById("lat"), latV = document.getElementById("latv");
+{ const q = new URLSearchParams(location.search).get("lat"); if (q != null) latEl.value = q; }
+const latency = () => { const x = +latEl.value, i = Math.floor(x), f = x - i; return i >= 5 ? LAT[5] : LAT[i] * Math.pow(LAT[i + 1] / LAT[i], f); };
+const latText = s => s >= 1e-3 ? (s * 1e3).toFixed(s >= 1e-2 ? 0 : 1) + " ms" : (s * 1e6).toFixed(s >= 1e-5 ? 0 : 1) + " µs";
+const who = s => s > 20e-3 ? "≈ us (Fly, Virginia)" : s > 1e-3 ? "≈ a cloud pro" : s > 50e-6 ? "≈ colocated firm" : "≈ Citadel / Jane St";
+function showLat() { const s = latency(); latV.textContent = `${latText(s)} ${who(s)}`; }
+latEl.oninput = showLat; showLat();
+
+let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+const gauss = () => { let u = 0; for (let i = 0; i < 6; i++) u += rnd(); return u - 3; };
+let mid = 81365.4, tick = 0.1;
+const S = Object.fromEntries(MODES.map(m => [m.key, { pnl: 0, fills: 0, fillTimes: [], inv: 0, spread: 0, adverse: 0, fees: 0, hist: [], feed: [] }]));
+const tape = []; let steps = 0;
+
+function fill(k, side, px, qty, note) {
+  const s = S[k]; s.fills++; s.fillTimes.push(performance.now());
+  s.feed.unshift({ t: new Date(), side, px, qty, note }); if (s.feed.length > 60) s.feed.pop();
+}
+function step() {
+  // Price: small noise, occasional informed jump.
+  const jump = rnd() < .05 ? (rnd() < .5 ? -1 : 1) * (4 + rnd() * 10) * tick : 0;
+  mid = Math.round((mid + gauss() * .6 * tick + jump) / tick) * tick;
+  const half = tick * (1 + Math.floor(rnd() * 3)) / 2 + tick * .5, lat = latency();
+  const nTrades = 1 + Math.floor(rnd() * 4);
+  for (let n = 0; n < nTrades; n++) {
+    const side = rnd() < .5 ? "buy" : "sell", qty = +(0.002 + rnd() * .05).toFixed(4);
+    tape.unshift({ t: new Date(), side, px: mid + (side === "buy" ? half : -half), qty }); if (tape.length > 40) tape.pop();
+    // FANTASY: every trade is ours at the touch, no adverse selection, plus a maker rebate.
+    const f = S.fan, q = +(qty * 45).toFixed(4), rebate = 0.00002 * mid * q; // 0.2 bp maker rebate on notional
+    f.pnl += half * q + rebate; f.spread += half * q; f.fees += rebate; f.inv = Math.max(-.3, Math.min(.3, f.inv * .9));
+    fill("fan", side === "buy" ? "SELL" : "BUY", mid + (side === "buy" ? half : -half), q, "first in line");
+  }
+  // CITADEL-STYLE: retail flow (uninformed), filled at the touch less a little price improvement; hedge when inventory is big.
+  const c = S.cit, retail = rnd() < .8 ? 1 + Math.floor(rnd() * 3) : 0;
+  for (let n = 0; n < retail; n++) {
+    // Retail apps quote a wider gap than the exchange (~3 bp each side here); we keep most of it after price improvement.
+    const side = rnd() < .5 ? "buy" : "sell", q = +(0.005 + rnd() * .15).toFixed(4), edge = 0.0003 * mid * .8;
+    c.pnl += edge * q; c.spread += edge * q; c.inv += side === "buy" ? -q : q;
+    fill("cit", side === "buy" ? "SELL" : "BUY", mid + (side === "buy" ? edge : -edge), q, "retail order");
+  }
+  if (Math.abs(c.inv) > .6) { const q = Math.abs(c.inv), cost = half * q + 0.0001 * mid * q * .2; c.pnl -= cost; c.fees -= cost; fill("cit", c.inv > 0 ? "SELL" : "BUY", mid, +q.toFixed(4), "hedge on exchange"); c.inv = 0; }
+  c.pnl += c.inv * (jump + gauss() * .6 * tick); // leftover inventory moves with the market until hedged // small mark-to-market wiggle from leftover inventory
+  // REALISTIC: queue position and getting picked off both depend on our speed.
+  const r = S.real, slow = Math.min(1, Math.log10(lat / 1e-6) / 5); // 0 at 1 µs, 1 at 100 ms
+  const pFill = .9 - .75 * slow;
+  if (rnd() < pFill * .7) {
+    const side = rnd() < .5 ? "buy" : "sell", q = +(0.001 + rnd() * .02).toFixed(4);
+    r.pnl += half * q; r.spread += half * q; r.inv += side === "buy" ? -q : q;
+    const fee = 0.0016 * mid * q * slow * slow; r.pnl -= fee; r.fees -= fee; // retail maker fee 0.16%; a fast, huge-volume firm pays ~0
+    fill("real", side === "buy" ? "SELL" : "BUY", mid + (side === "buy" ? half : -half), q, slow > .5 ? "back of the line" : "near the front");
+  }
+  if (jump && rnd() < .15 + .8 * slow) {
+    // Price jumped before we could cancel: someone faster trades against our old quote.
+    const q = +(0.005 + rnd() * .02).toFixed(4), loss = Math.abs(jump) * q;
+    r.pnl -= loss; r.adverse -= loss; r.inv += jump > 0 ? -q : q;
+    fill("real", jump > 0 ? "SELL" : "BUY", mid - jump, q, "picked off (stale quote)");
+  }
+  if (Math.abs(r.inv) > .2) { const q = Math.abs(r.inv), cost = half * q + .0026 * mid * q * .1; r.pnl -= cost; r.fees -= cost; r.inv = 0; }
+  const now = performance.now();
+  steps++;
+  for (const m of MODES) { const s = S[m.key]; s.hist.push(s.pnl); if (s.hist.length > 600) s.hist.shift(); s.fillTimes = s.fillTimes.filter(t => now - t < 1000); }
+}
+
+const money = x => (x < 0 ? "−$" : "+$") + Math.abs(x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const hms = d => d.toLocaleTimeString("en-US", { hour12: false, timeZone: "America/New_York" }) + "." + String(d.getMilliseconds()).padStart(3, "0").slice(0, 2);
+
+const modesEl = document.getElementById("modes");
+modesEl.innerHTML = MODES.map(m => `
+  <section class="mode">
+    <h2><i style="background:${m.color}"></i>${m.name}<span class="r">${m.key === "real" ? "physics on" : m.key === "cit" ? "how wholesalers earn" : "not possible"}</span></h2>
+    <div class="explain">${m.explain}</div>
+    <div class="pnl"><b id="${m.key}-pnl">$0.00</b><span>P&amp;L this session</span></div>
+    <div class="chart"><canvas id="${m.key}-c"></canvas></div>
+    <div class="stats">
+      <div><span>FILLS / SEC</span><b id="${m.key}-fps">0</b></div>
+      <div><span>TOTAL FILLS</span><b id="${m.key}-n">0</b></div>
+      <div><span>SPREAD EARNED</span><b id="${m.key}-sp">$0</b></div>
+      <div><span>PICKED OFF</span><b id="${m.key}-ad">$0</b></div>
+      <div><span>FEES · REBATES · HEDGE</span><b id="${m.key}-fe">$0</b></div>
+      <div><span>WIN RATE</span><b id="${m.key}-wr">—</b></div>
+      <div><span>BEFORE FEES</span><b id="${m.key}-bf">$0</b></div>
+      <div><span>PACE / HOUR</span><b id="${m.key}-ph">$0</b></div>
+    </div>
+    <div class="inv"><div class="l"><span>INVENTORY (BTC held)</span><span id="${m.key}-inv">0.0000</span></div>
+      <div class="g"><em></em><b id="${m.key}-g"></b></div><div class="l"><span>short</span><span>flat = safe</span><span>long</span></div></div>
+    <h2 style="color:var(--dim)">OUR FILLS<span class="r">newest first</span></h2>
+    <div class="feed" id="${m.key}-feed"></div>
+  </section>`).join("");
+
+function drawChart(m) {
+  const cv = document.getElementById(m.key + "-c"), d = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * d) { cv.width = W * d; cv.height = H * d; }
+  const g = cv.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, W, H);
+  const h = S[m.key].hist; if (h.length < 2) return;
+  let lo = Math.min(0, ...h), hi = Math.max(0, ...h); const pad = (hi - lo) * .1 || 1; lo -= pad; hi += pad;
+  const x = i => i / (h.length - 1) * W, y = v => (hi - v) / (hi - lo) * H;
+  g.strokeStyle = "#262626"; g.beginPath(); g.moveTo(0, y(0)); g.lineTo(W, y(0)); g.stroke();
+  const last = h[h.length - 1];
+  g.beginPath(); h.forEach((v, i) => i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v)));
+  g.strokeStyle = last >= 0 ? "#1dc46e" : "#ff4646"; g.lineWidth = 1.5; g.stroke();
+  g.lineTo(W, y(0)); g.lineTo(0, y(0)); g.closePath(); g.fillStyle = last >= 0 ? "rgba(29,196,110,.12)" : "rgba(255,70,70,.12)"; g.fill();
+}
+
+function render() {
+  const half = tick, rows = [], lad = document.getElementById("ladder");
+  const levels = Math.max(6, Math.floor((lad.clientHeight - 26) / 36));
+  const tagFor = (px, side) => {
+    const t = [];
+    if (Math.abs(px - (side === "ask" ? mid + half : mid - half)) < 1e-6) { t.push(["F", "#e8a33d"]); t.push(["C", "#4fb3e8"]); }
+    const slowRank = Math.round(Math.min(1, Math.log10(latency() / 1e-6) / 5) * 2); // slower → our quote sits further back
+    if (Math.abs(px - (side === "ask" ? mid + half + slowRank * tick : mid - half - slowRank * tick)) < 1e-6) t.push(["R", "#b48cff"]);
+    return t.map(([k, c]) => `<i style="background:${c}">${k}</i>`).join("");
+  };
+  const size = i => (0.05 + Math.abs(Math.sin(mid * 3.1 + i * 1.7)) * 1.6 + i * .12);
+  for (let i = levels; i >= 1; i--) { const px = mid + half + (i - 1) * tick, s = size(i); rows.push(`<div class="row ask"><span class="tags">${tagFor(px, "ask")}</span><span></span><span class="px">${px.toFixed(1)}</span><span class="sz r"><b style="width:${Math.min(100, s * 40)}%"></b><span>${s.toFixed(3)}</span></span></div>`); }
+  rows.push(`<div class="mid">${mid.toFixed(1)} <span>mid · spread $${(2 * half).toFixed(2)}</span></div>`);
+  for (let i = 1; i <= levels; i++) { const px = mid - half - (i - 1) * tick, s = size(i + 20); rows.push(`<div class="row bid"><span class="tags">${tagFor(px, "bid")}</span><span class="sz l"><b style="width:${Math.min(100, s * 40)}%"></b><span>${s.toFixed(3)}</span></span><span class="px">${px.toFixed(1)}</span><span></span></div>`); }
+  document.getElementById("ladder").innerHTML = rows.join("");
+  document.getElementById("tape").innerHTML = tape.slice(0, 11).map(t => `<div><span class="dim">${hms(t.t)}</span><span class="${t.side === "buy" ? "up" : "down"}">${t.px.toFixed(1)}</span><span style="text-align:right">${t.qty.toFixed(4)}</span></div>`).join("");
+  for (const m of MODES) {
+    const s = S[m.key], el = id => document.getElementById(m.key + id);
+    el("-pnl").textContent = money(s.pnl); el("-pnl").className = s.pnl >= 0 ? "up" : "down";
+    el("-fps").textContent = s.fillTimes.length; el("-n").textContent = s.fills.toLocaleString();
+    el("-sp").textContent = money(s.spread); el("-ad").textContent = s.adverse ? money(s.adverse) : "$0.00"; el("-ad").className = s.adverse ? "down" : "";
+    el("-fe").textContent = money(s.fees); el("-fe").className = s.fees < 0 ? "down" : "up";
+    const h = s.hist, wins = h.slice(1).filter((v, i) => v > h[i]).length, moves = h.slice(1).filter((v, i) => v !== h[i]).length;
+    el("-wr").textContent = moves ? Math.round(wins / moves * 100) + "%" : "—";
+    el("-inv").textContent = s.inv.toFixed(4);
+    const bf = s.pnl - s.fees; el("-bf").textContent = money(bf); el("-bf").className = bf >= 0 ? "up" : "down";
+    const ph = s.pnl / (steps / 10) * 3600; el("-ph").textContent = money(ph); el("-ph").className = ph >= 0 ? "up" : "down";
+    const cap = { fan: .3, cit: .6, real: .2 }[m.key], w = Math.min(50, Math.abs(s.inv) / cap * 50); const gb = el("-g");
+    gb.style.left = (s.inv >= 0 ? 50 : 50 - w) + "%"; gb.style.width = w + "%"; gb.style.background = Math.abs(s.inv) > cap * .8 ? "var(--down)" : m.color;
+    el("-feed").innerHTML = s.feed.slice(0, 22).map(f => `<div><span class="dim">${hms(f.t)}</span><span class="${f.side === "BUY" ? "up" : "down"}">${f.side}</span><span class="${/picked/.test(f.note) ? "down" : "dim"}">${f.note}</span><span style="text-align:right" class="hi">${f.px.toFixed(1)}</span></div>`).join("");
+    drawChart(m);
+  }
+  document.getElementById("clock").textContent = new Date().toLocaleTimeString("en-US", { hour12: false, timeZone: "America/New_York" }) + " ET";
+}
+// Warm up so the screen isn't empty, then run at 10 steps per second.
+for (let i = 0; i < 400; i++) step();
+render();
+setInterval(() => { step(); render(); }, 100);
+</script>
+</body>
+</html>
